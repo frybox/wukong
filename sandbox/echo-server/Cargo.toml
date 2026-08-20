@@ -1,0 +1,5 @@
+[package]
+name = "echo-server"
+version = "0.1.0"
+edition = "2021"
+description = "练手项目 B：echo server — 学习 Rust socket / thread / ownership"

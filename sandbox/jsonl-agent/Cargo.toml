@@ -1,0 +1,9 @@
+[package]
+name = "jsonl-agent"
+version = "0.1.0"
+edition = "2021"
+description = "练手项目 E：JSONL agent protocol — 学习 Rust serde / trait / enum / 泛型"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

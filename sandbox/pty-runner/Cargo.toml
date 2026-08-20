@@ -1,0 +1,8 @@
+[package]
+name = "pty-runner"
+version = "0.1.0"
+edition = "2021"
+description = "练手项目 D：PTY runner — 学习 Rust PTY / fork / ioctl / unsafe"
+
+[dependencies]
+libc = "0.2"

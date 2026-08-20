@@ -1,0 +1,11 @@
+target/
+**/*.rs.bk
+Cargo.lock
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.zig-cache/
+zig-cache/
+zig-out/

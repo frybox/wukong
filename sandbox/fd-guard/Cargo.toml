@@ -1,0 +1,8 @@
+[package]
+name = "fd-guard"
+version = "0.1.0"
+edition = "2021"
+description = "练手项目 F：fd-guard — 学习 Rust RAII / Drop / fd 唯一所有权"
+
+[dependencies]
+libc = "0.2"

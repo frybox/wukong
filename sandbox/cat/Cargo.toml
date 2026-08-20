@@ -1,0 +1,5 @@
+[package]
+name = "cat"
+version = "0.1.0"
+edition = "2021"
+description = "练手项目 A：cat — 学习 Rust IO / BufReader / ? 操作符"

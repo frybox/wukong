@@ -1,0 +1,37 @@
+[package]
+name = "rysh"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "rysh — CLI Agent Execution Harness，运行在 Linux 上的智能体执行运行时"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+
+[dev-dependencies]
+
+[profile.release]
+opt-level = 3
+strip = "symbols"
+lto = "thin"
+panic = "abort"
+incremental = true
+codegen-units = 16
+
+# 分发构建：更激进的优化，用于正式发布
+[profile.release-dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = false
+debug = 1
+
+[profile.dev]
+panic = "abort"
+opt-level = 0
+lto = false
+incremental = true
+
+[profile.bench]
+debug = true

@@ -1,0 +1,8 @@
+# Clippy 配置
+# 参考 grok-build 的 clippy.toml 风格
+
+# 禁止裸 spawn：子进程必须通过 session 管理生命周期
+# 后续阶段启用：
+# disallowed-methods = [
+#     { path = "std::process::Command::spawn", reason = "子进程必须通过 session 注册，确保生命周期可追踪" },
+# ]

@@ -1,0 +1,5 @@
+[package]
+name = "process-runner"
+version = "0.1.0"
+edition = "2021"
+description = "练手项目 C：process runner — 学习 Rust 进程管理 / spawn / wait / signal"
