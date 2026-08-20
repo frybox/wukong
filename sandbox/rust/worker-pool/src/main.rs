@@ -10,7 +10,7 @@
 //   - Mutex 中毒（poison）：持锁线程 panic 后 lock() 返回 Err，如何恢复数据
 //   - thread::scope：借用栈上数据开线程，不需要 Arc / 'static
 //
-// 场景对齐产品方向：rysh 的目标场景是"单机成百上千个 agent 并发"，
+// 场景对齐产品方向：wukong 的目标场景是"单机成百上千个 agent 并发"，
 // supervisor 把任务分发给一组执行单元再汇总结果——worker pool 就是
 // "任务分发 + 并发执行 + 结果汇总"的最小模型。
 //
@@ -279,7 +279,7 @@ mod tests {
 
         let err = shared.lock().unwrap_err();
         assert!(matches!(err, PoisonError { .. }));
-        // 恢复策略：数据本身通常是完整的，取出继续用（rysh 场景下常见选择）
+        // 恢复策略：数据本身通常是完整的，取出继续用（wukong 场景下常见选择）
         // into_inner() 交还 MutexGuard（锁已视为放弃），解引用拿到内部数据
         let data = err.into_inner();
         assert_eq!(*data, vec![1, 2, 3]);

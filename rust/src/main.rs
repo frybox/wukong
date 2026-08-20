@@ -1,4 +1,4 @@
-// rysh — CLI Agent Execution Harness
+// wukong — CLI Agent Execution Harness
 // 运行在 Linux 上的智能体执行运行时
 //
 // 双重形态：
@@ -14,5 +14,5 @@ mod io;
 mod linux;
 
 fn main() {
-    println!("rysh v{}", env!("CARGO_PKG_VERSION"));
+    println!("wukong v{}", env!("CARGO_PKG_VERSION"));
 }

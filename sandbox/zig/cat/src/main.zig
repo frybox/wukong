@@ -1,4 +1,4 @@
-// 练手项目 A（Zig 轨道）：cat —— Rust 版 sandbox/cat 的 Zig 镜像
+// 练手项目 A（Zig 轨道）：cat —— Rust 版 sandbox/rust/cat 的 Zig 镜像
 //
 // 学习要点（Rust / C++ 对照）：
 //   - const/var 与无隐藏控制流：Zig 没有 constructor/destructor/运算符重载，
@@ -22,7 +22,7 @@
 //   Rust  release (opt3)         391,576 B
 //   Zig   ReleaseFast            516,200 B   ← 竟比 Rust 大，"Zig 更小"不成立于此场景
 //   Zig   ReleaseSmall           147,208 B   ← 约 Rust 的 37%
-//   （Rust 侧是 sandbox/cat 默认 release profile，非主仓 release-dist；仅供参考，
+//   （Rust 侧是 sandbox/rust/cat 默认 release profile，非主仓 release-dist；仅供参考，
 //     正式对照以 M3 统一 bench 套件为准——见产品方向第 6 节）
 
 const std = @import("std");
@@ -30,7 +30,7 @@ const Io = std.Io;
 
 pub fn main(init: std.process.Init) !void {
     // arena：进程生命周期分配器，随进程退出整体回收——
-    // rysh 哲学"Linux 管可靠地死亡"在内存分配上的映射：短命进程可以豪放用 arena
+    // wukong 哲学"Linux 管可靠地死亡"在内存分配上的映射：短命进程可以豪放用 arena
     const arena = init.arena.allocator();
     const io = init.io;
 

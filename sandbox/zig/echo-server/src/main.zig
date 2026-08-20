@@ -1,4 +1,4 @@
-// 练手项目 B（Zig 轨道）：echo server —— Rust 版 sandbox/echo-server 的 Zig 镜像
+// 练手项目 B（Zig 轨道）：echo server —— Rust 版 sandbox/rust/echo-server 的 Zig 镜像
 //
 // 学习要点（Rust / C++ 对照）：
 //   - Io.net.IpAddress / listen / accept：0.16 网络三件套（旧版是 std.net.Address）
