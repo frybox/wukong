@@ -2,7 +2,9 @@
 
 - **调研日期**：2026-08-22（所有 star 数 / 语言 / 许可证 / 活跃时间均为当日经 GitHub REST API 或已保存抓取结果的快照，未认证限额下抓取，star 数会随时间漂移）
 - **调研方式**：GitHub Search API + 仓库详情 API + README 全文（`Accept: application/vnd.github.raw+json`）+ HN Algolia + 官网/文档直接抓取（aider.chat、docs.continue.dev、docs.antigma.ai、neuralnoise.com、lucumr.pocoo.org）+ 本地 `~/research/harness/` 源码 grep（codex / grok-build / crush / zeroclaw / zerostack / deepseek-harness / fx / opencode / pi / pz / subzeroclaw / openinterpreter）。DDG/Bing 因反爬不可用。
-- **服务对象**：wukong——Linux-first 轻量级 TUI agent harness（Rust 完整版 + Zig ≤1MB 薄执行版 haomao，JSONL 执行协议，中文优先）。
+- **服务对象**：wukong——轻量级 TUI agent harness（Rust 完整版 + Zig ≤1MB 薄执行版 haomao，JSONL 执行协议）。
+
+> **口径修订（2026-08-22）**：调研完成于本方向修订之前；wukong 现为**三平台一等公民（Linux/Windows/macOS）、本地脑自带（不接云 provider）、多语言（中英双语优先）**。文中涉及"Linux-first / 中文优先"的交叉空位分析按修订前口径阅读——空位判断本身不受影响（三平台 + 双语 + 本地-only 的交叉位同样无人占据）。
 - **原则**：每个结论标注来源；搜不到/抓不到的一律写"未能验证"。
 - **与既有调研的关系**：本文不重复《轻量级-tui-agent-harness-开源调研.md》（通用/多 provider 竞争格局）与《harness与训练推理框架对照分析.md》（推理框架选型 + 11 个 harness 源码分析）的内容；本文只从"本地模型优先"角度补充。既有结论"完整 TUI agent 已是红海、体积卖点被 fx 等消解"在本文结论部分被引用与再检验。
 
