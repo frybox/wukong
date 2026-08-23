@@ -3,7 +3,7 @@
 // 只实现 Runtime 层语义 + JSONL 协议：不做 TUI / ACP / LLM / TLS，
 // Linux-only，strip 后 ≤1MB（NFR-1 硬门槛）。
 // 当前为骨架：仅打通构建链路；JSONL 协议与执行语义自 M1 起实现，
-// Zig 练手项目见 sandbox/zig/。
+// Zig 练手项目见 learning/zig/。
 
 const std = @import("std");
 const Io = std.Io;

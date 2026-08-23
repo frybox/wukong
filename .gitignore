@@ -9,3 +9,5 @@ Cargo.lock
 .zig-cache/
 zig-cache/
 zig-out/
+zig-pkg/
+dist/

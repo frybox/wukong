@@ -1,4 +1,4 @@
-// 练手项目 B（Zig 轨道）：echo server —— Rust 版 sandbox/rust/echo-server 的 Zig 镜像
+// 练手项目 B（Zig 轨道）：echo server —— Rust 版 learning/rust/echo-server 的 Zig 镜像
 //
 // 学习要点（Rust / C++ 对照）：
 //   - Io.net.IpAddress / listen / accept：0.16 网络三件套（旧版是 std.net.Address）
@@ -16,7 +16,7 @@
 //   zig build test
 //
 // 双实现 footprint 对照（2026-08-20，同机 strip 后）：
-//   见 sandbox/zig/cat 注释；本项目体量与 cat 同量级，正式对照以 M3 bench 为准
+//   见 learning/zig/cat 注释；本项目体量与 cat 同量级，正式对照以 M3 bench 为准
 
 const std = @import("std");
 const Io = std.Io;

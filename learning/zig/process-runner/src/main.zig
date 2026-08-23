@@ -1,4 +1,4 @@
-// 练手项目 C（Zig 轨道）：process runner —— Rust 版 sandbox/rust/process-runner 的 Zig 镜像
+// 练手项目 C（Zig 轨道）：process runner —— Rust 版 learning/rust/process-runner 的 Zig 镜像
 //
 // 学习要点（Rust / C++ 对照）：
 //   - std.process.spawn(io, SpawnOptions)：0.16 新签名（旧版是 Child.init(argv, gpa) + child.spawn()）
@@ -32,7 +32,7 @@
 //   Rust  release (opt3)         457,136 B
 //   Zig   ReleaseFast            524,168 B   ← 与 cat 同规律：比 Rust 默认 release 略大
 //   Zig   ReleaseSmall           149,240 B   ← 约 Rust 的 33%
-//   （Rust 侧是 sandbox/rust/process-runner 默认 release profile，非主仓 release-dist；仅供参考，
+//   （Rust 侧是 learning/rust/process-runner 默认 release profile，非主仓 release-dist；仅供参考，
 //     正式对照以 M3 统一 bench 套件为准——见产品方向第 6 节）
 
 const std = @import("std");
