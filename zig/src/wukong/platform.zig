@@ -298,6 +298,138 @@ pub fn connectUnix(io: Io, path: []const u8) ?net.Stream {
     return .{ .socket = .{ .handle = fd, .address = .{ .ip4 = .loopback(0) } } };
 }
 
+/// 监听 Unix 域 socket 并设为非阻塞，返回 listener fd（§13.5 单线程事件循环
+/// 用：accept 在每轮 I/O 批次内以 O_NONBLOCK 轮询，无需 accept 线程）。
+/// 返回的 fd 不做任何引擎登记，由 daemon 以 closeFd 直管（与 connectUnix
+/// 同源：裸 syscall 产物与 std.Io 互不干扰）。
+pub fn listenUnix(path: []const u8, backlog: u32) anyerror!i32 {
+    if (builtin.os.tag != .linux) return error.NotSupported;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const z = withZ(&pb, path) orelse return error.NameTooLong;
+    const raw = std.os.linux.socket(
+        std.os.linux.AF.UNIX,
+        std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC,
+        0,
+    );
+    const fd: i32 = switch (std.os.linux.errno(raw)) {
+        .SUCCESS => @intCast(raw),
+        else => |e| return errnoErr(e),
+    };
+    errdefer closeFd(fd);
+    var sa: std.os.linux.sockaddr.un = .{ .family = std.os.linux.AF.UNIX, .path = undefined };
+    @memset(&sa.path, 0);
+    @memcpy(sa.path[0..z.len], z);
+    const addr_len: std.os.linux.socklen_t =
+        @intCast(@offsetOf(std.os.linux.sockaddr.un, "path") + z.len + 1);
+    switch (std.os.linux.errno(std.os.linux.bind(fd, @ptrCast(&sa), addr_len))) {
+        .SUCCESS => {},
+        else => |e| return errnoErr(e),
+    }
+    switch (std.os.linux.errno(std.os.linux.listen(fd, backlog))) {
+        .SUCCESS => {},
+        else => |e| return errnoErr(e),
+    }
+    try setNonblock(fd);
+    return fd;
+}
+
+/// 设置 fd 非阻塞（fcntl F_GETFL/F_SETFL）。
+pub fn setNonblock(fd: i32) anyerror!void {
+    if (builtin.os.tag != .linux) return error.NotSupported;
+    const fl = std.os.linux.fcntl(fd, std.os.linux.F.GETFL, 0);
+    switch (std.os.linux.errno(fl)) {
+        .SUCCESS => {},
+        else => |e| return errnoErr(e),
+    }
+    var o: std.os.linux.O = @bitCast(@as(u32, @intCast(fl)));
+    o.NONBLOCK = true;
+    const rc = std.os.linux.fcntl(fd, std.os.linux.F.SETFL, @intCast(@as(u32, @bitCast(o))));
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => {},
+        else => |e| return errnoErr(e),
+    }
+}
+
+/// 非阻塞 accept4，成功返回 net.Stream（与 connectUnix 同形态）。无待接入
+/// 连接/错误 → null（事件循环靠 EAGAIN 判断本轮 accept 完毕）。
+/// 注意：accept4 的 flags 只接受 SOCK_CLOEXEC|SOCK_NONBLOCK（不含 SOCK_STREAM；
+/// 类型在 socket() 时已定，带上 SOCK_STREAM 会被内核以 EINVAL 拒绝）。
+pub fn acceptNb(fd: i32) ?net.Stream {
+    if (builtin.os.tag != .linux) return null;
+    const rc = std.os.linux.accept4(
+        fd,
+        null,
+        null,
+        @as(u32, std.os.linux.SOCK.CLOEXEC) |
+            @as(u32, std.os.linux.SOCK.NONBLOCK),
+    );
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => {},
+        else => return null,
+    }
+    return .{ .socket = .{ .handle = @intCast(rc), .address = .{ .ip4 = .loopback(0) } } };
+}
+
+/// 原始单次读取结果（事件循环逐连接消费，O_NONBLOCK）。
+pub const ReadResult = union(enum) {
+    data: usize,
+    again,
+    eof,
+    err,
+};
+
+/// 非阻塞 read（单次）。EOF（rc==0）与 EAGAIN 显式区分；其余 errno → err。
+pub fn readNb(fd: i32, buf: []u8) ReadResult {
+    if (builtin.os.tag != .linux) return .err;
+    const rc = std.os.linux.read(fd, buf.ptr, buf.len);
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => {
+            if (rc == 0) return .eof;
+            return .{ .data = rc };
+        },
+        .AGAIN => return .again,
+        else => return .err,
+    }
+}
+
+/// 原始单次写入结果。
+pub const WriteResult = union(enum) {
+    written: usize,
+    again,
+    err,
+};
+
+/// 非阻塞 write（单次）。EAGAIN → again（事件循环把剩余数据留到下一轮，
+/// 由 POLL.OUT 唤醒继续排空）；其余 errno → err。
+pub fn writeNb(fd: i32, data: []const u8) WriteResult {
+    if (builtin.os.tag != .linux) return .err;
+    const rc = std.os.linux.write(fd, data.ptr, data.len);
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => return .{ .written = rc },
+        .AGAIN => return .again,
+        else => return .err,
+    }
+}
+
+/// 非阻塞收尸（waitpid W.NOHANG）：子进程未退出 → null；已退出 → 退出码
+/// （signal 死亡折算 128+signo，与 shell 惯例一致）。ECHILD → null。
+pub fn reapNb(target_pid: i64) ?u32 {
+    if (builtin.os.tag != .linux) return null;
+    var status: u32 = 0;
+    const rc = std.os.linux.waitpid(@intCast(target_pid), &status, std.os.linux.W.NOHANG);
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => {},
+        // ECHILD（子进程已被 reap / 不存在）按未退出处理，避免死循环
+        else => return null,
+    }
+    if (rc == 0) return null; // 仍存活
+    if (std.os.linux.W.IFEXITED(status)) return std.os.linux.W.EXITSTATUS(status);
+    if (std.os.linux.W.IFSIGNALED(status)) {
+        return 128 + @as(u32, @intFromEnum(std.os.linux.W.TERMSIG(status)));
+    }
+    return null;
+}
+
 /// 原始写入（单次 write；fd 由调用方管理）。日志用，非 Linux 空操作。
 pub fn writeAll(fd: i32, data: []const u8) void {
     if (builtin.os.tag != .linux) return;
