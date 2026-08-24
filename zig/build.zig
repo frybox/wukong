@@ -38,6 +38,29 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(wukong);
 
+    // M2.5 ⑨ bench（NFR-1）：直接 fork vs haomao JSONL 托管往返延迟量测。
+    // 独立产物，wukong 本体不 import；`zig build bench` 构建+运行，
+    // tests/bench/wukong_bench.sh 以 ReleaseFast 前缀树驱动。
+    const bench = b.addExecutable(.{
+        .name = "wukong-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wukong/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .imports = &.{
+                .{ .name = "haomao_protocol", .module = protocol_mod },
+            },
+        }),
+    });
+    b.installArtifact(bench);
+
+    const run_bench = b.addRunArtifact(bench);
+    run_bench.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run_bench.addArgs(args);
+    const bench_step = b.step("bench", "运行 NFR-1 实例级往返延迟基准（直接 fork vs haomao JSONL）");
+    bench_step.dependOn(&run_bench.step);
+
     const run_haomao = b.addRunArtifact(haomao);
     run_haomao.step.dependOn(b.getInstallStep());
     if (b.args) |args| run_haomao.addArgs(args);
