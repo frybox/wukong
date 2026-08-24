@@ -18,6 +18,7 @@ pub const Command = union(enum) {
     kill_server,
     task_spawn: struct { name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: ?[]const u8 },
     task_list,
+    task_tree,
     task_events: struct { task_id: u64, since: u64 },
     task_kill: u64, // task_id
     session_list,
@@ -110,17 +111,26 @@ fn hello(fr: *net.Stream.Reader, fw: *net.Stream.Writer, gpa: std.mem.Allocator,
     }
 }
 
+/// 嵌套上下文（阶段 3 nested wukong）：由 WUKONG env 解析，标识"我是被实例
+/// 拉起的子 client"时的会话归属与父任务 id。
+const NestedCtx = struct {
+    session_id: u64,
+    parent_task_id: ?u64,
+};
+
 fn dispatch(
     cmd: Command,
     fr: *net.Stream.Reader,
     fw: *net.Stream.Writer,
     gpa: std.mem.Allocator,
     out: *Io.File.Writer,
-    nested: ?u64,
+    nested: ?NestedCtx,
 ) u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    // task tree 复用 task_list IPC，渲染侧按父链缩进（见 task_list_ok 分支）。
+    const is_tree = (cmd == .task_tree);
 
     const req: ipc.Request = switch (cmd) {
         .info => .{ .info = .{ .id = 1 } },
@@ -130,9 +140,10 @@ fn dispatch(
                 printOut(out, "wukong: session not found\n", .{});
                 return 2;
             };
-            break :blk .{ .task_spawn = .{ .id = 1, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = sid } };
+            break :blk .{ .task_spawn = .{ .id = 1, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = sid, .parent_task_id = if (nested) |n| n.parent_task_id else null } };
         },
         .task_list => .{ .task_list = .{ .id = 1 } },
+        .task_tree => .{ .task_list = .{ .id = 1 } },
         .task_events => |t| .{ .task_events = .{ .id = 1, .task_id = t.task_id, .since = t.since } },
         .task_kill => |task_id| .{ .task_kill = .{ .id = 1, .task_id = task_id } },
         .session_list => .{ .session_list = .{ .id = 1 } },
@@ -153,7 +164,10 @@ fn dispatch(
         .info_ok => |r| {
             printOut(out, "pid={d}\n", .{r.pid});
             printOut(out, "socket={s}\n", .{r.socket});
-            if (nested) |ns| printOut(out, "nested_session={d}\n", .{ns});
+            if (nested) |ns| {
+                printOut(out, "nested_session={d}\n", .{ns.session_id});
+                if (ns.parent_task_id) |pt| printOut(out, "nested_task={d}\n", .{pt});
+            }
             printOut(out, "server_version={s}\n", .{r.server_version});
             printOut(out, "protocol_version={d}\n", .{r.protocol_version});
             return 0;
@@ -167,9 +181,15 @@ fn dispatch(
             return 0;
         },
         .task_list_ok => |r| {
-            // 列名简单对齐：task_id/name/state/session/pid/events/exited/drained
+            if (is_tree) {
+                renderTaskTree(out, r.tasks);
+                return 0;
+            }
+            // 列名简单对齐：task_id/name/state/session/pid/events/exited/drained，
+            // 末尾为嵌套归属与资源记账（parent=0 独立任务；children=直接子任务，
+            // descendants=子树累计派生，subtree_running=子树当前未终结）。
             for (r.tasks) |t| {
-                printOut(out, "{d}\t{s}\t{s}\tsession={d}\tpid={d}\tevents={d}\texited={s}\tdrained={s}\n", .{
+                printOut(out, "{d}\t{s}\t{s}\tsession={d}\tpid={d}\tevents={d}\texited={s}\tdrained={s}\tparent={d}\tchildren={d}\tdescendants={d}\tsubtree_running={d}\n", .{
                     t.task_id,
                     t.name,
                     t.state,
@@ -178,6 +198,10 @@ fn dispatch(
                     t.events,
                     if (t.exited) "y" else "n",
                     if (t.drained) "y" else "n",
+                    t.parent_id,
+                    t.children,
+                    t.descendants,
+                    t.subtree_running,
                 });
             }
             return 0;
@@ -217,6 +241,32 @@ fn dispatch(
             printOut(out, "wukong: unexpected response\n", .{});
             return 2;
         },
+    }
+}
+
+/// task tree 渲染（阶段 3 nested wukong）：从独立任务（parent_id=0）出发按父链
+/// 递归缩进打印，子任务缩进一层。tasks 按派生顺序（子 > 父，id 单调递增），
+/// 父链有向无环故必然终止。孤儿（父不在表内）兜底归入根层。
+fn renderTaskTree(out: *Io.File.Writer, tasks: []const ipc.TaskSummary) void {
+    for (tasks) |t| {
+        if (isTreeRoot(t, tasks)) renderTreeNode(out, tasks, t, 0);
+    }
+}
+
+fn isTreeRoot(t: ipc.TaskSummary, tasks: []const ipc.TaskSummary) bool {
+    if (t.parent_id == 0) return true;
+    for (tasks) |x| if (x.task_id == t.parent_id) return false;
+    return true; // 孤儿 → 兜底根
+}
+
+fn renderTreeNode(out: *Io.File.Writer, tasks: []const ipc.TaskSummary, t: ipc.TaskSummary, depth: usize) void {
+    var i: usize = 0;
+    while (i < depth) : (i += 1) printOut(out, "  ", .{});
+    printOut(out, "#{d} {s} [{s}] session={d} subtree_running={d} descendants={d}\n", .{
+        t.task_id, t.name, t.state, t.session_id, t.subtree_running, t.descendants,
+    });
+    for (tasks) |c| {
+        if (c.parent_id == t.task_id) renderTreeNode(out, tasks, c, depth + 1);
     }
 }
 
@@ -378,7 +428,7 @@ fn resolveSessionRef(
     fw: *net.Stream.Writer,
     out: *Io.File.Writer,
     ref: ?[]const u8,
-    nested: ?u64,
+    nested: ?NestedCtx,
 ) ?u64 {
     if (ref) |r| {
         if (std.fmt.parseInt(u64, r, 10)) |id| {
@@ -402,20 +452,26 @@ fn resolveSessionRef(
             }
         }
     }
-    return nested orelse 1;
+    return if (nested) |n| n.session_id else 1;
 }
 
-/// 从 WUKONG env 解析嵌套会话：格式 "<socket>,<daemon pid>,<session id>"。
+/// 从 WUKONG env 解析嵌套上下文：格式 "<socket>,<daemon pid>,<session id>
+/// [,<task id>]"（末位为父任务 id，阶段 3 nested wukong；旧版/缺省 → 独立）。
 /// socket 字段须与当前 daemon socket 一致才认定"我是被实例拉起的子 client"，
 /// 避免误认别家 daemon 的 WUKONG（§13.3）。
-fn nestedSession(env_map: *const std.process.Environ.Map, socket: []const u8) ?u64 {
+fn nestedSession(env_map: *const std.process.Environ.Map, socket: []const u8) ?NestedCtx {
     const wukong = env_map.get("WUKONG") orelse return null;
     var it = std.mem.splitScalar(u8, wukong, ',');
     const sock = it.next() orelse return null;
     _ = it.next() orelse return null; // daemon pid（本阶段不用）
     const sess_str = it.next() orelse return null;
     if (!std.mem.eql(u8, sock, socket)) return null;
-    return std.fmt.parseInt(u64, sess_str, 10) catch null;
+    const session_id = std.fmt.parseInt(u64, sess_str, 10) catch return null;
+    const parent_task_id: ?u64 = if (it.next()) |tid|
+        std.fmt.parseInt(u64, tid, 10) catch null
+    else
+        null;
+    return .{ .session_id = session_id, .parent_task_id = parent_task_id };
 }
 
 /// 读一行并解析为 Response。读失败/EOF/解析失败 → null（daemon 不可达）。

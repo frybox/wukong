@@ -90,7 +90,7 @@ fn attachCommand(root: *const std.process.Init) u8 {
     return client.run(root, .{ .attach = .{ .session = session_ref, .since = since } });
 }
 
-/// `wukong task <sub>`：spawn <name> / list / events <id> [--since N] / kill <id>。
+/// `wukong task <sub>`：spawn <name> / list / tree / events <id> [--since N] / kill <id>。
 fn taskCommand(root: *const std.process.Init) u8 {
     var it = root.minimal.args.iterate();
     _ = it.next(); // argv[0]
@@ -183,6 +183,9 @@ fn taskCommand(root: *const std.process.Init) u8 {
     if (std.mem.eql(u8, sub, "list")) {
         return client.run(root, .task_list);
     }
+    if (std.mem.eql(u8, sub, "tree")) {
+        return client.run(root, .task_tree);
+    }
     if (std.mem.eql(u8, sub, "events")) {
         const id_str = it.next() orelse {
             usage();
@@ -235,6 +238,7 @@ fn usage() void {
         \\  wukong kill-server  停止守护进程
         \\  wukong task spawn <name> [--session <会话>] [--cmd <命令> | --goal <目标>]  派生任务到会话（--cmd 单步 / --goal 换行分隔多步）
         \\  wukong task list           列出任务（id/名称/状态/会话/事件数）
+        \\  wukong task tree           按嵌套父链树形列出任务（含子树记账）
         \\  wukong task events <id> [--since N]  回放任务事件
         \\  wukong task kill <id>      终止任务（SIGTERM）
         \\  wukong session list        列出会话（id/名称/任务数/事件数）

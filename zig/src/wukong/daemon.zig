@@ -91,6 +91,15 @@ const Task = struct {
     exited: bool = false,
     drained: bool = false,
     finalized: bool = false,
+    /// 嵌套归属（阶段 3 nested wukong）：父任务 id（0 = 独立任务）。
+    /// spawn 时由 WUKONG env 携带的 task id 落账；父任务须已存在。
+    parent_id: u64 = 0,
+    /// 资源记账：直接子任务数 / 子树累计派生数（不含自身）/ 子树当前
+    /// 未终结任务数。spawn 时沿祖先链 +1，finalize 时沿祖先链减
+    /// subtree_running（descendants/children 为累计只增不减）。
+    children: u64 = 0,
+    descendants: u64 = 0,
+    subtree_running: u64 = 0,
 
     const TaskEvent = struct {
         seq: u64,
@@ -595,7 +604,7 @@ fn requestFrame(s: *State, c: *Conn, line: []const u8) bool {
                     appendErr(s, c, t.id, "session_not_found", "no such session");
                     return true;
                 };
-            const task = spawnTask(s, t.name, t.cmd, t.goal, session) catch |e| {
+            const task = spawnTask(s, t.name, t.cmd, t.goal, session, t.parent_task_id) catch |e| {
                 appendErr(s, c, t.id, "spawn_failed", @errorName(e));
                 return true;
             };
@@ -869,6 +878,14 @@ fn checkFinalize(s: *State, t: *Task) void {
     t.rbuf.deinit(s.gpa);
     t.rbuf = .empty;
     s.running_tasks -= 1;
+    // 祖先链记账回滚：任务终结 → 沿父链每个祖先 subtree_running -1（descendants
+    // 与 children 为累计派生数只增不减，不随终结递减）。任务 id 单调递增保证链
+    // 有向无环；防御性下限 0 防欠账。
+    var anc = t;
+    while (anc.parent_id != 0) {
+        anc = findTask(s, anc.parent_id) orelse break;
+        if (anc.subtree_running > 0) anc.subtree_running -= 1;
+    }
     s.log.log("task {d} finalized", .{t.id});
 }
 
@@ -886,9 +903,11 @@ fn reaperStep(s: *State) void {
 /// 派生一个 agent 实例任务：socketpair 传上行 fd（daemon 端 CLOEXEC 防泄入
 /// 后续实例，子端清 CLOEXEC 随 fork+exec 继承），单线程内登记，无线程派生。
 /// cmd 非空时透传给实例（`--cmd=<shell>`，实例驱动 haomao 真实执行，M2.5 ③）。
-/// session 为目标会话（事件入其台账，WUKONG env 注入会话 id）。返回已登记的
-/// *Task；任何失败路径回滚登记与 running_tasks，不留 stuck 任务阻塞 exit-empty。
-fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: *Session) !*Task {
+/// session 为目标会话（事件入其台账，WUKONG env 注入会话 id）。parent_id 为
+/// 嵌套归属（阶段 3 nested wukong）：直接父任务 id（无效 → 独立任务），spawn
+/// 成功后沿祖先链做资源记账（见下）。返回已登记的 *Task；任何失败路径回滚登记
+/// 与 running_tasks，不留 stuck 任务阻塞 exit-empty。
+fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: *Session, parent_id: ?u64) !*Task {
     if (s.running_tasks >= max_tasks) return error.ResourceLimit;
     const task = try s.gpa.create(Task);
     errdefer s.gpa.destroy(task);
@@ -937,11 +956,12 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
     if (goal_arg) |ga| argv[4 + has_cmd] = ga;
 
     // WUKONG env：通知实例（及其后代 haomao→bash，因实例不重设 env 而继承）
-    // 所在 socket / daemon pid / 会话 id，供 client 侧嵌套识别与任务归属
-    // （§13.3）。克隆 daemon 环境 + 注入，spawn 拷贝进子进程后即可释放。
+    // 所在 socket / daemon pid / 会话 id / 本任务 id（末位供嵌套 client 识别
+    // 父任务，阶段 3 nested wukong，§13.3）。克隆 daemon 环境 + 注入，spawn
+    // 拷贝进子进程后即可释放。
     var env_map = std.process.Environ.Map.clone(s.environ, s.gpa) catch |e| return e;
     defer env_map.deinit();
-    const wukong_val = try std.fmt.allocPrint(a, "{s},{d},{d}", .{ s.paths.socket, platform.pid(), session.id });
+    const wukong_val = try std.fmt.allocPrint(a, "{s},{d},{d},{d}", .{ s.paths.socket, platform.pid(), session.id, task.id });
     try env_map.put("WUKONG", wukong_val);
 
     const child = std.process.spawn(s.io, .{
@@ -962,6 +982,24 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
     };
     s.running_tasks += 1;
     session.task_count += 1;
+
+    // 嵌套归属与祖先链记账（阶段 3 nested wukong）：父任务存在才落账（无效 id
+    // → 独立任务）。直接父 children+1；父及其祖先 descendants+1、subtree_running+1。
+    // descendants/children 为累计派生数只增不减；subtree_running 随 finalize 递减
+    // （见 checkFinalize）。任务 id 单调递增（子 > 父）→ 祖先链有向无环，walk 终止。
+    if (parent_id) |pid| {
+        if (findTask(s, pid)) |p| {
+            task.parent_id = p.id;
+            p.children += 1;
+            var anc = p;
+            while (true) {
+                anc.descendants += 1;
+                anc.subtree_running += 1;
+                if (anc.parent_id == 0) break;
+                anc = findTask(s, anc.parent_id) orelse break;
+            }
+        }
+    }
 
     s.log.log("task {d} spawned name={s} cmd={s} pid={d} session={d}", .{ task.id, task.name, cmd orelse "", task.pid, session.id });
     return task;
@@ -1029,6 +1067,10 @@ fn snapshotTasks(s: *State, a: std.mem.Allocator) ![]ipc.TaskSummary {
             .events = t.seq,
             .exited = t.exited,
             .drained = t.drained,
+            .parent_id = t.parent_id,
+            .children = t.children,
+            .descendants = t.descendants,
+            .subtree_running = t.subtree_running,
         };
     }
     return tasks;

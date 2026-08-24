@@ -25,7 +25,15 @@ pub const Request = union(enum) {
     hello: struct { protocol_version: u32 },
     info: struct { id: u64 },
     kill_server: struct { id: u64 },
-    task_spawn: struct { id: u64, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session_id: ?u64 },
+    task_spawn: struct {
+        id: u64,
+        name: []const u8,
+        cmd: ?[]const u8,
+        goal: ?[]const u8,
+        session_id: ?u64,
+        /// 嵌套归属（阶段 3 nested wukong）：父任务 id，缺省 → 独立任务。
+        parent_task_id: ?u64,
+    },
     task_list: struct { id: u64 },
     task_events: struct { id: u64, task_id: u64, since: u64 },
     task_kill: struct { id: u64, task_id: u64 },
@@ -36,7 +44,10 @@ pub const Request = union(enum) {
 };
 
 /// 任务摘要（task_list_ok 元素；state 为 "running"/"done" 派生串，
-/// exited/drained 为 §13.4 两事件的原始标志）。
+/// exited/drained 为 §13.4 两事件的原始标志）。parent_id 为嵌套归属
+/// （0 = 独立任务）；children/descendants/subtree_running 为资源记账
+/// （阶段 3 nested wukong）：直接子任务数 / 子树累计派生数（不含自身）/
+/// 子树当前未终结任务数。
 pub const TaskSummary = struct {
     task_id: u64,
     name: []const u8,
@@ -46,6 +57,10 @@ pub const TaskSummary = struct {
     events: u64,
     exited: bool,
     drained: bool,
+    parent_id: u64,
+    children: u64,
+    descendants: u64,
+    subtree_running: u64,
 };
 
 /// 回放事件（task_events_ok 元素；event 为 {"type":..} JSON 对象）。
@@ -139,7 +154,12 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
             if (v == .null) null else try intField(v, u64)
         else
             null;
-        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .goal = goal, .session_id = session_id } };
+        // parent_task_id 可选（阶段 3 nested wukong 嵌套归属）：缺省 → null
+        const parent_task_id: ?u64 = if (obj.get("parent_task_id")) |v|
+            if (v == .null) null else try intField(v, u64)
+        else
+            null;
+        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .goal = goal, .session_id = session_id, .parent_task_id = parent_task_id } };
     }
     if (std.mem.eql(u8, type_name, "task_list")) {
         return .{ .task_list = .{ .id = try reqId(obj) } };
@@ -268,6 +288,13 @@ pub fn parseResponse(a: std.mem.Allocator, line: []const u8) Error!Response {
                 .events = try intField(to.get("events") orelse return error.InvalidParams, u64),
                 .exited = try boolField(to, "exited"),
                 .drained = try boolField(to, "drained"),
+                .parent_id = if (to.get("parent_id")) |v|
+                    if (v == .null) 0 else try intField(v, u64)
+                else
+                    0,
+                .children = try intField(to.get("children") orelse return error.InvalidParams, u64),
+                .descendants = try intField(to.get("descendants") orelse return error.InvalidParams, u64),
+                .subtree_running = try intField(to.get("subtree_running") orelse return error.InvalidParams, u64),
             };
         }
         return .{ .task_list_ok = .{ .id = id, .tasks = tasks } };
@@ -371,7 +398,7 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         }, SO),
         .info => |i| std.json.Stringify.valueAlloc(a, .{ .type = "info", .id = i.id }, SO),
         .kill_server => |k| std.json.Stringify.valueAlloc(a, .{ .type = "kill_server", .id = k.id }, SO),
-        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = t.session_id }, SO),
+        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = t.session_id, .parent_task_id = t.parent_task_id }, SO),
         .task_list => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_list", .id = t.id }, SO),
         .task_events => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_events", .id = t.id, .task_id = t.task_id, .since = t.since }, SO),
         .task_kill => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_kill", .id = t.id, .task_id = t.task_id }, SO),
@@ -493,11 +520,18 @@ test "responseLine/parseResponse 往返" {
     defer arena.deinit();
     const a = arena.allocator();
 
+    var roundtrips = [_]TaskSummary{
+        .{ .task_id = 1, .name = "parent", .state = "done", .session_id = 1, .pid = 11, .events = 4, .exited = true, .drained = true, .parent_id = 0, .children = 1, .descendants = 2, .subtree_running = 0 },
+        .{ .task_id = 2, .name = "child", .state = "running", .session_id = 1, .pid = 22, .events = 2, .exited = false, .drained = false, .parent_id = 1, .children = 1, .descendants = 1, .subtree_running = 1 },
+        .{ .task_id = 3, .name = "grand", .state = "running", .session_id = 1, .pid = 33, .events = 1, .exited = false, .drained = false, .parent_id = 2, .children = 0, .descendants = 0, .subtree_running = 0 },
+    };
+
     const infos = [_]Response{
         .{ .hello_ok = .{ .protocol_version = 1, .server_version = server_version } },
         .{ .info_ok = .{ .id = 1, .pid = 1234, .socket = "/tmp/x.sock", .protocol_version = 1, .server_version = server_version } },
         .{ .shutdown_ack = .{ .id = 5 } },
         .{ .@"error" = .{ .id = null, .code = "permission_denied", .message = "uid mismatch" } },
+        .{ .task_list_ok = .{ .id = 6, .tasks = &roundtrips } },
     };
     for (infos) |r| {
         const line = try responseLine(a, r);
@@ -528,6 +562,11 @@ test "parseRequest：task_spawn/list/events/kill + 缺字段报错" {
     try testing.expectEqualStrings("echo one\necho two", s3.task_spawn.goal.?);
     try testing.expect(s3.task_spawn.cmd == null);
 
+    // parent_task_id 可选（阶段 3 nested wukong 嵌套归属）：缺省 → null
+    try testing.expect(s.task_spawn.parent_task_id == null);
+    const s4 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":8,\"name\":\"demo\",\"parent_task_id\":7}");
+    try testing.expectEqual(@as(?u64, 7), s4.task_spawn.parent_task_id);
+
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"cmd\":42}"));
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"goal\":42}"));
 
@@ -555,9 +594,9 @@ test "requestLine/parseRequest 往返（task_*）" {
     const a = arena.allocator();
 
     const reqs = [_]Request{
-        .{ .task_spawn = .{ .id = 1, .name = "demo", .cmd = null, .goal = null, .session_id = null } },
-        .{ .task_spawn = .{ .id = 2, .name = "demo", .cmd = "echo hi", .goal = null, .session_id = 5 } },
-        .{ .task_spawn = .{ .id = 10, .name = "multi", .cmd = null, .goal = "echo one\necho two", .session_id = null } },
+        .{ .task_spawn = .{ .id = 1, .name = "demo", .cmd = null, .goal = null, .session_id = null, .parent_task_id = null } },
+        .{ .task_spawn = .{ .id = 2, .name = "demo", .cmd = "echo hi", .goal = null, .session_id = 5, .parent_task_id = 9 } },
+        .{ .task_spawn = .{ .id = 10, .name = "multi", .cmd = null, .goal = "echo one\necho two", .session_id = null, .parent_task_id = null } },
         .{ .task_list = .{ .id = 3 } },
         .{ .task_events = .{ .id = 4, .task_id = 9, .since = 4 } },
         .{ .task_kill = .{ .id = 5, .task_id = 9 } },
@@ -691,7 +730,7 @@ test "parseResponse：task_list_ok 解析 TaskSummary" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const r = try parseResponse(a, "{\"type\":\"task_list_ok\",\"id\":1,\"tasks\":[{\"task_id\":7,\"name\":\"demo\",\"state\":\"done\",\"session_id\":1,\"pid\":1234,\"events\":3,\"exited\":true,\"drained\":true},{\"task_id\":8,\"name\":\"x\",\"state\":\"running\",\"session_id\":2,\"pid\":-1,\"events\":0,\"exited\":false,\"drained\":false}]}");
+    const r = try parseResponse(a, "{\"type\":\"task_list_ok\",\"id\":1,\"tasks\":[{\"task_id\":7,\"name\":\"demo\",\"state\":\"done\",\"session_id\":1,\"pid\":1234,\"events\":3,\"exited\":true,\"drained\":true,\"parent_id\":0,\"children\":1,\"descendants\":1,\"subtree_running\":0},{\"task_id\":8,\"name\":\"x\",\"state\":\"running\",\"session_id\":2,\"pid\":-1,\"events\":0,\"exited\":false,\"drained\":false,\"parent_id\":7,\"children\":0,\"descendants\":0,\"subtree_running\":1}]}");
     try testing.expect(r == .task_list_ok);
     try testing.expectEqual(@as(usize, 2), r.task_list_ok.tasks.len);
 
@@ -704,12 +743,22 @@ test "parseResponse：task_list_ok 解析 TaskSummary" {
     try testing.expectEqual(@as(u64, 3), t.events);
     try testing.expect(t.exited);
     try testing.expect(t.drained);
+    try testing.expectEqual(@as(u64, 0), t.parent_id);
+    try testing.expectEqual(@as(u64, 1), t.children);
+    try testing.expectEqual(@as(u64, 1), t.descendants);
+    try testing.expectEqual(@as(u64, 0), t.subtree_running);
 
     const t2 = r.task_list_ok.tasks[1];
     try testing.expectEqual(@as(u64, 2), t2.session_id);
     try testing.expectEqual(@as(i64, -1), t2.pid);
     try testing.expect(!t2.exited);
     try testing.expect(!t2.drained);
+    try testing.expectEqual(@as(u64, 7), t2.parent_id);
+    try testing.expectEqual(@as(u64, 1), t2.subtree_running);
+
+    // 记账字段缺失 → InvalidParams（children/descendants/subtree_running 必填，
+    // parent_id 缺省兜底 0 已在上面 r 中覆盖）。
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"task_list_ok\",\"id\":1,\"tasks\":[{\"task_id\":1,\"name\":\"a\",\"state\":\"done\",\"session_id\":1,\"pid\":1,\"events\":0,\"exited\":true,\"drained\":true,\"parent_id\":0}]}"));
 }
 
 test "parseResponse：task_events_ok 解析 EventView" {
@@ -740,6 +789,10 @@ test "responseLine/parseResponse 往返（task_*）" {
         .events = 2,
         .exited = false,
         .drained = false,
+        .parent_id = 0,
+        .children = 0,
+        .descendants = 0,
+        .subtree_running = 0,
     }};
     var events = [_]EventView{.{
         .seq = 1,
