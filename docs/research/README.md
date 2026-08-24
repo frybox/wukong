@@ -20,6 +20,7 @@
 
 - **[执行层生态位复核调研.md](执行层与supervisor/执行层生态位复核调研.md)** —— 执行层独立产品化的竞品复核：fx 移除沙箱、新入口清单（OpenShell / agentsh / gob / pilotty 等）、"无同形竞品、窗口收窄"结论、OpenClaw Gateway 架构要点。
 - **[AI-native-OS与多智能体supervisor调研.md](执行层与supervisor/AI-native-OS与多智能体supervisor调研.md)** —— 六类生态盘点：自称 Agent OS 的项目、终端 supervisor、单机多智能体编排、AI shell/终端、进程化+沙箱 runtime、个人常驻助手 OS。
+- **[codex-app-server进程架构调研.md](执行层与supervisor/codex-app-server进程架构调研.md)** —— codex app-server 四 crate 源码深挖：短命 spawner + 常驻 app-server 拓扑、单进程内 agent loop、双写状态与 resume 二分法、token 预算与 compaction 窗口链、持久化白名单；对照 wukong 的可复用点与需警惕点。
 
 ## 模型与训练/
 

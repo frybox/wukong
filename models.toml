@@ -1,0 +1,85 @@
+# models.toml —— 分级配脑产品内数据文件（v1）
+#
+# 用途：daemon 按机器硬件选模型档位、TUI 展示模型、事件归因（tier/model 字段取值来源）。
+# 契约见 docs/数据飞轮数据契约.md §7。本期只落地数据文件，不做运行时代码（需求 FR-2）。
+#
+# 约定：
+#   - tier.name 即事件里的 tier 字段。
+#   - model.context 为"契约里可安全使用的窗口上限"（已乘 0.8 安全系数）。
+#   - tool_call = false 的模型仅作思考增强，不直接调用工具。
+#   - verified 为该模型条目通过真实来源验证的日期（对齐 docs/research/模型与训练/模型侧关键事实验证.md）。
+
+[meta]
+version = 1
+
+# ---- 硬件档位 ----
+
+[[tiers]]
+name = "16g"
+min_vram_gb = 12
+recommended = "qwen3-4b"
+models = ["qwen3-4b"]
+
+[[tiers]]
+name = "24g"
+min_vram_gb = 20
+recommended = "qwen35-4b"
+models = ["qwen35-4b", "qwen3-4b", "qwen3-8b"]
+
+[[tiers]]
+name = "32g"
+min_vram_gb = 28
+recommended = "qwen3-8b"
+models = ["qwen3-8b", "qwen35-4b"]
+
+[[tiers]]
+name = "48g+"
+min_vram_gb = 40
+recommended = "qwen35-4b"
+models = ["qwen35-4b", "qwen3-8b", "glm-z1-9b"]
+
+# ---- 模型清单 ----
+
+[[models]]
+id = "qwen35-4b"
+hf_id = "Qwen/Qwen3.5-4B"
+params_b = 4
+quant = "q4_k_m"
+context = 131072
+tool_call = true
+locale = ["zh", "en"]
+license = "qwen"
+verified = "2026-08-24"
+
+[[models]]
+id = "qwen3-4b"
+hf_id = "Qwen/Qwen3-4B-Instruct-2507"
+params_b = 4
+quant = "q4_k_m"
+context = 131072
+tool_call = true
+locale = ["zh", "en"]
+license = "qwen"
+verified = "2026-08-24"
+
+[[models]]
+id = "qwen3-8b"
+hf_id = "Qwen/Qwen3-8B"
+params_b = 8
+quant = "q4_k_m"
+context = 131072
+tool_call = true
+locale = ["zh", "en"]
+license = "qwen"
+verified = "2026-08-24"
+
+[[models]]
+id = "glm-z1-9b"
+hf_id = "zai-org/GLM-Z1-9B"
+params_b = 9
+quant = "q4_k_m"
+context = 32768
+tool_call = false
+locale = ["zh", "en"]
+license = "glm"
+verified = "2026-08-24"
