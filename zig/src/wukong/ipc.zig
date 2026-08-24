@@ -25,7 +25,7 @@ pub const Request = union(enum) {
     hello: struct { protocol_version: u32 },
     info: struct { id: u64 },
     kill_server: struct { id: u64 },
-    task_spawn: struct { id: u64, name: []const u8, cmd: ?[]const u8, session_id: ?u64 },
+    task_spawn: struct { id: u64, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session_id: ?u64 },
     task_list: struct { id: u64 },
     task_events: struct { id: u64, task_id: u64, since: u64 },
     task_kill: struct { id: u64, task_id: u64 },
@@ -128,12 +128,18 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
             if (v != .string) return error.InvalidParams else v.string
         else
             null;
+        // goal 可选（M2.5 ⑩ 多步 plan，换行分隔步骤）：语义同 cmd（互斥由
+        // 客户端 CLI 保证；协议层两者独立可选，实例侧 goal 优先）。
+        const goal: ?[]const u8 = if (obj.get("goal")) |v|
+            if (v != .string) return error.InvalidParams else v.string
+        else
+            null;
         // session_id 可选：缺省 → null（daemon 归默认会话）；显式 null 等同缺省
         const session_id: ?u64 = if (obj.get("session_id")) |v|
             if (v == .null) null else try intField(v, u64)
         else
             null;
-        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .session_id = session_id } };
+        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .goal = goal, .session_id = session_id } };
     }
     if (std.mem.eql(u8, type_name, "task_list")) {
         return .{ .task_list = .{ .id = try reqId(obj) } };
@@ -365,7 +371,7 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         }, SO),
         .info => |i| std.json.Stringify.valueAlloc(a, .{ .type = "info", .id = i.id }, SO),
         .kill_server => |k| std.json.Stringify.valueAlloc(a, .{ .type = "kill_server", .id = k.id }, SO),
-        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .session_id = t.session_id }, SO),
+        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = t.session_id }, SO),
         .task_list => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_list", .id = t.id }, SO),
         .task_events => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_events", .id = t.id, .task_id = t.task_id, .since = t.since }, SO),
         .task_kill => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_kill", .id = t.id, .task_id = t.task_id }, SO),
@@ -515,8 +521,15 @@ test "parseRequest：task_spawn/list/events/kill + 缺字段报错" {
 
     const s2 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":2,\"name\":\"demo\",\"cmd\":\"echo hi\"}");
     try testing.expectEqualStrings("echo hi", s2.task_spawn.cmd.?);
+    try testing.expect(s2.task_spawn.goal == null); // goal 缺省 → null
+
+    // goal 可选（M2.5 ⑩ 多步 plan）；类型错误 → InvalidParams
+    const s3 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":4,\"name\":\"multi\",\"goal\":\"echo one\\necho two\"}");
+    try testing.expectEqualStrings("echo one\necho two", s3.task_spawn.goal.?);
+    try testing.expect(s3.task_spawn.cmd == null);
 
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"cmd\":42}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"goal\":42}"));
 
     const l = try parseRequest(a, "{\"type\":\"task_list\",\"id\":2}");
     try testing.expect(l == .task_list);
@@ -542,8 +555,9 @@ test "requestLine/parseRequest 往返（task_*）" {
     const a = arena.allocator();
 
     const reqs = [_]Request{
-        .{ .task_spawn = .{ .id = 1, .name = "demo", .cmd = null, .session_id = null } },
-        .{ .task_spawn = .{ .id = 2, .name = "demo", .cmd = "echo hi", .session_id = 5 } },
+        .{ .task_spawn = .{ .id = 1, .name = "demo", .cmd = null, .goal = null, .session_id = null } },
+        .{ .task_spawn = .{ .id = 2, .name = "demo", .cmd = "echo hi", .goal = null, .session_id = 5 } },
+        .{ .task_spawn = .{ .id = 10, .name = "multi", .cmd = null, .goal = "echo one\necho two", .session_id = null } },
         .{ .task_list = .{ .id = 3 } },
         .{ .task_events = .{ .id = 4, .task_id = 9, .since = 4 } },
         .{ .task_kill = .{ .id = 5, .task_id = 9 } },

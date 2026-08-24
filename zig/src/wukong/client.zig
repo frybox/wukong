@@ -16,7 +16,7 @@ const net = Io.net;
 pub const Command = union(enum) {
     info,
     kill_server,
-    task_spawn: struct { name: []const u8, cmd: ?[]const u8, session: ?[]const u8 },
+    task_spawn: struct { name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: ?[]const u8 },
     task_list,
     task_events: struct { task_id: u64, since: u64 },
     task_kill: u64, // task_id
@@ -130,7 +130,7 @@ fn dispatch(
                 printOut(out, "wukong: session not found\n", .{});
                 return 2;
             };
-            break :blk .{ .task_spawn = .{ .id = 1, .name = t.name, .cmd = t.cmd, .session_id = sid } };
+            break :blk .{ .task_spawn = .{ .id = 1, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = sid } };
         },
         .task_list => .{ .task_list = .{ .id = 1 } },
         .task_events => |t| .{ .task_events = .{ .id = 1, .task_id = t.task_id, .since = t.since } },

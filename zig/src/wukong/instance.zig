@@ -1,11 +1,13 @@
 // wukong agent 实例进程（`--internal-instance`，架构设计 §13.4）
 //
 // 由 daemon 拉起：socketpair 子端随 fork+exec 以非 CLOEXEC fd 继承，
-// `--uplink-fd=N` 指定 fd 号。实例在自身进程内跑 agent loop 骨架——
-// M2.5 ② 为合成事件序列，M2.5 ③ 起工具步真实执行：定位兄弟二进制
-// haomao，经 JSONL 驱动 run_shell（bash -lc <cmd>；--cmd 缺省 "echo hi"），
-// 输出/退出码流回事件流（instance_exit 携带工具退出码）。真实 agent loop
-// （思考步/本地脑/工具编排）后续替换本骨架。
+// `--uplink-fd=N` 指定 fd 号。实例在自身进程内跑真实 agent loop（M2.5 ⑩）：
+// 任务目标（--goal 换行步骤 / --cmd 单步 / 缺省 "echo hi"）→ 规划 → 逐步骤
+// 真实执行——每步 = thinking（步骤推理）+ tool_call + 经 JSONL 驱动兄弟
+// 二进制 haomao 的 run_shell（bash -lc <cmd>）+ output（stdout+stderr 合并），
+// 退出码回喂决策层（agent_loop.decide：失败中止/完成），instance_exit 携带
+// 最终工具码。决策点隔离在 agent_loop.zig（M2.5 参考决策；本地脑落地后换
+// LLM 决策，loop 骨架与事件流形态不动）。
 // 事件经上行 socketpair 流回 daemon（instance_proto 行帧）。
 // 孤儿纪律：本骨架自终止（写失败即退；工具失败也发 instance_exit 再退）；
 // haomao 孤儿由驱动层 defer 兜底（关 stdin → driver_gone 击杀整树）。
@@ -21,6 +23,7 @@ const builtin = @import("builtin");
 const ipc = @import("instance_proto.zig");
 const platform = @import("platform.zig");
 const haomao_driver = @import("haomao_driver.zig");
+const agent_loop = @import("agent_loop.zig");
 const net = Io.net;
 
 const event_interval_ms = 200; // 事件间睡眠：让 daemon 侧 running 态可观测
@@ -46,7 +49,9 @@ pub fn run(root: *const std.process.Init) u8 {
 
     const uplink_fd = parseUplinkFd(root.minimal.args, a) orelse return 2;
     _ = parseTaskId(root.minimal.args, a); // 仅日志占位，M2.5 ② 未用
-    const cmd = parseCmd(root.minimal.args, a) orelse default_cmd;
+    const goal = parseGoal(root.minimal.args, a);
+    const cmd = parseCmd(root.minimal.args, a);
+    const plan = makePlan(a, goal, cmd) catch return 1; // 任务目标 → 规划
 
     if (builtin.os.tag != .windows) {
         const ign: posix.Sigaction = .{
@@ -78,52 +83,82 @@ pub fn run(root: *const std.process.Init) u8 {
     var wbuf: [4096]u8 = undefined;
     var fw: net.Stream.Writer = .init(stream, io, &wbuf);
 
-    // agent loop 骨架：ready → 思考 → 工具调用 → 真实执行 → 输出 → 汇总 → 退出。
-    // 工具执行经 JSONL 驱动兄弟二进制 haomao（架构设计 §13.4，M2.5 ③）。
-    // 各事件间检查 SIGTERM：kill 落在非执行窗口 → 早退（M2.5 ④）。
+    // 真实 agent loop（M2.5 ⑩）：ready → 逐步骤（thinking → tool_call →
+    // 真实执行 → output）→ 决策（继续/中止/完成）→ 汇总退出。工具执行经
+    // JSONL 驱动兄弟二进制 haomao（架构设计 §13.4，M2.5 ③）；决策层在
+    // agent_loop.zig（参考决策：任一步非零退出即中止）。每个决策点检查
+    // SIGTERM：kill 落在非执行窗口 → 早退（M2.5 ④）。
     if (!sendEvent(&fw, a, .{ .instance_ready = .{ .pid = @intCast(platform.pid()) } })) return 1;
     sleep(io);
     if (interrupted()) return exitInterrupted(&fw, a, 143);
-    if (!sendEvent(&fw, a, .{ .thinking = .{ .text = "理解用户意图" } })) return 1;
-    sleep(io);
-    if (interrupted()) return exitInterrupted(&fw, a, 143);
 
-    // 工具调用帧：arguments 为 run_shell 参数 JSON（cmd 经 Stringify 转义）
-    const args_json = toolArgs(a, cmd) orelse return 1;
-    if (!sendEvent(&fw, a, .{ .tool_call = .{ .name = "run_shell", .arguments = args_json } })) return 1;
-    sleep(io);
+    const haomao_exe = platform.siblingExePath(a, "haomao") catch null;
 
-    const haomao_exe = platform.siblingExePath(a, "haomao") catch {
-        if (!sendEvent(&fw, a, .{ .output = .{ .text = "工具执行失败：无法定位 haomao" } })) return 1;
-        _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = 1 } });
-        return 1;
-    };
-    var server_err: ?haomao_driver.ServerError = null;
-    const res = haomao_driver.runShell(io, gpa, a, haomao_exe, cmd, haomao_driver.default_timeout_ms, &server_err, .{ .interrupt = &g_interrupt }) catch |e| {
-        // 工具失败：输出错误详情（ServerError 带服务端 code/message）+ instance_exit{1}
-        const text = if (e == error.ServerError and server_err != null)
-            std.fmt.allocPrint(a, "工具执行失败：{s}: {s}", .{ server_err.?.code, server_err.?.message })
-        else
-            std.fmt.allocPrint(a, "工具执行失败：{s}", .{@errorName(e)});
-        const msg = text catch "工具执行失败";
-        if (!sendEvent(&fw, a, .{ .output = .{ .text = msg } })) return 1;
-        _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = 1 } });
-        return 1;
-    };
+    var step_idx: usize = 0;
+    var last_code: ?u32 = null;
+    var final_code: u32 = 0;
+    outer: while (true) {
+        if (interrupted()) return exitInterrupted(&fw, a, 143);
+        switch (agent_loop.decide(plan, step_idx, last_code)) {
+            .finish => break,
+            .abort => {
+                final_code = last_code orelse 1;
+                break;
+            },
+            .run_shell => |step_cmd| {
+                // thinking 帧：步骤推理文本（第 i/N 步 + 命令）
+                const think = std.fmt.allocPrint(a, "执行步骤 {d}/{d}：{s}", .{ step_idx + 1, plan.steps.len, step_cmd }) catch "执行中";
+                if (!sendEvent(&fw, a, .{ .thinking = .{ .text = think } })) return 1;
+                sleep(io);
+                if (interrupted()) return exitInterrupted(&fw, a, 143);
 
-    // 中断收尾：SIGTERM 已到，工具被 signal 帧击杀（退出码 128+15=143）——
-    // 发收尾思考 + instance_exit（工具码），进程以 143 退出（与 daemon reaper 口径一致）。
-    if (res.interrupted) {
-        if (!sendEvent(&fw, a, .{ .thinking = .{ .text = "任务被中断，收尾清理" } })) return 1;
-        _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = res.code } });
-        return @intCast(@min(res.code, 255));
+                // tool_call 帧：arguments 为 run_shell 参数 JSON（cmd 经 Stringify 转义）
+                const args_json = toolArgs(a, step_cmd) orelse return 1;
+                if (!sendEvent(&fw, a, .{ .tool_call = .{ .name = "run_shell", .arguments = args_json } })) return 1;
+                sleep(io);
+
+                const exe = haomao_exe orelse {
+                    if (!sendEvent(&fw, a, .{ .output = .{ .text = "工具执行失败：无法定位 haomao" } })) return 1;
+                    last_code = 1;
+                    continue :outer;
+                };
+                var server_err: ?haomao_driver.ServerError = null;
+                const res = haomao_driver.runShell(io, gpa, a, exe, step_cmd, haomao_driver.default_timeout_ms, &server_err, .{ .interrupt = &g_interrupt }) catch |e| {
+                    // 工具失败：输出错误详情（ServerError 带服务端 code/message）；
+                    // 决策层据此中止后续步骤（last_code 置 1 → 下轮 decide=abort）。
+                    const text = if (e == error.ServerError and server_err != null)
+                        std.fmt.allocPrint(a, "工具执行失败：{s}: {s}", .{ server_err.?.code, server_err.?.message })
+                    else
+                        std.fmt.allocPrint(a, "工具执行失败：{s}", .{@errorName(e)});
+                    const msg = text catch "工具执行失败";
+                    if (!sendEvent(&fw, a, .{ .output = .{ .text = msg } })) return 1;
+                    last_code = 1;
+                    continue :outer;
+                };
+
+                // 中断收尾：SIGTERM 已到，工具被 signal 帧击杀（退出码 128+15=143）——
+                // 发收尾思考 + instance_exit（工具码），进程以 143 退出（与 daemon reaper 口径一致）。
+                if (res.interrupted) {
+                    if (!sendEvent(&fw, a, .{ .thinking = .{ .text = "任务被中断，收尾清理" } })) return 1;
+                    _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = res.code } });
+                    return @intCast(@min(res.code, 255));
+                }
+                if (!sendEvent(&fw, a, .{ .output = .{ .text = res.output } })) return 1;
+                sleep(io);
+                last_code = res.code;
+                step_idx += 1;
+            },
+        }
     }
-    if (!sendEvent(&fw, a, .{ .output = .{ .text = res.output } })) return 1;
-    sleep(io);
-    if (interrupted()) return exitInterrupted(&fw, a, 143);
-    if (!sendEvent(&fw, a, .{ .thinking = .{ .text = "任务完成，汇总" } })) return 1;
-    _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = res.code } });
-    return 0;
+
+    // 汇总收尾：成功/中止各一思考帧后 instance_exit（携带最终工具码）。
+    if (final_code == 0) {
+        if (!sendEvent(&fw, a, .{ .thinking = .{ .text = "任务完成，汇总" } })) return 1;
+    } else {
+        if (!sendEvent(&fw, a, .{ .thinking = .{ .text = "步骤失败，任务中止" } })) return 1;
+    }
+    _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = final_code } });
+    return if (final_code == 0) 0 else @intCast(@min(final_code, 255));
 }
 
 /// SIGTERM 已收？主流程早退判定（M2.5 ④）。
@@ -195,6 +230,28 @@ fn parseCmd(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
     return null;
 }
 
+/// 解析 `--goal=<目标文本>`（换行分隔步骤，M2.5 ⑩）；缺省 → null。
+fn parseGoal(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
+    var it = args.iterate();
+    _ = it.next(); // argv[0]
+    while (it.next()) |arg| {
+        const prefix = "--goal=";
+        if (std.mem.startsWith(u8, arg, prefix)) return arg[prefix.len..];
+    }
+    _ = a;
+    return null;
+}
+
+/// 任务目标 → 规划：--goal 优先（多步）；否则 --cmd 单步；再缺省默认命令。
+fn makePlan(a: std.mem.Allocator, goal: ?[]const u8, cmd: ?[]const u8) !agent_loop.Plan {
+    if (goal) |g| return agent_loop.parsePlan(a, g);
+    const c = cmd orelse default_cmd;
+    const steps = try a.alloc([]const u8, 1);
+    steps[0] = try a.dupe(u8, c);
+    return .{ .steps = steps };
+}
+
 test {
     _ = @import("instance_proto.zig");
+    _ = @import("agent_loop.zig");
 }

@@ -101,21 +101,37 @@ fn taskCommand(root: *const std.process.Init) u8 {
     };
 
     if (std.mem.eql(u8, sub, "spawn")) {
-        // 语法：spawn <name...> [--session <id-or-name>] [--cmd <命令...>]。
-        // name 取到首个 --session/--cmd 为止；--cmd 之后的剩余参数以空格
-        // 拼接为命令串（--cmd 缺命令 → 用法错误）。
+        // 语法：spawn <name...> [--session <id-or-name>] [--cmd <命令...> | --goal <目标...>]。
+        // name 取到首个 --session/--cmd/--goal 为止；--cmd/--goal 之后的剩余参数以
+        // 空格拼接（--goal 为换行分隔步骤列表，多步经引号包裹的单个参数传入）。
+        // --cmd 与 --goal 互斥：--cmd 单步快捷、--goal 多步 plan（M2.5 ⑩）。
         var name_parts: std.ArrayList([]const u8) = .empty;
         defer name_parts.deinit(root.gpa);
         var cmd_parts: std.ArrayList([]const u8) = .empty;
         defer cmd_parts.deinit(root.gpa);
+        var goal_parts: std.ArrayList([]const u8) = .empty;
+        defer goal_parts.deinit(root.gpa);
         var session_ref: ?[]const u8 = null;
         var in_cmd = false;
+        var in_goal = false;
         while (it.next()) |p| {
-            if (!in_cmd and std.mem.eql(u8, p, "--cmd")) {
+            if (in_cmd and std.mem.eql(u8, p, "--goal")) {
+                usage(); // --cmd 与 --goal 互斥
+                return 2;
+            }
+            if (in_goal and std.mem.eql(u8, p, "--cmd")) {
+                usage(); // --cmd 与 --goal 互斥
+                return 2;
+            }
+            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--cmd")) {
                 in_cmd = true;
                 continue;
             }
-            if (!in_cmd and std.mem.eql(u8, p, "--session")) {
+            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--goal")) {
+                in_goal = true;
+                continue;
+            }
+            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--session")) {
                 session_ref = it.next() orelse {
                     usage();
                     return 2;
@@ -124,6 +140,8 @@ fn taskCommand(root: *const std.process.Init) u8 {
             }
             if (in_cmd) {
                 cmd_parts.append(root.gpa, p) catch return 3;
+            } else if (in_goal) {
+                goal_parts.append(root.gpa, p) catch return 3;
             } else {
                 name_parts.append(root.gpa, p) catch return 3;
             }
@@ -136,6 +154,14 @@ fn taskCommand(root: *const std.process.Init) u8 {
             usage(); // --cmd 后必须跟命令串
             return 2;
         }
+        if (in_goal and goal_parts.items.len == 0) {
+            usage(); // --goal 后必须跟目标文本
+            return 2;
+        }
+        if (in_cmd and in_goal) {
+            usage(); // --cmd 与 --goal 互斥
+            return 2;
+        }
         const name = std.mem.join(root.gpa, " ", name_parts.items) catch return 3;
         defer root.gpa.free(name);
         const cmd: ?[]const u8 = if (cmd_parts.items.len == 0)
@@ -145,7 +171,14 @@ fn taskCommand(root: *const std.process.Init) u8 {
             break :blk c;
         };
         defer if (cmd) |c| root.gpa.free(c);
-        return client.run(root, .{ .task_spawn = .{ .name = name, .cmd = cmd, .session = session_ref } });
+        const goal: ?[]const u8 = if (goal_parts.items.len == 0)
+            null
+        else blk: {
+            const g = std.mem.join(root.gpa, " ", goal_parts.items) catch return 3;
+            break :blk g;
+        };
+        defer if (goal) |g| root.gpa.free(g);
+        return client.run(root, .{ .task_spawn = .{ .name = name, .cmd = cmd, .goal = goal, .session = session_ref } });
     }
     if (std.mem.eql(u8, sub, "list")) {
         return client.run(root, .task_list);
@@ -200,7 +233,7 @@ fn usage() void {
         \\  wukong              查看守护进程信息（等价 wukong info）
         \\  wukong info         守护进程 pid / socket / 版本
         \\  wukong kill-server  停止守护进程
-        \\  wukong task spawn <name> [--session <会话>] [--cmd <命令>]  派生任务到会话，可选执行一条 shell 命令
+        \\  wukong task spawn <name> [--session <会话>] [--cmd <命令> | --goal <目标>]  派生任务到会话（--cmd 单步 / --goal 换行分隔多步）
         \\  wukong task list           列出任务（id/名称/状态/会话/事件数）
         \\  wukong task events <id> [--since N]  回放任务事件
         \\  wukong task kill <id>      终止任务（SIGTERM）
@@ -214,4 +247,5 @@ fn usage() void {
 test {
     _ = @import("ipc.zig");
     _ = @import("instance_proto.zig");
+    _ = @import("agent_loop.zig");
 }

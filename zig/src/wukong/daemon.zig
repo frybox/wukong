@@ -595,7 +595,7 @@ fn requestFrame(s: *State, c: *Conn, line: []const u8) bool {
                     appendErr(s, c, t.id, "session_not_found", "no such session");
                     return true;
                 };
-            const task = spawnTask(s, t.name, t.cmd, session) catch |e| {
+            const task = spawnTask(s, t.name, t.cmd, t.goal, session) catch |e| {
                 appendErr(s, c, t.id, "spawn_failed", @errorName(e));
                 return true;
             };
@@ -888,7 +888,7 @@ fn reaperStep(s: *State) void {
 /// cmd 非空时透传给实例（`--cmd=<shell>`，实例驱动 haomao 真实执行，M2.5 ③）。
 /// session 为目标会话（事件入其台账，WUKONG env 注入会话 id）。返回已登记的
 /// *Task；任何失败路径回滚登记与 running_tasks，不留 stuck 任务阻塞 exit-empty。
-fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, session: *Session) !*Task {
+fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: *Session) !*Task {
     if (s.running_tasks >= max_tasks) return error.ResourceLimit;
     const task = try s.gpa.create(Task);
     errdefer s.gpa.destroy(task);
@@ -925,13 +925,16 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, session: *Session) !
     const uplink_arg = try std.fmt.allocPrint(a, "--uplink-fd={d}", .{fds[1]});
     const task_arg = try std.fmt.allocPrint(a, "--task-id={d}", .{task.id});
     const cmd_arg: ?[]const u8 = if (cmd) |c| try std.fmt.allocPrint(a, "--cmd={s}", .{c}) else null;
+    const goal_arg: ?[]const u8 = if (goal) |g| try std.fmt.allocPrint(a, "--goal={s}", .{g}) else null;
     const has_cmd: usize = if (cmd_arg != null) 1 else 0;
-    const argv = try a.alloc([]const u8, 4 + has_cmd);
+    const has_goal: usize = if (goal_arg != null) 1 else 0;
+    const argv = try a.alloc([]const u8, 4 + has_cmd + has_goal);
     argv[0] = exe;
     argv[1] = "--internal-instance";
     argv[2] = uplink_arg;
     argv[3] = task_arg;
     if (cmd_arg) |ca| argv[4] = ca;
+    if (goal_arg) |ga| argv[4 + has_cmd] = ga;
 
     // WUKONG env：通知实例（及其后代 haomao→bash，因实例不重设 env 而继承）
     // 所在 socket / daemon pid / 会话 id，供 client 侧嵌套识别与任务归属
