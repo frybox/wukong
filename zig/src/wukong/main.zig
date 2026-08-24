@@ -101,10 +101,11 @@ fn taskCommand(root: *const std.process.Init) u8 {
     };
 
     if (std.mem.eql(u8, sub, "spawn")) {
-        // 语法：spawn <name...> [--session <id-or-name>] [--cmd <命令...> | --goal <目标...>]。
-        // name 取到首个 --session/--cmd/--goal 为止；--cmd/--goal 之后的剩余参数以
-        // 空格拼接（--goal 为换行分隔步骤列表，多步经引号包裹的单个参数传入）。
-        // --cmd 与 --goal 互斥：--cmd 单步快捷、--goal 多步 plan（M2.5 ⑩）。
+        // 语法：spawn <name...> [--session <id-or-name>] [--cmd <命令...> | --goal <目标...>]
+        // [--mcp-server <spec>]。name 取到首个 --session/--cmd/--goal/--mcp-server 为止；
+        // --cmd/--goal 之后的剩余参数以空格拼接（--goal 为换行分隔步骤列表，多步经引号
+        // 包裹的单个参数传入）。--cmd 与 --goal 互斥：--cmd 单步快捷、--goal 多步 plan
+        // （M2.5 ⑩）。--mcp-server 指定 MCP server（FR-4.3，bash -lc 执行）。
         var name_parts: std.ArrayList([]const u8) = .empty;
         defer name_parts.deinit(root.gpa);
         var cmd_parts: std.ArrayList([]const u8) = .empty;
@@ -112,6 +113,7 @@ fn taskCommand(root: *const std.process.Init) u8 {
         var goal_parts: std.ArrayList([]const u8) = .empty;
         defer goal_parts.deinit(root.gpa);
         var session_ref: ?[]const u8 = null;
+        var mcp_ref: ?[]const u8 = null;
         var in_cmd = false;
         var in_goal = false;
         while (it.next()) |p| {
@@ -136,6 +138,21 @@ fn taskCommand(root: *const std.process.Init) u8 {
                     usage();
                     return 2;
                 };
+                continue;
+            }
+            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--mcp-server")) {
+                mcp_ref = it.next() orelse {
+                    usage();
+                    return 2;
+                };
+                continue;
+            }
+            if (!in_cmd and !in_goal and std.mem.startsWith(u8, p, "--mcp-server=")) {
+                mcp_ref = p["--mcp-server=".len..];
+                if (mcp_ref.?.len == 0) {
+                    usage();
+                    return 2;
+                }
                 continue;
             }
             if (in_cmd) {
@@ -178,7 +195,7 @@ fn taskCommand(root: *const std.process.Init) u8 {
             break :blk g;
         };
         defer if (goal) |g| root.gpa.free(g);
-        return client.run(root, .{ .task_spawn = .{ .name = name, .cmd = cmd, .goal = goal, .session = session_ref } });
+        return client.run(root, .{ .task_spawn = .{ .name = name, .cmd = cmd, .goal = goal, .session = session_ref, .mcp = mcp_ref } });
     }
     if (std.mem.eql(u8, sub, "list")) {
         return client.run(root, .task_list);
@@ -236,7 +253,7 @@ fn usage() void {
         \\  wukong              查看守护进程信息（等价 wukong info）
         \\  wukong info         守护进程 pid / socket / 版本
         \\  wukong kill-server  停止守护进程
-        \\  wukong task spawn <name> [--session <会话>] [--cmd <命令> | --goal <目标>]  派生任务到会话（--cmd 单步 / --goal 换行分隔多步）
+        \\  wukong task spawn <name> [--session <会话>] [--cmd <命令> | --goal <目标>] [--mcp-server <spec>]  派生任务到会话（--cmd 单步 / --goal 换行分隔多步 / --mcp-server 接入 MCP 工具）
         \\  wukong task list           列出任务（id/名称/状态/会话/事件数）
         \\  wukong task tree           按嵌套父链树形列出任务（含子树记账）
         \\  wukong task events <id> [--since N]  回放任务事件
@@ -252,4 +269,8 @@ test {
     _ = @import("ipc.zig");
     _ = @import("instance_proto.zig");
     _ = @import("agent_loop.zig");
+    // 工具/MCP 模块仅被 instance 惰性引用：测试构建须显式 import 才会分析其测试
+    _ = @import("tools.zig");
+    _ = @import("jsonrpc.zig");
+    _ = @import("mcp.zig");
 }

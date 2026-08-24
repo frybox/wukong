@@ -33,6 +33,8 @@ pub const Request = union(enum) {
         session_id: ?u64,
         /// 嵌套归属（阶段 3 nested wukong）：父任务 id，缺省 → 独立任务。
         parent_task_id: ?u64,
+        /// MCP server 接入（FR-4.3）：bash -lc 执行的命令/路径，缺省 → 不接。
+        mcp: ?[]const u8,
     },
     task_list: struct { id: u64 },
     task_events: struct { id: u64, task_id: u64, since: u64 },
@@ -159,7 +161,12 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
             if (v == .null) null else try intField(v, u64)
         else
             null;
-        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .goal = goal, .session_id = session_id, .parent_task_id = parent_task_id } };
+        // mcp 可选（FR-4.3 MCP server 接入）：缺省/非法类型 → InvalidParams
+        const mcp: ?[]const u8 = if (obj.get("mcp")) |v|
+            if (v != .string) return error.InvalidParams else v.string
+        else
+            null;
+        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .goal = goal, .session_id = session_id, .parent_task_id = parent_task_id, .mcp = mcp } };
     }
     if (std.mem.eql(u8, type_name, "task_list")) {
         return .{ .task_list = .{ .id = try reqId(obj) } };
@@ -398,7 +405,7 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         }, SO),
         .info => |i| std.json.Stringify.valueAlloc(a, .{ .type = "info", .id = i.id }, SO),
         .kill_server => |k| std.json.Stringify.valueAlloc(a, .{ .type = "kill_server", .id = k.id }, SO),
-        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = t.session_id, .parent_task_id = t.parent_task_id }, SO),
+        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = t.session_id, .parent_task_id = t.parent_task_id, .mcp = t.mcp }, SO),
         .task_list => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_list", .id = t.id }, SO),
         .task_events => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_events", .id = t.id, .task_id = t.task_id, .since = t.since }, SO),
         .task_kill => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_kill", .id = t.id, .task_id = t.task_id }, SO),
@@ -567,6 +574,12 @@ test "parseRequest：task_spawn/list/events/kill + 缺字段报错" {
     const s4 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":8,\"name\":\"demo\",\"parent_task_id\":7}");
     try testing.expectEqual(@as(?u64, 7), s4.task_spawn.parent_task_id);
 
+    // mcp 可选（FR-4.3 MCP server 接入）：缺省 → null；类型错误 → InvalidParams
+    try testing.expect(s.task_spawn.mcp == null);
+    const s5 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":9,\"name\":\"demo\",\"mcp\":\"mock_mcp.sh\"}");
+    try testing.expectEqualStrings("mock_mcp.sh", s5.task_spawn.mcp.?);
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"mcp\":42}"));
+
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"cmd\":42}"));
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"goal\":42}"));
 
@@ -594,9 +607,9 @@ test "requestLine/parseRequest 往返（task_*）" {
     const a = arena.allocator();
 
     const reqs = [_]Request{
-        .{ .task_spawn = .{ .id = 1, .name = "demo", .cmd = null, .goal = null, .session_id = null, .parent_task_id = null } },
-        .{ .task_spawn = .{ .id = 2, .name = "demo", .cmd = "echo hi", .goal = null, .session_id = 5, .parent_task_id = 9 } },
-        .{ .task_spawn = .{ .id = 10, .name = "multi", .cmd = null, .goal = "echo one\necho two", .session_id = null, .parent_task_id = null } },
+        .{ .task_spawn = .{ .id = 1, .name = "demo", .cmd = null, .goal = null, .session_id = null, .parent_task_id = null, .mcp = null } },
+        .{ .task_spawn = .{ .id = 2, .name = "demo", .cmd = "echo hi", .goal = null, .session_id = 5, .parent_task_id = 9, .mcp = "mock_mcp.sh" } },
+        .{ .task_spawn = .{ .id = 10, .name = "multi", .cmd = null, .goal = "echo one\necho two", .session_id = null, .parent_task_id = null, .mcp = null } },
         .{ .task_list = .{ .id = 3 } },
         .{ .task_events = .{ .id = 4, .task_id = 9, .since = 4 } },
         .{ .task_kill = .{ .id = 5, .task_id = 9 } },

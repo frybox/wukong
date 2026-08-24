@@ -24,6 +24,8 @@ const ipc = @import("instance_proto.zig");
 const platform = @import("platform.zig");
 const haomao_driver = @import("haomao_driver.zig");
 const agent_loop = @import("agent_loop.zig");
+const tools = @import("tools.zig");
+const mcp = @import("mcp.zig");
 const net = Io.net;
 
 const event_interval_ms = 200; // 事件间睡眠：让 daemon 侧 running 态可观测
@@ -51,6 +53,7 @@ pub fn run(root: *const std.process.Init) u8 {
     _ = parseTaskId(root.minimal.args, a); // 仅日志占位，M2.5 ② 未用
     const goal = parseGoal(root.minimal.args, a);
     const cmd = parseCmd(root.minimal.args, a);
+    const mcp_spec = parseMcp(root.minimal.args, a);
     const plan = makePlan(a, goal, cmd) catch return 1; // 任务目标 → 规划
 
     if (builtin.os.tag != .windows) {
@@ -93,6 +96,21 @@ pub fn run(root: *const std.process.Init) u8 {
     if (interrupted()) return exitInterrupted(&fw, a, 143);
 
     const haomao_exe = platform.siblingExePath(a, "haomao") catch null;
+
+    // 工具注册表（FR-6 / FR-4.3）：内置四件套（fs+env）+ run_shell + MCP 工具
+    // （--mcp 指定 server）。MCP 接入失败非致命：注册表保留内置工具，任务照常
+    // 执行；接入失败发一条 output 事件告知（不改变后续步骤序列）。
+    var reg: tools.Registry = .{};
+    defer reg.deinit(a);
+    tools.registerBuiltins(&reg, a, io, root.environ_map) catch {};
+    if (haomao_exe) |exe| {
+        tools.registerShellTool(&reg, a, io, gpa, exe, &g_interrupt) catch {};
+    }
+    var mcp_client: ?*mcp.Client = null;
+    defer if (mcp_client) |mc| mc.deinit();
+    if (mcp_spec) |spec| {
+        mcp_client = setupMcpTools(&fw, a, io, spec, &reg, &g_interrupt);
+    }
 
     var step_idx: usize = 0;
     var last_code: ?u32 = null;
@@ -146,6 +164,31 @@ pub fn run(root: *const std.process.Init) u8 {
                 if (!sendEvent(&fw, a, .{ .output = .{ .text = res.output } })) return 1;
                 sleep(io);
                 last_code = res.code;
+                step_idx += 1;
+            },
+            .run_tool => |step_tool| {
+                // thinking 帧：步骤推理文本（第 i/N 步 + 工具名）
+                const think = std.fmt.allocPrint(a, "执行步骤 {d}/{d}：{s}", .{ step_idx + 1, plan.steps.len, step_tool.name }) catch "执行中";
+                if (!sendEvent(&fw, a, .{ .thinking = .{ .text = think } })) return 1;
+                sleep(io);
+                if (interrupted()) return exitInterrupted(&fw, a, 143);
+
+                // tool_call 帧：arguments 为 plan @ 行携带的原始参数 JSON
+                if (!sendEvent(&fw, a, .{ .tool_call = .{ .name = step_tool.name, .arguments = step_tool.args_json } })) return 1;
+                sleep(io);
+
+                // 注册表分发：未知工具/参数非法/执行异常 → 统一文案失败结果（不失败）
+                const res = reg.dispatch(a, step_tool.name, step_tool.args_json);
+                if (!sendEvent(&fw, a, .{ .output = .{ .text = res.text } })) return 1;
+                sleep(io);
+
+                // 中断收尾：工具执行期收到 SIGTERM（run_shell 被 signal 击杀）→ 143 路径
+                if (res.interrupted) {
+                    if (!sendEvent(&fw, a, .{ .thinking = .{ .text = "任务被中断，收尾清理" } })) return 1;
+                    _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = 143 } });
+                    return 143;
+                }
+                last_code = if (res.ok) 0 else 1;
                 step_idx += 1;
             },
         }
@@ -242,12 +285,80 @@ fn parseGoal(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
     return null;
 }
 
-/// 任务目标 → 规划：--goal 优先（多步）；否则 --cmd 单步；再缺省默认命令。
+/// 解析 `--mcp=<spec>`（MCP server 命令/路径，bash -lc 执行）；缺省 → null。
+fn parseMcp(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
+    var it = args.iterate();
+    _ = it.next(); // argv[0]
+    while (it.next()) |arg| {
+        const prefix = "--mcp=";
+        if (std.mem.startsWith(u8, arg, prefix)) return arg[prefix.len..];
+    }
+    _ = a;
+    return null;
+}
+
+/// MCP 接入：connect → 握手 → tools/list → 注册为工具（FR-4.3）。
+/// 失败非致命：发 output 事件告知后返回 null（注册表保留内置工具）。
+fn setupMcpTools(fw: *net.Stream.Writer, a: std.mem.Allocator, io: Io, spec: []const u8, reg: *tools.Registry, interrupt: *const std.atomic.Value(bool)) ?*mcp.Client {
+    const argv = [_][]const u8{ "/bin/bash", "-lc", spec };
+    const mc = a.create(mcp.Client) catch return null;
+    mcp.Client.connect(mc, io, a, &argv, interrupt) catch |e| {
+        _ = sendEvent(fw, a, .{ .output = .{ .text = mcpFailText(a, e) } });
+        return null;
+    };
+    mc.initialize() catch |e| {
+        mc.deinit();
+        _ = sendEvent(fw, a, .{ .output = .{ .text = mcpFailText(a, e) } });
+        return null;
+    };
+    const info = mc.listTools() catch |e| {
+        mc.deinit();
+        _ = sendEvent(fw, a, .{ .output = .{ .text = mcpFailText(a, e) } });
+        return null;
+    };
+    for (info) |t| {
+        const ctx = a.create(McpToolCtx) catch continue;
+        ctx.* = .{ .client = mc, .name = t.name };
+        reg.register(a, .{
+            .name = t.name,
+            .description = t.description,
+            .ctx = @ptrCast(ctx),
+            .exec = execMcpTool,
+        }) catch {}; // 同名冲突（DuplicateTool 等）：容忍跳过
+    }
+    return mc;
+}
+
+fn mcpFailText(a: std.mem.Allocator, e: mcp.Error) []const u8 {
+    return std.fmt.allocPrint(a, "MCP 接入失败：{s}", .{@errorName(e)}) catch "MCP 接入失败";
+}
+
+/// MCP 工具上下文：client + 工具名（exec 经 client.callTool 转发）。
+const McpToolCtx = struct {
+    client: *mcp.Client,
+    name: []const u8,
+};
+
+/// MCP 工具 exec：转发 tools/call；RPC error 带服务端 message 回显。
+fn execMcpTool(a: std.mem.Allocator, ctx: ?*anyopaque, args: std.json.ObjectMap) tools.ToolError!tools.ToolResult {
+    const mc: *McpToolCtx = @ptrCast(@alignCast(ctx.?));
+    const res = mc.client.callTool(mc.name, args) catch |e| {
+        const text = if (e == error.RpcError and mc.client.rpc_error != null)
+            std.fmt.allocPrint(a, "MCP 调用失败：{s}", .{mc.client.rpc_error.?.message}) catch "MCP 调用失败"
+        else
+            std.fmt.allocPrint(a, "MCP 调用失败：{s}", .{@errorName(e)}) catch "MCP 调用失败";
+        return .{ .ok = false, .text = text };
+    };
+    return .{ .ok = !res.is_error, .text = res.text };
+}
+
+/// 任务目标 → 规划：--goal 优先（多步，含 '@工具' 步骤）；否则 --cmd 单步；
+/// 再缺省默认命令。
 fn makePlan(a: std.mem.Allocator, goal: ?[]const u8, cmd: ?[]const u8) !agent_loop.Plan {
     if (goal) |g| return agent_loop.parsePlan(a, g);
     const c = cmd orelse default_cmd;
-    const steps = try a.alloc([]const u8, 1);
-    steps[0] = try a.dupe(u8, c);
+    const steps = try a.alloc(agent_loop.Step, 1);
+    steps[0] = .{ .shell = try a.dupe(u8, c) };
     return .{ .steps = steps };
 }
 

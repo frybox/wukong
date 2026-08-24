@@ -56,6 +56,10 @@ pub const RunOptions = struct {
     /// 中断标志：置位 → execute 期间向 haomao 发 signal(TERM, tree) 精确转发
     /// 并排干收尾（实例被 SIGTERM 时的优雅击杀路径）。null → 阻塞读（无中断能力）。
     interrupt: ?*const std.atomic.Value(bool) = null,
+    /// 工作目录（可选；null → 继承实例 cwd）。经 execute 帧 cwd 字段透传。
+    cwd: ?[]const u8 = null,
+    /// 增量环境变量（可选；保留继承环境、覆盖同键）。经 execute 帧 env 字段透传。
+    env: []const protocol.EnvPair = &.{},
 };
 
 /// 同步执行一条 shell 命令。haomao_exe 显式传入：实例用
@@ -111,7 +115,7 @@ pub fn runShell(
     if (h.hello_ok.protocol_version != protocol.protocol_version) return error.VersionMismatch;
 
     // 执行
-    const res = try d.execute(cmd, timeout_ms, opts.interrupt);
+    const res = try d.execute(cmd, timeout_ms, opts.interrupt, opts.cwd, opts.env);
 
     // 收尾（尽力而为：结果已到手，shutdown 失败不回滚结果）
     d.shutdown() catch {};
@@ -172,6 +176,8 @@ const Driver = struct {
         cmd: []const u8,
         timeout_ms: u32,
         interrupt: ?*const std.atomic.Value(bool),
+        cwd: ?[]const u8,
+        env: []const protocol.EnvPair,
     ) RunError!Result {
         d.seq += 1;
         const id = d.seq;
@@ -180,6 +186,8 @@ const Driver = struct {
             .id = id,
             .argv = &argv,
             .timeout_ms = timeout_ms,
+            .cwd = cwd,
+            .env = env,
         } });
 
         var code: u32 = 1;
