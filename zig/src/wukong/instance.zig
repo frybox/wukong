@@ -9,6 +9,8 @@
 // 事件经上行 socketpair 流回 daemon（instance_proto 行帧）。
 // 孤儿纪律：本骨架自终止（写失败即退；工具失败也发 instance_exit 再退）；
 // haomao 孤儿由驱动层 defer 兜底（关 stdin → driver_gone 击杀整树）。
+// M2.5 ④：SIGTERM 由 handler 置中断标志，工具执行期驱动层向 haomao 发
+// signal(TERM, tree) 精确转发并排干收尾（优雅击杀而非死亡级联）。
 
 const std = @import("std");
 const Io = std.Io;
@@ -22,6 +24,16 @@ const net = Io.net;
 const event_interval_ms = 200; // 事件间睡眠：让 daemon 侧 running 态可观测
 const default_cmd = "echo hi"; // --cmd 缺省时的示例命令（M2.5 ③ 默认）
 const SO = std.json.Stringify.Options{ .emit_null_optional_fields = false };
+
+/// SIGTERM 中断标志：handler 置位（信号安全：原子 store），主流程/驱动层读取。
+/// daemon `task kill` 发 SIGTERM → 置位 → 工具执行期优雅击杀、否则早退。
+var g_interrupt = std.atomic.Value(bool).init(false);
+
+/// SIGTERM handler：仅置中断标志（async-signal-safe 子集；不碰 IO/分配）。
+fn onSigterm(sig: posix.SIG) callconv(.c) void {
+    _ = sig;
+    g_interrupt.store(true, .seq_cst);
+}
 
 pub fn run(root: *const std.process.Init) u8 {
     const io = root.io;
@@ -41,6 +53,14 @@ pub fn run(root: *const std.process.Init) u8 {
             .flags = 0,
         };
         posix.sigaction(posix.SIG.PIPE, &ign, null);
+        // SIGTERM（daemon task kill 的下发信号）：置中断标志，不终止进程——
+        // 优雅收尾由主流程/驱动层负责（M2.5 ④）。
+        const term: posix.Sigaction = .{
+            .handler = .{ .handler = onSigterm },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        };
+        posix.sigaction(posix.SIG.TERM, &term, null);
     }
 
     const stream = net.Stream{ .socket = .{ .handle = uplink_fd, .address = .{ .ip4 = .loopback(0) } } };
@@ -51,10 +71,13 @@ pub fn run(root: *const std.process.Init) u8 {
 
     // agent loop 骨架：ready → 思考 → 工具调用 → 真实执行 → 输出 → 汇总 → 退出。
     // 工具执行经 JSONL 驱动兄弟二进制 haomao（架构设计 §13.4，M2.5 ③）。
+    // 各事件间检查 SIGTERM：kill 落在非执行窗口 → 早退（M2.5 ④）。
     if (!sendEvent(&fw, a, .{ .instance_ready = .{ .pid = @intCast(platform.pid()) } })) return 1;
     sleep(io);
+    if (interrupted()) return exitInterrupted(&fw, a, 143);
     if (!sendEvent(&fw, a, .{ .thinking = .{ .text = "理解用户意图" } })) return 1;
     sleep(io);
+    if (interrupted()) return exitInterrupted(&fw, a, 143);
 
     // 工具调用帧：arguments 为 run_shell 参数 JSON（cmd 经 Stringify 转义）
     const args_json = toolArgs(a, cmd) orelse return 1;
@@ -67,7 +90,7 @@ pub fn run(root: *const std.process.Init) u8 {
         return 1;
     };
     var server_err: ?haomao_driver.ServerError = null;
-    const res = haomao_driver.runShell(io, gpa, a, haomao_exe, cmd, haomao_driver.default_timeout_ms, &server_err) catch |e| {
+    const res = haomao_driver.runShell(io, gpa, a, haomao_exe, cmd, haomao_driver.default_timeout_ms, &server_err, .{ .interrupt = &g_interrupt }) catch |e| {
         // 工具失败：输出错误详情（ServerError 带服务端 code/message）+ instance_exit{1}
         const text = if (e == error.ServerError and server_err != null)
             std.fmt.allocPrint(a, "工具执行失败：{s}: {s}", .{ server_err.?.code, server_err.?.message })
@@ -78,11 +101,31 @@ pub fn run(root: *const std.process.Init) u8 {
         _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = 1 } });
         return 1;
     };
+
+    // 中断收尾：SIGTERM 已到，工具被 signal 帧击杀（退出码 128+15=143）——
+    // 发收尾思考 + instance_exit（工具码），进程以 143 退出（与 daemon reaper 口径一致）。
+    if (res.interrupted) {
+        if (!sendEvent(&fw, a, .{ .thinking = .{ .text = "任务被中断，收尾清理" } })) return 1;
+        _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = res.code } });
+        return @intCast(@min(res.code, 255));
+    }
     if (!sendEvent(&fw, a, .{ .output = .{ .text = res.output } })) return 1;
     sleep(io);
+    if (interrupted()) return exitInterrupted(&fw, a, 143);
     if (!sendEvent(&fw, a, .{ .thinking = .{ .text = "任务完成，汇总" } })) return 1;
     _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = res.code } });
     return 0;
+}
+
+/// SIGTERM 已收？主流程早退判定（M2.5 ④）。
+fn interrupted() bool {
+    return g_interrupt.load(.seq_cst);
+}
+
+/// kill 落在非执行窗口的早退：发 instance_exit 后以 128+15 退出。
+fn exitInterrupted(fw: *net.Stream.Writer, a: std.mem.Allocator, code: u32) u8 {
+    _ = sendEvent(fw, a, .{ .instance_exit = .{ .code = code } });
+    return @intCast(@min(code, 255));
 }
 
 /// run_shell 工具参数 JSON：{"cmd":"<cmd>"}（Stringify 转义引号/换行等）。
