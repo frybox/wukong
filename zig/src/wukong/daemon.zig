@@ -43,6 +43,39 @@ const State = struct {
     next_task_id: std.atomic.Value(u64) = .init(1),
     /// 未终结（未 finalize）任务数：exit-empty 的额外闸门（§13.2）。
     running_tasks: std.atomic.Value(u32) = .init(0),
+    /// 会话登记表（Session 指针；daemon 生命周期内不释放，§13.3）。
+    sessions_mutex: Io.Mutex = .init,
+    sessions: std.ArrayList(*Session) = .empty,
+    /// 会话 id 分配器（默认会话 id=1，自 2 起分配）。
+    next_session_id: std.atomic.Value(u64) = .init(1),
+    /// daemon 环境快照：spawnTask 克隆后注入 WUKONG（实例与后代共享）。
+    environ: *const std.process.Environ.Map,
+};
+
+/// 一个会话（§13.3）：会话级事件台账（跨任务共享）+ 多 client attach 拉取。
+/// 生命周期 = daemon 生命周期：会话不随任务终结而释放（idle 会话也不保活
+/// daemon——保活仅由 active/running_tasks 决定，见 supervise）。线程归属：
+/// uplink 线程在 appendLedger 里追加（ledger_mutex），attach 流尾随读取（同锁，
+/// 各自持有本地游标，无共享订阅者列表）。
+const Session = struct {
+    id: u64,
+    /// 会话名，生命周期同 ledger_arena。
+    name: []const u8,
+    /// 台账 arena：会话事件原始行与 name 的生命周期。
+    ledger_arena: std.heap.ArenaAllocator,
+    ledger_mutex: Io.Mutex = .init,
+    /// 会话级事件台账（seq 单调递增，跨任务，append-only）。
+    ledger: std.ArrayList(SessionEvent),
+    /// 下一条会话事件 seq（从 1 递增；events 计数 = next_seq - 1）。
+    next_seq: std.atomic.Value(u64) = .init(1),
+    /// 本会话累计派生任务数（spawnTask 登记后 +1）。
+    task_count: std.atomic.Value(u64) = .init(0),
+
+    const SessionEvent = struct {
+        seq: u64,
+        task_id: u64,
+        raw: []const u8, // JSON 行，生命周期同 ledger_arena
+    };
 };
 
 /// 一个 agent 实例任务（§13.4 任务对象）。
@@ -53,8 +86,11 @@ const State = struct {
 const Task = struct {
     id: u64,
     name: []const u8, // 快照，生命周期同 ledger_arena
+    /// 派生时快照；task_kill / 日志用（不碰 child，避开与 reaper 竞态）
     pid: i64, // 派生时快照；task_kill / 日志用（不碰 child，避开与 reaper 竞态）
     child: std.process.Child,
+    /// 所属会话（spawnTask 登记时固定；会话生命周期 ≥ 任务）。
+    session: *Session,
     /// 上行 fd（daemon 端 socketpair 读端）。finalize 时关闭并置 -1。
     uplink_fd: i32,
     /// 台账 arena：事件原始行与 name 的生命周期。
@@ -133,8 +169,14 @@ pub fn run(root: *const std.process.Init) u8 {
         return 3;
     };
 
-    var state: State = .{ .io = io, .gpa = gpa, .log = &log, .paths = paths };
+    var state: State = .{ .io = io, .gpa = gpa, .log = &log, .paths = paths, .environ = root.environ_map };
     g_state = &state;
+    // 默认会话（id=1）：task_spawn 未显式指定会话时归此（§13.3）。
+    // daemon 生命周期内常驻；创建失败为致命路径（后续所有 spawn 都要用）。
+    _ = createSession(&state, "default") catch {
+        log.log("create default session failed", .{});
+        return 3;
+    };
     // SIGTERM（kill -TERM daemon）：置 shutdown → supervisor 走 destroy-all
     // 有界排干后退出（M2.5 ⑤）。先赋 g_state 再装 handler，封死信号早到窗口。
     if (builtin.os.tag != .windows) {
@@ -261,9 +303,10 @@ fn acceptLoop(s: *State, server: *net.Server) void {
 /// 派生一个 agent 实例任务：socketpair 传上行 fd（子端清 CLOEXEC 随 spawn
 /// fork+exec 继承，见 spawnPosix：fork 后仅 dup2 stdio 与 prog_fileno，不关
 /// 其他 fd），daemon 端登记并起 uplink/reaper 两线程。cmd 非空时透传给
-/// 实例（`--cmd=<shell>`，实例驱动 haomao 真实执行，M2.5 ③）。返回已登记的
-/// *Task；任何失败路径回滚登记与 running_tasks，不留 stuck 任务阻塞 exit-empty。
-fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8) !*Task {
+/// 实例（`--cmd=<shell>`，实例驱动 haomao 真实执行，M2.5 ③）。session 为
+/// 目标会话（事件入其台账，WUKONG env 注入会话 id）。返回已登记的 *Task；
+/// 任何失败路径回滚登记与 running_tasks，不留 stuck 任务阻塞 exit-empty。
+fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, session: *Session) !*Task {
     const task = try s.gpa.create(Task);
     errdefer s.gpa.destroy(task);
     task.* = .{
@@ -271,6 +314,7 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8) !*Task {
         .name = undefined,
         .pid = 0,
         .child = undefined,
+        .session = session,
         .uplink_fd = -1,
         .ledger_arena = .init(s.gpa),
         .ledger = .empty,
@@ -305,11 +349,20 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8) !*Task {
     argv[3] = task_arg;
     if (cmd_arg) |ca| argv[4] = ca;
 
+    // WUKONG env：通知实例（及其后代 haomao→bash，因实例不重设 env 而继承）
+    // 所在 socket / daemon pid / 会话 id，供 client 侧嵌套识别与任务归属
+    // （§13.3）。克隆 daemon 环境 + 注入，spawn 拷贝进子进程后即可释放。
+    var env_map = std.process.Environ.Map.clone(s.environ, s.gpa) catch |e| return e;
+    defer env_map.deinit();
+    const wukong_val = try std.fmt.allocPrint(a, "{s},{d},{d}", .{ s.paths.socket, platform.pid(), session.id });
+    try env_map.put("WUKONG", wukong_val);
+
     const child = std.process.spawn(s.io, .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
+        .environ_map = &env_map,
     }) catch |e| return e; // spawn 失败无子进程：errdefer 关双端
     task.child = child;
     task.pid = @intCast(child.id.?);
@@ -326,6 +379,7 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8) !*Task {
     };
     s.tasks_mutex.unlock(s.io);
     _ = s.running_tasks.fetchAdd(1, .acq_rel);
+    _ = session.task_count.fetchAdd(1, .acq_rel);
 
     const uplink_th = std.Thread.spawn(.{}, uplinkLoop, .{ s, task }) catch |e| {
         s.log.log("task {d}: uplink thread spawn failed", .{task.id});
@@ -344,7 +398,7 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8) !*Task {
     };
     reaper_th.detach();
 
-    s.log.log("task {d} spawned name={s} cmd={s} pid={d}", .{ task.id, task.name, cmd orelse "", task.pid });
+    s.log.log("task {d} spawned name={s} cmd={s} pid={d} session={d}", .{ task.id, task.name, cmd orelse "", task.pid, session.id });
     return task;
 }
 
@@ -370,6 +424,51 @@ fn findTaskLocked(s: *State, task_id: u64) ?*Task {
         if (t.id == task_id) return t;
     }
     return null;
+}
+
+/// 创建并登记一个会话（id 由 next_session_id 分配；name 抄入会话 arena）。
+fn createSession(s: *State, name: []const u8) !*Session {
+    const session = try s.gpa.create(Session);
+    errdefer s.gpa.destroy(session);
+    session.* = .{
+        .id = s.next_session_id.fetchAdd(1, .acq_rel),
+        .name = undefined,
+        .ledger_arena = .init(s.gpa),
+        .ledger = .empty,
+    };
+    errdefer session.ledger_arena.deinit();
+    const a = session.ledger_arena.allocator();
+    session.name = try a.dupe(u8, name);
+
+    s.sessions_mutex.lockUncancelable(s.io);
+    defer s.sessions_mutex.unlock(s.io);
+    s.sessions.append(s.gpa, session) catch |e| return e;
+    return session;
+}
+
+fn findSession(s: *State, session_id: u64) ?*Session {
+    s.sessions_mutex.lockUncancelable(s.io);
+    defer s.sessions_mutex.unlock(s.io);
+    for (s.sessions.items) |sess| {
+        if (sess.id == session_id) return sess;
+    }
+    return null;
+}
+
+/// 会话列表快照（应答结构随连接 arena，连接结束即释放）。
+fn snapshotSessions(s: *State, a: std.mem.Allocator) ![]ipc.SessionSummary {
+    s.sessions_mutex.lockUncancelable(s.io);
+    defer s.sessions_mutex.unlock(s.io);
+    const sessions = try a.alloc(ipc.SessionSummary, s.sessions.items.len);
+    for (s.sessions.items, 0..) |sess, i| {
+        sessions[i] = .{
+            .session_id = sess.id,
+            .name = sess.name,
+            .tasks = sess.task_count.load(.acquire),
+            .events = sess.next_seq.load(.acquire) - 1,
+        };
+    }
+    return sessions;
 }
 
 /// 上行消费线程：读实例上报的 JSONL 事件 → 校验（拒脏帧）→ 抄入台账。
@@ -406,6 +505,8 @@ fn uplinkLoop(s: *State, task: *Task) void {
 }
 
 /// 抄一条事件入台账；OOM 丢事件（台账尽力而为，不阻塞上行）。
+/// 任务台账（tasks_mutex）与会话台账（session.ledger_mutex）双写；
+/// 两把锁独立、绝不嵌套（先任务后会话，各自锁完即放）→ 无死锁。
 fn appendLedger(s: *State, task: *Task, line: []const u8) void {
     const a = task.ledger_arena.allocator();
     const raw = a.dupe(u8, line) catch return;
@@ -416,6 +517,17 @@ fn appendLedger(s: *State, task: *Task, line: []const u8) void {
         return;
     };
     s.tasks_mutex.unlock(s.io);
+
+    // 会话台账：raw 抄入会话 arena（任务终结后会话台账独立存活，供回放）。
+    const sa = task.session.ledger_arena.allocator();
+    const sraw = sa.dupe(u8, line) catch return;
+    const sseq = task.session.next_seq.fetchAdd(1, .acq_rel);
+    task.session.ledger_mutex.lockUncancelable(s.io);
+    task.session.ledger.append(s.gpa, .{ .seq = sseq, .task_id = task.id, .raw = sraw }) catch {
+        task.session.ledger_mutex.unlock(s.io);
+        return;
+    };
+    task.session.ledger_mutex.unlock(s.io);
 }
 
 fn markDrained(s: *State, task: *Task) void {
@@ -464,6 +576,7 @@ fn snapshotTasks(s: *State, a: std.mem.Allocator) ![]ipc.TaskSummary {
             .task_id = t.id,
             .name = t.name,
             .state = t.state(),
+            .session_id = t.session.id,
             .pid = t.pid,
             .events = t.seq.load(.acquire),
             .exited = t.exited.load(.acquire),
@@ -643,7 +756,18 @@ fn handleConn(s: *State, stream: net.Stream) void {
                 return; // 关连接
             },
             .task_spawn => |t| {
-                const task = spawnTask(s, t.name, t.cmd) catch |e| {
+                // 目标会话：显式 id → 查表（不存在报错）；缺省 → 默认会话。
+                const session: *Session = if (t.session_id) |sid|
+                    findSession(s, sid) orelse {
+                        sendErr(&fw, a, t.id, "session_not_found", "no such session");
+                        continue;
+                    }
+                else
+                    findSession(s, 1) orelse {
+                        sendErr(&fw, a, t.id, "session_not_found", "no such session");
+                        continue;
+                    };
+                const task = spawnTask(s, t.name, t.cmd, session) catch |e| {
                     sendErr(&fw, a, t.id, "spawn_failed", @errorName(e));
                     continue;
                 };
@@ -699,8 +823,154 @@ fn handleConn(s: *State, stream: net.Stream) void {
                 };
                 sendLine(&fw, resp);
             },
+            .session_list => |sl| {
+                const sessions = snapshotSessions(s, a) catch {
+                    sendErr(&fw, a, sl.id, "oom", "cannot build session list");
+                    continue;
+                };
+                const resp = ipc.responseLine(a, .{ .session_list_ok = .{ .id = sl.id, .sessions = sessions } }) catch {
+                    s.log.log("session_list_ok serialize failed", .{});
+                    return;
+                };
+                sendLine(&fw, resp);
+            },
+            .session_create => |sc| {
+                if (sc.name.len == 0) {
+                    sendErr(&fw, a, sc.id, "invalid_params", "session name must not be empty");
+                    continue;
+                }
+                const session = createSession(s, sc.name) catch {
+                    sendErr(&fw, a, sc.id, "create_failed", "cannot create session");
+                    continue;
+                };
+                s.log.log("session {d} created name={s}", .{ session.id, session.name });
+                const resp = ipc.responseLine(a, .{ .session_created = .{ .id = sc.id, .session_id = session.id } }) catch {
+                    s.log.log("session_created serialize failed", .{});
+                    return;
+                };
+                sendLine(&fw, resp);
+            },
+            .attach => |at| {
+                const session = findSession(s, at.session_id) orelse {
+                    sendErr(&fw, a, at.id, "session_not_found", "no such session");
+                    continue;
+                };
+                const resp = ipc.responseLine(a, .{ .attach_ok = .{ .id = at.id, .session_id = session.id } }) catch {
+                    s.log.log("attach_ok serialize failed", .{});
+                    return;
+                };
+                sendLine(&fw, resp);
+                // attach 流：回放 seq>since + 实时推送，直到 detach（回到请求
+                // 循环）或对端关闭（连接级结束）。期间本连接处于 attach 模式，
+                // 只接受 detach 帧。
+                if (!attachLoop(s, stream, &fr, &fw, session, at.since)) return;
+                continue;
+            },
+            .detach => |d| {
+                // 非 attach 模式下的 detach：无会话可分离，行级报错。
+                sendErr(&fw, a, d.id, "not_attached", "detach outside attach mode");
+                continue;
+            },
         }
     }
+}
+
+/// attach 流（§13.3）：先回放 seq>since 的会话事件，再实时尾随推送，直到
+/// 收到 detach（返回 true，回到请求循环）或对端关闭/读错（返回 false）。
+/// 拉取模型：多 client 各自持有本地游标 next_seq，从共享会话台账拉取 →
+/// 无订阅者列表、无跨线程写 socket、天然背压。poll 节拍兼顾 detach 响应
+/// 与事件推送；写 socket 不持台账锁（慢客户端不阻塞事件生产者）。
+fn attachLoop(
+    s: *State,
+    stream: net.Stream,
+    fr: *net.Stream.Reader,
+    fw: *net.Stream.Writer,
+    session: *Session,
+    since: u64,
+) bool {
+    var arena: std.heap.ArenaAllocator = .init(s.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 回放：锁内快照 seq>since 的事件帧到连接 arena（帧自包含），解锁后
+    // 统一发送。回放期间新追加事件 seq 更高，由实时段游标接续 → 无缝无重复。
+    var replay: std.ArrayList([]const u8) = .empty;
+    defer replay.deinit(a);
+    var max_sent: u64 = since;
+    {
+        session.ledger_mutex.lockUncancelable(s.io);
+        for (session.ledger.items) |ev| {
+            if (ev.seq <= since) continue;
+            const line = eventFrame(a, ev.seq, ev.task_id, ev.raw) catch break;
+            replay.append(a, line) catch break;
+            max_sent = ev.seq;
+        }
+        session.ledger_mutex.unlock(s.io);
+    }
+    for (replay.items) |line| sendLine(fw, line);
+    // 回放段结束标记：client 据此从"只读 socket 展示回放"切到实时段（§13.3）。
+    const rd = ipc.responseLine(a, .{ .replay_done = .{ .id = 1, .session_id = session.id } }) catch return false;
+    sendLine(fw, rd);
+
+    // 实时：本地游标从回放末尾继续；scan_from 记住已扫描到的台账位置，
+    // 避免每节拍从头扫（摊销 O(总事件)）。
+    var next_seq: u64 = max_sent + 1;
+    var scan_from: usize = 0;
+    var pfd = [_]posix.pollfd{ .{ .fd = stream.socket.handle, .events = posix.POLL.IN, .revents = 0 } };
+    while (true) {
+        _ = arena.reset(.retain_capacity);
+        // 用户态缓冲残留（如 attach 后紧接的 detach 已被 readFrame 读入
+        // fr 缓冲）必须优先处理：poll 只对内核新数据唤醒，残留帧会滞留。
+        const buffered = fr.interface.end - fr.interface.seek;
+        const rc: usize = if (buffered > 0)
+            1
+        else
+            posix.poll(&pfd, @intCast(poll_interval_ms)) catch return false;
+        if (rc > 0) {
+            const line = readFrame(fr, fw, a) orelse return false; // EOF/读错
+            if (line.len == 0) continue;
+            const req = ipc.parseRequest(a, line) catch |e| switch (e) {
+                error.ParseError, error.OutOfMemory => return false, // 连接级
+                else => {
+                    sendErr(fw, a, null, "invalid_params", "malformed frame while attached");
+                    continue;
+                },
+            };
+            switch (req) {
+                .detach => |d| {
+                    const resp = ipc.responseLine(a, .{ .detach_ok = .{ .id = d.id, .session_id = session.id } }) catch return false;
+                    sendLine(fw, resp);
+                    return true;
+                },
+                else => {
+                    sendErr(fw, a, null, "in_attach", "only detach allowed while attached");
+                    continue;
+                },
+            }
+        }
+        // 超时：尾随会话台账，推送 seq>=next_seq 的新事件。锁内只读台账并
+        // 构建帧，写 socket 在锁外（见函数头注释）。
+        session.ledger_mutex.lockUncancelable(s.io);
+        var i = scan_from;
+        while (i < session.ledger.items.len) : (i += 1) {
+            const ev = session.ledger.items[i];
+            if (ev.seq < next_seq) continue;
+            const line = eventFrame(a, ev.seq, ev.task_id, ev.raw) catch break;
+            session.ledger_mutex.unlock(s.io); // 写 socket 不持台账锁
+            sendLine(fw, line);
+            next_seq = ev.seq + 1;
+            session.ledger_mutex.lockUncancelable(s.io);
+        }
+        session.ledger_mutex.unlock(s.io);
+        scan_from = i;
+    }
+}
+
+/// 会话事件帧：{"type":"event","seq":N,"task_id":M,"event":<原始事件 JSON>}。
+/// raw 已在上行侧校验为合法 JSON 对象，直接内嵌即合法帧；格式与
+/// ipc.responseLine(.event) 等价（本处避免每帧 parse+re-stringify）。
+fn eventFrame(a: std.mem.Allocator, seq: u64, task_id: u64, raw: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "{{\"type\":\"event\",\"seq\":{d},\"task_id\":{d},\"event\":{s}}}", .{ seq, task_id, raw });
 }
 
 /// 读一行帧；EOF/读错/超长 → 关闭路径（超长发 parse_error 后返回 null）。

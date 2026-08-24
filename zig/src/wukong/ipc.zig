@@ -25,10 +25,14 @@ pub const Request = union(enum) {
     hello: struct { protocol_version: u32 },
     info: struct { id: u64 },
     kill_server: struct { id: u64 },
-    task_spawn: struct { id: u64, name: []const u8, cmd: ?[]const u8 },
+    task_spawn: struct { id: u64, name: []const u8, cmd: ?[]const u8, session_id: ?u64 },
     task_list: struct { id: u64 },
     task_events: struct { id: u64, task_id: u64, since: u64 },
     task_kill: struct { id: u64, task_id: u64 },
+    session_list: struct { id: u64 },
+    session_create: struct { id: u64, name: []const u8 },
+    attach: struct { id: u64, session_id: u64, since: u64 },
+    detach: struct { id: u64 },
 };
 
 /// 任务摘要（task_list_ok 元素；state 为 "running"/"done" 派生串，
@@ -37,6 +41,7 @@ pub const TaskSummary = struct {
     task_id: u64,
     name: []const u8,
     state: []const u8,
+    session_id: u64,
     pid: i64,
     events: u64,
     exited: bool,
@@ -47,6 +52,14 @@ pub const TaskSummary = struct {
 pub const EventView = struct {
     seq: u64,
     event: std.json.Value,
+};
+
+/// 会话摘要（session_list_ok 元素；tasks/events 为当前计数）。
+pub const SessionSummary = struct {
+    session_id: u64,
+    name: []const u8,
+    tasks: u64,
+    events: u64,
 };
 
 pub const Response = union(enum) {
@@ -66,6 +79,15 @@ pub const Response = union(enum) {
     task_list_ok: struct { id: u64, tasks: []TaskSummary },
     task_events_ok: struct { id: u64, task_id: u64, events: []EventView },
     task_killed: struct { id: u64, task_id: u64 },
+    session_list_ok: struct { id: u64, sessions: []SessionSummary },
+    session_created: struct { id: u64, session_id: u64 },
+    attach_ok: struct { id: u64, session_id: u64 },
+    detach_ok: struct { id: u64, session_id: u64 },
+    /// attach 回放段结束标记：回放事件帧之后、实时帧之前由 daemon 发一次，
+    /// client 据此从"只读 socket 展示回放"切到"socket+stdin 实时/分离"。
+    replay_done: struct { id: u64, session_id: u64 },
+    /// attach 流中的实时事件帧（seq 为会话级序号）。
+    event: struct { seq: u64, task_id: u64, event: std.json.Value },
     @"error": struct {
         id: ?u64,
         code: []const u8,
@@ -106,7 +128,12 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
             if (v != .string) return error.InvalidParams else v.string
         else
             null;
-        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd } };
+        // session_id 可选：缺省 → null（daemon 归默认会话）；显式 null 等同缺省
+        const session_id: ?u64 = if (obj.get("session_id")) |v|
+            if (v == .null) null else try intField(v, u64)
+        else
+            null;
+        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .session_id = session_id } };
     }
     if (std.mem.eql(u8, type_name, "task_list")) {
         return .{ .task_list = .{ .id = try reqId(obj) } };
@@ -120,6 +147,22 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
     }
     if (std.mem.eql(u8, type_name, "task_kill")) {
         return .{ .task_kill = .{ .id = try reqId(obj), .task_id = try intField(obj.get("task_id") orelse return error.InvalidParams, u64) } };
+    }
+    if (std.mem.eql(u8, type_name, "session_list")) {
+        return .{ .session_list = .{ .id = try reqId(obj) } };
+    }
+    if (std.mem.eql(u8, type_name, "session_create")) {
+        return .{ .session_create = .{ .id = try reqId(obj), .name = try strField(obj, "name") } };
+    }
+    if (std.mem.eql(u8, type_name, "attach")) {
+        return .{ .attach = .{
+            .id = try reqId(obj),
+            .session_id = try intField(obj.get("session_id") orelse return error.InvalidParams, u64),
+            .since = try intField(obj.get("since") orelse return error.InvalidParams, u64),
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "detach")) {
+        return .{ .detach = .{ .id = try reqId(obj) } };
     }
     return error.UnknownMethod;
 }
@@ -214,6 +257,7 @@ pub fn parseResponse(a: std.mem.Allocator, line: []const u8) Error!Response {
                 .task_id = try intField(to.get("task_id") orelse return error.InvalidParams, u64),
                 .name = try strField(to, "name"),
                 .state = try strField(to, "state"),
+                .session_id = try intField(to.get("session_id") orelse return error.InvalidParams, u64),
                 .pid = try pidField(to),
                 .events = try intField(to.get("events") orelse return error.InvalidParams, u64),
                 .exited = try boolField(to, "exited"),
@@ -241,6 +285,56 @@ pub fn parseResponse(a: std.mem.Allocator, line: []const u8) Error!Response {
         return .{ .task_killed = .{
             .id = try reqId(obj),
             .task_id = try intField(obj.get("task_id") orelse return error.InvalidParams, u64),
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "session_list_ok")) {
+        const id = try reqId(obj);
+        const sessions_v = obj.get("sessions") orelse return error.InvalidParams;
+        if (sessions_v != .array) return error.InvalidParams;
+        const sessions = try a.alloc(SessionSummary, sessions_v.array.items.len);
+        for (sessions_v.array.items, 0..) |item, idx| {
+            if (item != .object) return error.InvalidParams;
+            const so = item.object;
+            sessions[idx] = .{
+                .session_id = try intField(so.get("session_id") orelse return error.InvalidParams, u64),
+                .name = try strField(so, "name"),
+                .tasks = try intField(so.get("tasks") orelse return error.InvalidParams, u64),
+                .events = try intField(so.get("events") orelse return error.InvalidParams, u64),
+            };
+        }
+        return .{ .session_list_ok = .{ .id = id, .sessions = sessions } };
+    }
+    if (std.mem.eql(u8, type_name, "session_created")) {
+        return .{ .session_created = .{
+            .id = try reqId(obj),
+            .session_id = try intField(obj.get("session_id") orelse return error.InvalidParams, u64),
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "attach_ok")) {
+        return .{ .attach_ok = .{
+            .id = try reqId(obj),
+            .session_id = try intField(obj.get("session_id") orelse return error.InvalidParams, u64),
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "detach_ok")) {
+        return .{ .detach_ok = .{
+            .id = try reqId(obj),
+            .session_id = try intField(obj.get("session_id") orelse return error.InvalidParams, u64),
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "replay_done")) {
+        return .{ .replay_done = .{
+            .id = try reqId(obj),
+            .session_id = try intField(obj.get("session_id") orelse return error.InvalidParams, u64),
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "event")) {
+        const ev_val = obj.get("event") orelse return error.InvalidParams;
+        if (ev_val != .object) return error.InvalidParams;
+        return .{ .event = .{
+            .seq = try intField(obj.get("seq") orelse return error.InvalidParams, u64),
+            .task_id = try intField(obj.get("task_id") orelse return error.InvalidParams, u64),
+            .event = ev_val,
         } };
     }
     if (std.mem.eql(u8, type_name, "error")) {
@@ -271,10 +365,14 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         }, SO),
         .info => |i| std.json.Stringify.valueAlloc(a, .{ .type = "info", .id = i.id }, SO),
         .kill_server => |k| std.json.Stringify.valueAlloc(a, .{ .type = "kill_server", .id = k.id }, SO),
-        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd }, SO),
+        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .session_id = t.session_id }, SO),
         .task_list => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_list", .id = t.id }, SO),
         .task_events => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_events", .id = t.id, .task_id = t.task_id, .since = t.since }, SO),
         .task_kill => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_kill", .id = t.id, .task_id = t.task_id }, SO),
+        .session_list => |s| std.json.Stringify.valueAlloc(a, .{ .type = "session_list", .id = s.id }, SO),
+        .session_create => |s| std.json.Stringify.valueAlloc(a, .{ .type = "session_create", .id = s.id, .name = s.name }, SO),
+        .attach => |t| std.json.Stringify.valueAlloc(a, .{ .type = "attach", .id = t.id, .session_id = t.session_id, .since = t.since }, SO),
+        .detach => |d| std.json.Stringify.valueAlloc(a, .{ .type = "detach", .id = d.id }, SO),
     };
 }
 
@@ -298,6 +396,12 @@ pub fn responseLine(a: std.mem.Allocator, resp: Response) ![]u8 {
         .task_list_ok => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_list_ok", .id = t.id, .tasks = t.tasks }, SO),
         .task_events_ok => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_events_ok", .id = t.id, .task_id = t.task_id, .events = t.events }, SO),
         .task_killed => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_killed", .id = t.id, .task_id = t.task_id }, SO),
+        .session_list_ok => |s| std.json.Stringify.valueAlloc(a, .{ .type = "session_list_ok", .id = s.id, .sessions = s.sessions }, SO),
+        .session_created => |s| std.json.Stringify.valueAlloc(a, .{ .type = "session_created", .id = s.id, .session_id = s.session_id }, SO),
+        .attach_ok => |s| std.json.Stringify.valueAlloc(a, .{ .type = "attach_ok", .id = s.id, .session_id = s.session_id }, SO),
+        .detach_ok => |s| std.json.Stringify.valueAlloc(a, .{ .type = "detach_ok", .id = s.id, .session_id = s.session_id }, SO),
+        .replay_done => |s| std.json.Stringify.valueAlloc(a, .{ .type = "replay_done", .id = s.id, .session_id = s.session_id }, SO),
+        .event => |e| std.json.Stringify.valueAlloc(a, .{ .type = "event", .seq = e.seq, .task_id = e.task_id, .event = e.event }, SO),
         .@"error" => |e| std.json.Stringify.valueAlloc(a, .{
             .type = "error",
             .id = e.id,
@@ -438,16 +542,118 @@ test "requestLine/parseRequest 往返（task_*）" {
     const a = arena.allocator();
 
     const reqs = [_]Request{
-        .{ .task_spawn = .{ .id = 1, .name = "demo", .cmd = null } },
-        .{ .task_spawn = .{ .id = 2, .name = "demo", .cmd = "echo hi" } },
+        .{ .task_spawn = .{ .id = 1, .name = "demo", .cmd = null, .session_id = null } },
+        .{ .task_spawn = .{ .id = 2, .name = "demo", .cmd = "echo hi", .session_id = 5 } },
         .{ .task_list = .{ .id = 3 } },
         .{ .task_events = .{ .id = 4, .task_id = 9, .since = 4 } },
         .{ .task_kill = .{ .id = 5, .task_id = 9 } },
+        .{ .session_list = .{ .id = 6 } },
+        .{ .session_create = .{ .id = 7, .name = "dev" } },
+        .{ .attach = .{ .id = 8, .session_id = 5, .since = 0 } },
+        .{ .detach = .{ .id = 9 } },
     };
     for (reqs) |r| {
         const line = try requestLine(a, r);
         const back = try parseRequest(a, line);
         const line2 = try requestLine(a, back);
+        try testing.expectEqualStrings(line, line2);
+    }
+}
+
+test "parseRequest：session_list/create/attach/detach + task_spawn session_id" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const sl = try parseRequest(a, "{\"type\":\"session_list\",\"id\":1}");
+    try testing.expect(sl == .session_list);
+    try testing.expectEqual(@as(u64, 1), sl.session_list.id);
+
+    const sc = try parseRequest(a, "{\"type\":\"session_create\",\"id\":2,\"name\":\"dev\"}");
+    try testing.expect(sc == .session_create);
+    try testing.expectEqualStrings("dev", sc.session_create.name);
+
+    const at = try parseRequest(a, "{\"type\":\"attach\",\"id\":3,\"session_id\":5,\"since\":7}");
+    try testing.expect(at == .attach);
+    try testing.expectEqual(@as(u64, 5), at.attach.session_id);
+    try testing.expectEqual(@as(u64, 7), at.attach.since);
+
+    const de = try parseRequest(a, "{\"type\":\"detach\",\"id\":4}");
+    try testing.expect(de == .detach);
+
+    // task_spawn 的 session_id 可选：缺省/显式 null → null
+    const s1 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":5,\"name\":\"demo\"}");
+    try testing.expect(s1.task_spawn.session_id == null);
+    const s2 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":6,\"name\":\"demo\",\"session_id\":null}");
+    try testing.expect(s2.task_spawn.session_id == null);
+    const s3 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":7,\"name\":\"demo\",\"session_id\":9}");
+    try testing.expectEqual(@as(?u64, 9), s3.task_spawn.session_id);
+
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"attach\",\"id\":3,\"session_id\":5}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"session_create\",\"id\":2}"));
+}
+
+test "parseResponse：session_list_ok/created/attach_ok/detach_ok/event" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const sl = try parseResponse(a, "{\"type\":\"session_list_ok\",\"id\":1,\"sessions\":[{\"session_id\":1,\"name\":\"default\",\"tasks\":2,\"events\":5}]}");
+    try testing.expect(sl == .session_list_ok);
+    try testing.expectEqual(@as(usize, 1), sl.session_list_ok.sessions.len);
+    try testing.expectEqual(@as(u64, 1), sl.session_list_ok.sessions[0].session_id);
+    try testing.expectEqualStrings("default", sl.session_list_ok.sessions[0].name);
+    try testing.expectEqual(@as(u64, 2), sl.session_list_ok.sessions[0].tasks);
+    try testing.expectEqual(@as(u64, 5), sl.session_list_ok.sessions[0].events);
+
+    const cr = try parseResponse(a, "{\"type\":\"session_created\",\"id\":2,\"session_id\":3}");
+    try testing.expect(cr == .session_created);
+    try testing.expectEqual(@as(u64, 3), cr.session_created.session_id);
+
+    const ao = try parseResponse(a, "{\"type\":\"attach_ok\",\"id\":3,\"session_id\":5}");
+    try testing.expect(ao == .attach_ok);
+    try testing.expectEqual(@as(u64, 5), ao.attach_ok.session_id);
+
+    const do_ = try parseResponse(a, "{\"type\":\"detach_ok\",\"id\":4,\"session_id\":5}");
+    try testing.expect(do_ == .detach_ok);
+    try testing.expectEqual(@as(u64, 5), do_.detach_ok.session_id);
+
+    const rd = try parseResponse(a, "{\"type\":\"replay_done\",\"id\":5,\"session_id\":5}");
+    try testing.expect(rd == .replay_done);
+    try testing.expectEqual(@as(u64, 5), rd.replay_done.session_id);
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"replay_done\",\"id\":5}"));
+
+    const ev = try parseResponse(a, "{\"type\":\"event\",\"seq\":9,\"task_id\":7,\"event\":{\"type\":\"output\",\"text\":\"hi\"}}");
+    try testing.expect(ev == .event);
+    try testing.expectEqual(@as(u64, 9), ev.event.seq);
+    try testing.expectEqual(@as(u64, 7), ev.event.task_id);
+    try testing.expectEqualStrings("output", ev.event.event.object.get("type").?.string);
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"event\",\"seq\":1,\"task_id\":7,\"event\":42}"));
+}
+
+test "responseLine/parseResponse 往返（session/attach）" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var sessions = [_]SessionSummary{.{
+        .session_id = 1,
+        .name = "default",
+        .tasks = 2,
+        .events = 5,
+    }};
+    const resps = [_]Response{
+        .{ .session_list_ok = .{ .id = 1, .sessions = &sessions } },
+        .{ .session_created = .{ .id = 2, .session_id = 3 } },
+        .{ .attach_ok = .{ .id = 3, .session_id = 5 } },
+        .{ .detach_ok = .{ .id = 4, .session_id = 5 } },
+        .{ .replay_done = .{ .id = 5, .session_id = 5 } },
+        .{ .event = .{ .seq = 9, .task_id = 7, .event = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"output\",\"text\":\"hi\"}", .{}) } },
+    };
+    for (resps) |r| {
+        const line = try responseLine(a, r);
+        const back = try parseResponse(a, line);
+        const line2 = try responseLine(a, back);
         try testing.expectEqualStrings(line, line2);
     }
 }
@@ -471,7 +677,7 @@ test "parseResponse：task_list_ok 解析 TaskSummary" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const r = try parseResponse(a, "{\"type\":\"task_list_ok\",\"id\":1,\"tasks\":[{\"task_id\":7,\"name\":\"demo\",\"state\":\"done\",\"pid\":1234,\"events\":3,\"exited\":true,\"drained\":true},{\"task_id\":8,\"name\":\"x\",\"state\":\"running\",\"pid\":-1,\"events\":0,\"exited\":false,\"drained\":false}]}");
+    const r = try parseResponse(a, "{\"type\":\"task_list_ok\",\"id\":1,\"tasks\":[{\"task_id\":7,\"name\":\"demo\",\"state\":\"done\",\"session_id\":1,\"pid\":1234,\"events\":3,\"exited\":true,\"drained\":true},{\"task_id\":8,\"name\":\"x\",\"state\":\"running\",\"session_id\":2,\"pid\":-1,\"events\":0,\"exited\":false,\"drained\":false}]}");
     try testing.expect(r == .task_list_ok);
     try testing.expectEqual(@as(usize, 2), r.task_list_ok.tasks.len);
 
@@ -479,12 +685,14 @@ test "parseResponse：task_list_ok 解析 TaskSummary" {
     try testing.expectEqual(@as(u64, 7), t.task_id);
     try testing.expectEqualStrings("demo", t.name);
     try testing.expectEqualStrings("done", t.state);
+    try testing.expectEqual(@as(u64, 1), t.session_id);
     try testing.expectEqual(@as(i64, 1234), t.pid);
     try testing.expectEqual(@as(u64, 3), t.events);
     try testing.expect(t.exited);
     try testing.expect(t.drained);
 
     const t2 = r.task_list_ok.tasks[1];
+    try testing.expectEqual(@as(u64, 2), t2.session_id);
     try testing.expectEqual(@as(i64, -1), t2.pid);
     try testing.expect(!t2.exited);
     try testing.expect(!t2.drained);
@@ -513,6 +721,7 @@ test "responseLine/parseResponse 往返（task_*）" {
         .task_id = 7,
         .name = "demo",
         .state = "running",
+        .session_id = 1,
         .pid = 1234,
         .events = 2,
         .exited = false,

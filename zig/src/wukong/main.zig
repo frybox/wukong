@@ -3,7 +3,8 @@
 // 入口分派：`wukong --internal-daemon` → 守护进程（由 client-first 拉起）；
 // `wukong --internal-instance` → agent 实例进程（由 daemon 拉起）；
 // `wukong info|kill-server|task <sub>` → 客户端；裸 `wukong` 等价 `wukong info`。
-// M2.5 ② 落地任务对象与 agent 实例骨架；session/agent 拓扑后续落地。
+// M2.5 ② 落地任务对象与 agent 实例骨架；M2.5 ⑥ 落地 session 模型 +
+// attach/detach（session list/create、attach 事件流、嵌套识别）。
 
 const std = @import("std");
 const daemon = @import("daemon.zig");
@@ -26,9 +27,67 @@ fn dispatch(root: *const std.process.Init) u8 {
     if (std.mem.eql(u8, a, "info")) return client.run(root, .info);
     if (std.mem.eql(u8, a, "kill-server")) return client.run(root, .kill_server);
     if (std.mem.eql(u8, a, "task")) return taskCommand(root);
+    if (std.mem.eql(u8, a, "session")) return sessionCommand(root);
+    if (std.mem.eql(u8, a, "attach")) return attachCommand(root);
 
     usage();
     return 2;
+}
+
+/// `wukong session list|create <name>`。
+fn sessionCommand(root: *const std.process.Init) u8 {
+    var it = root.minimal.args.iterate();
+    _ = it.next(); // argv[0]
+    _ = it.next(); // "session"
+    const sub = it.next() orelse {
+        usage();
+        return 2;
+    };
+
+    if (std.mem.eql(u8, sub, "list")) return client.run(root, .session_list);
+    if (std.mem.eql(u8, sub, "create")) {
+        const name = it.next() orelse {
+            usage();
+            return 2;
+        };
+        if (it.next() != null) {
+            usage();
+            return 2;
+        }
+        return client.run(root, .{ .session_create = name });
+    }
+    usage();
+    return 2;
+}
+
+/// `wukong attach <id-or-name> [--since N]`：进入会话事件流（回放 + 实时）。
+/// 会话参数可省略 → 嵌套会话（任务命令内被拉起）或默认会话。
+fn attachCommand(root: *const std.process.Init) u8 {
+    var it = root.minimal.args.iterate();
+    _ = it.next(); // argv[0]
+    _ = it.next(); // "attach"
+    const session_ref = it.next(); // 可省略
+    var since: u64 = 0;
+    if (it.next()) |flag| {
+        if (std.mem.eql(u8, flag, "--since")) {
+            const n_str = it.next() orelse {
+                usage();
+                return 2;
+            };
+            since = std.fmt.parseInt(u64, n_str, 10) catch {
+                usage();
+                return 2;
+            };
+        } else {
+            usage();
+            return 2;
+        }
+    }
+    if (it.next() != null) {
+        usage();
+        return 2;
+    }
+    return client.run(root, .{ .attach = .{ .session = session_ref, .since = since } });
 }
 
 /// `wukong task <sub>`：spawn <name> / list / events <id> [--since N] / kill <id>。
@@ -42,16 +101,25 @@ fn taskCommand(root: *const std.process.Init) u8 {
     };
 
     if (std.mem.eql(u8, sub, "spawn")) {
-        // 语法：spawn <name...> [--cmd <命令...>]。name 取到 --cmd 为止；
-        // --cmd 之后的剩余参数以空格拼接为命令串（--cmd 缺命令 → 用法错误）。
+        // 语法：spawn <name...> [--session <id-or-name>] [--cmd <命令...>]。
+        // name 取到首个 --session/--cmd 为止；--cmd 之后的剩余参数以空格
+        // 拼接为命令串（--cmd 缺命令 → 用法错误）。
         var name_parts: std.ArrayList([]const u8) = .empty;
         defer name_parts.deinit(root.gpa);
         var cmd_parts: std.ArrayList([]const u8) = .empty;
         defer cmd_parts.deinit(root.gpa);
+        var session_ref: ?[]const u8 = null;
         var in_cmd = false;
         while (it.next()) |p| {
             if (!in_cmd and std.mem.eql(u8, p, "--cmd")) {
                 in_cmd = true;
+                continue;
+            }
+            if (!in_cmd and std.mem.eql(u8, p, "--session")) {
+                session_ref = it.next() orelse {
+                    usage();
+                    return 2;
+                };
                 continue;
             }
             if (in_cmd) {
@@ -77,7 +145,7 @@ fn taskCommand(root: *const std.process.Init) u8 {
             break :blk c;
         };
         defer if (cmd) |c| root.gpa.free(c);
-        return client.run(root, .{ .task_spawn = .{ .name = name, .cmd = cmd } });
+        return client.run(root, .{ .task_spawn = .{ .name = name, .cmd = cmd, .session = session_ref } });
     }
     if (std.mem.eql(u8, sub, "list")) {
         return client.run(root, .task_list);
@@ -132,10 +200,13 @@ fn usage() void {
         \\  wukong              查看守护进程信息（等价 wukong info）
         \\  wukong info         守护进程 pid / socket / 版本
         \\  wukong kill-server  停止守护进程
-        \\  wukong task spawn <name> [--cmd <命令>]   派生任务，可选执行一条 shell 命令
-        \\  wukong task list           列出任务（id/名称/状态/事件数）
+        \\  wukong task spawn <name> [--session <会话>] [--cmd <命令>]  派生任务到会话，可选执行一条 shell 命令
+        \\  wukong task list           列出任务（id/名称/状态/会话/事件数）
         \\  wukong task events <id> [--since N]  回放任务事件
         \\  wukong task kill <id>      终止任务（SIGTERM）
+        \\  wukong session list        列出会话（id/名称/任务数/事件数）
+        \\  wukong session create <name>  新建会话
+        \\  wukong attach [会话] [--since N]  进入会话事件流（q/d/detach/exit 或 EOF 分离）
         \\
     , .{});
 }
