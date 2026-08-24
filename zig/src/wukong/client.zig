@@ -447,6 +447,10 @@ fn ensureDaemon(io: Io, gpa: std.mem.Allocator, paths: platform.Paths) ?net.Stre
     // 1. 直接探测：daemon 已在跑
     if (connectOnce(io, paths.socket)) |s| return s;
 
+    // 1.5 运行目录先就位（0700，属本 uid）：冷启动时 daemon 尚不存在、
+    //     目录可能缺失（自定义 XDG / /tmp 回退），锁文件须建在已存在目录内。
+    platform.ensureRuntimeDir(paths.dir) catch return null;
+
     // 2. 仲裁锁：O_CREAT|O_RDWR|O_CLOEXEC 0600（fd 关闭即释放，防残留）
     const lock_fd = platform.openLock(paths.lock) catch return null;
     defer platform.closeFd(lock_fd);
