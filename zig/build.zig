@@ -6,7 +6,7 @@ pub fn build(b: *std.Build) void {
     // -Dstrip：体积门量测用（NFR-1：haomao strip 后 ≤1MB）
     const strip = b.option(bool, "strip", "去除调试符号（体积门口径）") orelse false;
 
-    const exe = b.addExecutable(.{
+    const haomao = b.addExecutable(.{
         .name = "haomao",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
@@ -15,16 +15,37 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
         }),
     });
-    b.installArtifact(exe);
+    b.installArtifact(haomao);
 
-    const run_cmd = b.addRunArtifact(exe);
-    run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
-    const run_step = b.step("run", "运行 haomao");
-    run_step.dependOn(&run_cmd.step);
+    const wukong = b.addExecutable(.{
+        .name = "wukong",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wukong/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+        }),
+    });
+    b.installArtifact(wukong);
 
-    const tests = b.addTest(.{ .root_module = exe.root_module });
-    const run_tests = b.addRunArtifact(tests);
-    const test_step = b.step("test", "运行单元测试");
-    test_step.dependOn(&run_tests.step);
+    const run_haomao = b.addRunArtifact(haomao);
+    run_haomao.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run_haomao.addArgs(args);
+    const run_haomao_step = b.step("run-haomao", "运行 haomao");
+    run_haomao_step.dependOn(&run_haomao.step);
+
+    const run_wukong = b.addRunArtifact(wukong);
+    run_wukong.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run_wukong.addArgs(args);
+    const run_wukong_step = b.step("run-wukong", "运行 wukong");
+    run_wukong_step.dependOn(&run_wukong.step);
+
+    const haomao_tests = b.addTest(.{ .root_module = haomao.root_module });
+    const wukong_tests = b.addTest(.{ .root_module = wukong.root_module });
+
+    const test_all = b.step("test", "运行全部单元测试");
+    const run_ht = b.addRunArtifact(haomao_tests);
+    test_all.dependOn(&run_ht.step);
+    const run_wt = b.addRunArtifact(wukong_tests);
+    test_all.dependOn(&run_wt.step);
 }

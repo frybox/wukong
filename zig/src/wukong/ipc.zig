@@ -1,0 +1,277 @@
+// wukong 守护进程 IPC 协议——纯协议层（架构设计 §13.3）
+//
+// 职责：请求/响应的行帧解析与序列化。无 IO、无副作用，单测全覆盖。
+// 语义：JSONL 行帧（'\n' 分隔）；首帧必须 hello 握手；权限/版本校验在
+// daemon 连接处理器，不在本层。client 与 daemon 都依赖本模块——协议
+// 语义单一来源，与 haomao 的 protocol.zig 同构。
+
+const std = @import("std");
+
+pub const protocol_version: u32 = 1;
+pub const server_version = "0.1.0";
+pub const max_line_bytes: usize = 1024 * 1024; // 行帧长度上限（§13.3）
+
+/// 解析失败分类：ParseError → 连接级（关闭连接）；UnknownMethod /
+/// InvalidParams → 请求级 error 帧，连接继续。
+pub const Error = error{
+    ParseError,
+    UnknownMethod,
+    InvalidParams,
+    UnsupportedFeature,
+    OutOfMemory,
+};
+
+pub const Request = union(enum) {
+    hello: struct { protocol_version: u32 },
+    info: struct { id: u64 },
+    kill_server: struct { id: u64 },
+};
+
+pub const Response = union(enum) {
+    hello_ok: struct {
+        protocol_version: u32,
+        server_version: []const u8,
+    },
+    info_ok: struct {
+        id: u64,
+        pid: i64,
+        socket: []const u8,
+        protocol_version: u32,
+        server_version: []const u8,
+    },
+    shutdown_ack: struct { id: u64 },
+    @"error": struct {
+        id: ?u64,
+        code: []const u8,
+        message: []const u8,
+    },
+};
+
+// ============================================================
+// 请求解析
+// ============================================================
+
+pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.ParseError, // 非法 JSON → 连接级
+    };
+    if (value != .object) return error.ParseError;
+    const obj = value.object;
+
+    const type_val = obj.get("type") orelse return error.InvalidParams;
+    if (type_val != .string) return error.InvalidParams;
+    const type_name = type_val.string;
+
+    if (std.mem.eql(u8, type_name, "hello")) {
+        const v = obj.get("protocol_version") orelse return error.InvalidParams;
+        const n = try intField(v, u32);
+        return .{ .hello = .{ .protocol_version = n } };
+    }
+    if (std.mem.eql(u8, type_name, "info")) {
+        return .{ .info = .{ .id = try reqId(obj) } };
+    }
+    if (std.mem.eql(u8, type_name, "kill_server")) {
+        return .{ .kill_server = .{ .id = try reqId(obj) } };
+    }
+    return error.UnknownMethod;
+}
+
+fn reqId(obj: std.json.ObjectMap) Error!u64 {
+    const v = obj.get("id") orelse return error.InvalidParams;
+    return intField(v, u64);
+}
+
+/// JSON 整数 → 无符号整数，带符号/范围检查。
+fn intField(v: std.json.Value, comptime T: type) Error!T {
+    if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(T)) return error.InvalidParams;
+    return @intCast(v.integer);
+}
+
+// ============================================================
+// 响应解析（client 侧）
+// ============================================================
+
+pub fn parseResponse(a: std.mem.Allocator, line: []const u8) Error!Response {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.ParseError,
+    };
+    if (value != .object) return error.ParseError;
+    const obj = value.object;
+
+    const type_val = obj.get("type") orelse return error.InvalidParams;
+    if (type_val != .string) return error.InvalidParams;
+    const type_name = type_val.string;
+
+    if (std.mem.eql(u8, type_name, "hello_ok")) {
+        const pv = obj.get("protocol_version") orelse return error.InvalidParams;
+        const sv = obj.get("server_version") orelse return error.InvalidParams;
+        if (sv != .string) return error.InvalidParams;
+        return .{ .hello_ok = .{ .protocol_version = try intField(pv, u32), .server_version = sv.string } };
+    }
+    if (std.mem.eql(u8, type_name, "info_ok")) {
+        const pid_v = obj.get("pid") orelse return error.InvalidParams;
+        if (pid_v != .integer) return error.InvalidParams;
+        const sock = obj.get("socket") orelse return error.InvalidParams;
+        if (sock != .string) return error.InvalidParams;
+        return .{ .info_ok = .{
+            .id = try reqId(obj),
+            .pid = @intCast(pid_v.integer),
+            .socket = sock.string,
+            .protocol_version = try intField(obj.get("protocol_version") orelse return error.InvalidParams, u32),
+            .server_version = blk: {
+                const v = obj.get("server_version") orelse return error.InvalidParams;
+                if (v != .string) return error.InvalidParams;
+                break :blk v.string;
+            },
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "shutdown_ack")) {
+        return .{ .shutdown_ack = .{ .id = try reqId(obj) } };
+    }
+    if (std.mem.eql(u8, type_name, "error")) {
+        const code = obj.get("code") orelse return error.InvalidParams;
+        if (code != .string) return error.InvalidParams;
+        const message = obj.get("message") orelse return error.InvalidParams;
+        if (message != .string) return error.InvalidParams;
+        const id: ?u64 = if (obj.get("id")) |v|
+            if (v == .null) null else try intField(v, u64)
+        else
+            null;
+        return .{ .@"error" = .{ .id = id, .code = code.string, .message = message.string } };
+    }
+    return error.UnknownMethod;
+}
+
+// ============================================================
+// 序列化
+// ============================================================
+
+const SO = std.json.Stringify.Options{ .emit_null_optional_fields = false };
+
+pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
+    return switch (req) {
+        .hello => |h| std.json.Stringify.valueAlloc(a, .{
+            .type = "hello",
+            .protocol_version = h.protocol_version,
+        }, SO),
+        .info => |i| std.json.Stringify.valueAlloc(a, .{ .type = "info", .id = i.id }, SO),
+        .kill_server => |k| std.json.Stringify.valueAlloc(a, .{ .type = "kill_server", .id = k.id }, SO),
+    };
+}
+
+pub fn responseLine(a: std.mem.Allocator, resp: Response) ![]u8 {
+    return switch (resp) {
+        .hello_ok => |h| std.json.Stringify.valueAlloc(a, .{
+            .type = "hello_ok",
+            .protocol_version = h.protocol_version,
+            .server_version = h.server_version,
+        }, SO),
+        .info_ok => |r| std.json.Stringify.valueAlloc(a, .{
+            .type = "info_ok",
+            .id = r.id,
+            .pid = r.pid,
+            .socket = r.socket,
+            .protocol_version = r.protocol_version,
+            .server_version = r.server_version,
+        }, SO),
+        .shutdown_ack => |k| std.json.Stringify.valueAlloc(a, .{ .type = "shutdown_ack", .id = k.id }, SO),
+        .@"error" => |e| std.json.Stringify.valueAlloc(a, .{
+            .type = "error",
+            .id = e.id,
+            .code = e.code,
+            .message = e.message,
+        }, SO),
+    };
+}
+
+// ============================================================
+// 测试
+// ============================================================
+
+const testing = std.testing;
+
+test "parseRequest：hello/info/kill_server + 未知字段忽略" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const h = try parseRequest(a, "{\"type\":\"hello\",\"protocol_version\":1,\"future\":1}");
+    try testing.expect(h == .hello);
+    try testing.expectEqual(@as(u32, 1), h.hello.protocol_version);
+
+    const i = try parseRequest(a, "{\"type\":\"info\",\"id\":42}");
+    try testing.expect(i == .info);
+    try testing.expectEqual(@as(u64, 42), i.info.id);
+
+    const k = try parseRequest(a, "{\"type\":\"kill_server\",\"id\":1}");
+    try testing.expect(k == .kill_server);
+}
+
+test "parseRequest：非法 JSON/非对象/负 id/未知 type" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expectError(error.ParseError, parseRequest(a, "{not json"));
+    try testing.expectError(error.ParseError, parseRequest(a, "[1,2]"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"hello\"}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"info\",\"id\":-1}"));
+    try testing.expectError(error.UnknownMethod, parseRequest(a, "{\"type\":\"nope\"}"));
+}
+
+test "requestLine/parseRequest 往返" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const reqs = [_]Request{
+        .{ .hello = .{ .protocol_version = 1 } },
+        .{ .info = .{ .id = 7 } },
+        .{ .kill_server = .{ .id = 9 } },
+    };
+    for (reqs) |r| {
+        const line = try requestLine(a, r);
+        const back = try parseRequest(a, line);
+        try testing.expect(switch (back) {
+            .hello => |h| h.protocol_version == 1,
+            .info => |i| i.id == 7,
+            .kill_server => |k| k.id == 9,
+        });
+    }
+}
+
+test "parseResponse：error 帧带/不带 id" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const e1 = try parseResponse(a, "{\"type\":\"error\",\"id\":3,\"code\":\"x\",\"message\":\"m\"}");
+    try testing.expect(e1 == .@"error");
+    try testing.expectEqual(@as(?u64, 3), e1.@"error".id);
+    try testing.expectEqualStrings("x", e1.@"error".code);
+
+    const e2 = try parseResponse(a, "{\"type\":\"error\",\"code\":\"y\",\"message\":\"m\"}");
+    try testing.expectEqual(@as(?u64, null), e2.@"error".id);
+}
+
+test "responseLine/parseResponse 往返" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const infos = [_]Response{
+        .{ .hello_ok = .{ .protocol_version = 1, .server_version = server_version } },
+        .{ .info_ok = .{ .id = 1, .pid = 1234, .socket = "/tmp/x.sock", .protocol_version = 1, .server_version = server_version } },
+        .{ .shutdown_ack = .{ .id = 5 } },
+        .{ .@"error" = .{ .id = null, .code = "permission_denied", .message = "uid mismatch" } },
+    };
+    for (infos) |r| {
+        const line = try responseLine(a, r);
+        const back = try parseResponse(a, line);
+        // 解析后重序列化必须与原始行逐字节一致（roundtrip 稳定性）
+        const line2 = try responseLine(a, back);
+        try testing.expectEqualStrings(line, line2);
+    }
+}
