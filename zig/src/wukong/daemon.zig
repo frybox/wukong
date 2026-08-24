@@ -11,6 +11,7 @@ const Io = std.Io;
 const posix = std.posix;
 const builtin = @import("builtin");
 const ipc = @import("ipc.zig");
+const instance_proto = @import("instance_proto.zig");
 const platform = @import("platform.zig");
 const net = Io.net;
 
@@ -30,6 +31,48 @@ const State = struct {
     ever_connected: std.atomic.Value(bool) = .init(false),
     /// kill_server 置位：supervisor 立即退出。
     shutdown: std.atomic.Value(bool) = .init(false),
+    /// 任务登记表（Task 指针；daemon 生命周期内不释放）。
+    tasks_mutex: Io.Mutex = .init,
+    tasks: std.ArrayList(*Task) = .empty,
+    /// 任务 id 分配器（单调递增）。
+    next_task_id: std.atomic.Value(u64) = .init(1),
+    /// 未终结（未 finalize）任务数：exit-empty 的额外闸门（§13.2）。
+    running_tasks: std.atomic.Value(u32) = .init(0),
+};
+
+/// 一个 agent 实例任务（§13.4 任务对象）。
+/// 生命周期 = daemon 生命周期：finalize 后仍留在登记表供 task_list/task_events
+/// 查询；只回收子进程资源与上行 fd。线程归属：child 归 reaper 线程独占
+/// （wait 恰好一次），ledger 归 uplink 线程 append（读方上锁），pid/uplink_fd
+/// 在派生后不再改动（避开跨线程读写竞态）。
+const Task = struct {
+    id: u64,
+    name: []const u8, // 快照，生命周期同 ledger_arena
+    pid: i64, // 派生时快照；task_kill / 日志用（不碰 child，避开与 reaper 竞态）
+    child: std.process.Child,
+    /// 上行 fd（daemon 端 socketpair 读端）。finalize 时关闭并置 -1。
+    uplink_fd: i32,
+    /// 台账 arena：事件原始行与 name 的生命周期。
+    ledger_arena: std.heap.ArenaAllocator,
+    /// 事件台账：seq 从 1 递增；uplink 线程 append，读方（task_events）上锁读。
+    ledger: std.ArrayList(TaskEvent),
+    /// 下一条事件 seq。
+    seq: std.atomic.Value(u64) = .init(0),
+    /// 三态收敛：exited（reaper 置位）/ drained（uplink EOF 置位）。
+    /// 双真 → finalize 恰好一次（atomic exchange）。
+    exited: std.atomic.Value(bool) = .init(false),
+    drained: std.atomic.Value(bool) = .init(false),
+    finalized: std.atomic.Value(bool) = .init(false),
+
+    const TaskEvent = struct {
+        seq: u64,
+        raw: []const u8, // JSON 行（不含 '\n'），生命周期同 ledger_arena
+    };
+
+    /// 派生状态串：exited 且 drained → done，否则 running。
+    fn state(self: *const Task) []const u8 {
+        return if (self.exited.load(.acquire) and self.drained.load(.acquire)) "done" else "running";
+    }
 };
 
 pub fn run(root: *const std.process.Init) u8 {
@@ -101,7 +144,8 @@ fn supervise(io: Io, s: *State) noreturn {
         }
         const now = Io.Timestamp.now(io, .awake);
         if (s.ever_connected.load(.acquire)) {
-            if (s.active.load(.acquire) == 0) {
+            // exit-empty：无 live 连接 且 无未终结任务，持续空窗宽限（§13.2）。
+            if (s.active.load(.acquire) == 0 and s.running_tasks.load(.acquire) == 0) {
                 const base = last_empty orelse now;
                 last_empty = base;
                 if (msSince(base, now) >= exit_empty_grace_ms) {
@@ -138,8 +182,239 @@ fn acceptLoop(s: *State, server: *net.Server) void {
     }
 }
 
+// ============================================================
+// 任务（agent 实例）生命周期（§13.4）
+// ============================================================
+
+/// 派生一个 agent 实例任务：socketpair 传上行 fd（子端清 CLOEXEC 随 spawn
+/// fork+exec 继承，见 spawnPosix：fork 后仅 dup2 stdio 与 prog_fileno，不关
+/// 其他 fd），daemon 端登记并起 uplink/reaper 两线程。返回已登记的 *Task；
+/// 任何失败路径回滚登记与 running_tasks，不留 stuck 任务阻塞 exit-empty。
+fn spawnTask(s: *State, name: []const u8) !*Task {
+    const task = try s.gpa.create(Task);
+    errdefer s.gpa.destroy(task);
+    task.* = .{
+        .id = s.next_task_id.fetchAdd(1, .acq_rel),
+        .name = undefined,
+        .pid = 0,
+        .child = undefined,
+        .uplink_fd = -1,
+        .ledger_arena = .init(s.gpa),
+        .ledger = .empty,
+    };
+    errdefer task.ledger_arena.deinit();
+    const a = task.ledger_arena.allocator();
+    task.name = try a.dupe(u8, name);
+
+    // socketpair：daemon 端（fds[0]）保持 CLOEXEC 不泄入后续实例；子端清
+    // CLOEXEC 后随 spawn 继承给实例进程。
+    var fds: [2]i32 = undefined;
+    try platform.socketpair(&fds);
+    var child_closed = false;
+    errdefer {
+        platform.closeFd(fds[0]);
+        if (!child_closed) platform.closeFd(fds[1]);
+    }
+    try platform.clearCloexec(fds[1]);
+    task.uplink_fd = fds[0];
+
+    // 运行时拼接 argv（fork 前全部落账在任务 arena，生命周期随任务）。
+    // 路径必须是绝对路径（spawn 的 argv[0] 含 '/' 才不走 PATH）。
+    const exe = try platform.selfExePath(a); // 直接落账在任务 arena
+    const uplink_arg = try std.fmt.allocPrint(a, "--uplink-fd={d}", .{fds[1]});
+    const task_arg = try std.fmt.allocPrint(a, "--task-id={d}", .{task.id});
+
+    const child = std.process.spawn(s.io, .{
+        .argv = &.{ exe, "--internal-instance", uplink_arg, task_arg },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch |e| return e; // spawn 失败无子进程：errdefer 关双端
+    task.child = child;
+    task.pid = @intCast(child.id.?);
+    platform.closeFd(fds[1]); // 子端已随 exec 继承，daemon 侧释放
+    child_closed = true;
+
+    // 登记：此后任务对 task_list/task_events 可见。线程派生失败 = 病态路径：
+    // 杀子进程并回滚登记与 running_tasks。
+    s.tasks_mutex.lockUncancelable(s.io);
+    s.tasks.append(s.gpa, task) catch |e| {
+        s.tasks_mutex.unlock(s.io);
+        platform.killPid(task.pid, .TERM) catch {};
+        return e;
+    };
+    s.tasks_mutex.unlock(s.io);
+    _ = s.running_tasks.fetchAdd(1, .acq_rel);
+
+    const uplink_th = std.Thread.spawn(.{}, uplinkLoop, .{ s, task }) catch |e| {
+        s.log.log("task {d}: uplink thread spawn failed", .{task.id});
+        platform.killPid(task.pid, .TERM) catch {};
+        unregisterTask(s, task);
+        _ = s.running_tasks.fetchSub(1, .acq_rel);
+        return e;
+    };
+    uplink_th.detach();
+    const reaper_th = std.Thread.spawn(.{}, reaperLoop, .{ s, task }) catch |e| {
+        s.log.log("task {d}: reaper thread spawn failed", .{task.id});
+        platform.killPid(task.pid, .TERM) catch {};
+        unregisterTask(s, task);
+        _ = s.running_tasks.fetchSub(1, .acq_rel);
+        return e;
+    };
+    reaper_th.detach();
+
+    s.log.log("task {d} spawned name={s} pid={d}", .{ task.id, task.name, task.pid });
+    return task;
+}
+
+fn unregisterTask(s: *State, task: *Task) void {
+    s.tasks_mutex.lockUncancelable(s.io);
+    for (s.tasks.items, 0..) |t, i| {
+        if (t == task) {
+            _ = s.tasks.orderedRemove(i);
+            break;
+        }
+    }
+    s.tasks_mutex.unlock(s.io);
+}
+
+fn findTask(s: *State, task_id: u64) ?*Task {
+    s.tasks_mutex.lockUncancelable(s.io);
+    defer s.tasks_mutex.unlock(s.io);
+    return findTaskLocked(s, task_id);
+}
+
+fn findTaskLocked(s: *State, task_id: u64) ?*Task {
+    for (s.tasks.items) |t| {
+        if (t.id == task_id) return t;
+    }
+    return null;
+}
+
+/// 上行消费线程：读实例上报的 JSONL 事件 → 校验（拒脏帧）→ 抄入台账。
+/// EOF/读错误（实例退出或被 kill 后对端关闭）→ 置 drained → 收敛三态。
+fn uplinkLoop(s: *State, task: *Task) void {
+    const buf = s.gpa.alloc(u8, instance_proto.max_line_bytes + 1) catch {
+        s.log.log("task {d}: uplink buffer alloc failed", .{task.id});
+        markDrained(s, task);
+        return;
+    };
+    defer s.gpa.free(buf);
+    // 校验用 arena：每帧后 reset 收回（不随事件数线性增长）。
+    var varena: std.heap.ArenaAllocator = .init(s.gpa);
+    defer varena.deinit();
+    const va = varena.allocator();
+
+    // fd → net.Stream（地址字段仅占位；Reader 只读 socket.handle）
+    const stream = net.Stream{ .socket = .{ .handle = task.uplink_fd, .address = .{ .ip4 = .loopback(0) } } };
+    var fr: net.Stream.Reader = .init(stream, s.io, buf);
+    while (true) {
+        const line = fr.interface.takeDelimiter('\n') catch {
+            markDrained(s, task);
+            return;
+        } orelse {
+            markDrained(s, task);
+            return;
+        };
+        if (line.len == 0) continue;
+        // 校验并丢弃脏帧（不向实例回帧——实例不读，只能吞掉）。
+        _ = instance_proto.parseEvent(va, line) catch continue;
+        appendLedger(s, task, line);
+        _ = varena.reset(.retain_capacity);
+    }
+}
+
+/// 抄一条事件入台账；OOM 丢事件（台账尽力而为，不阻塞上行）。
+fn appendLedger(s: *State, task: *Task, line: []const u8) void {
+    const a = task.ledger_arena.allocator();
+    const raw = a.dupe(u8, line) catch return;
+    const seq = task.seq.fetchAdd(1, .acq_rel) + 1;
+    s.tasks_mutex.lockUncancelable(s.io);
+    task.ledger.append(s.gpa, .{ .seq = seq, .raw = raw }) catch {
+        s.tasks_mutex.unlock(s.io);
+        return;
+    };
+    s.tasks_mutex.unlock(s.io);
+}
+
+fn markDrained(s: *State, task: *Task) void {
+    task.drained.store(true, .release);
+    checkFinalize(s, task);
+}
+
+/// 收割线程：等待实例进程退出 → 置 exited → 收敛三态。wait 只在本线程调用
+/// （恰好一次），与 task_kill 的 killPid（只管发信号）互不冲突。
+fn reaperLoop(s: *State, task: *Task) void {
+    const term = task.child.wait(s.io) catch |e| {
+        s.log.log("task {d}: wait failed {s}", .{ task.id, @errorName(e) });
+        task.exited.store(true, .release); // 病态：仍视为已退出，避免永久 running
+        checkFinalize(s, task);
+        return;
+    };
+    const code: u32 = switch (term) {
+        .exited => |c| c,
+        .signal => |sig| 128 + @intFromEnum(sig),
+        .stopped => |sig| 128 + @intFromEnum(sig),
+        .unknown => |c| c,
+    };
+    s.log.log("task {d} exited pid={d} code={d}", .{ task.id, task.pid, code });
+    task.exited.store(true, .release);
+    checkFinalize(s, task);
+}
+
+/// 三态收敛：exited 与 drained 双真 → finalize 恰好一次（atomic exchange）。
+/// finalize：关上行 fd、running_tasks-1。任务/台账保留供后续查询。
+fn checkFinalize(s: *State, task: *Task) void {
+    if (!(task.exited.load(.acquire) and task.drained.load(.acquire))) return;
+    if (task.finalized.swap(true, .acq_rel)) return; // 已 finalize
+    platform.closeFd(task.uplink_fd);
+    task.uplink_fd = -1;
+    _ = s.running_tasks.fetchSub(1, .acq_rel);
+    s.log.log("task {d} finalized", .{task.id});
+}
+
+/// 任务列表快照（应答结构随连接 arena，连接结束即释放）。
+fn snapshotTasks(s: *State, a: std.mem.Allocator) ![]ipc.TaskSummary {
+    s.tasks_mutex.lockUncancelable(s.io);
+    defer s.tasks_mutex.unlock(s.io);
+    const tasks = try a.alloc(ipc.TaskSummary, s.tasks.items.len);
+    for (s.tasks.items, 0..) |t, i| {
+        tasks[i] = .{
+            .task_id = t.id,
+            .name = t.name,
+            .state = t.state(),
+            .pid = t.pid,
+            .events = t.seq.load(.acquire),
+            .exited = t.exited.load(.acquire),
+            .drained = t.drained.load(.acquire),
+        };
+    }
+    return tasks;
+}
+
+/// 事件回放快照：seq > since 的事件（since=0 为全量）。task 不存在 → NotFound。
+fn snapshotEvents(s: *State, a: std.mem.Allocator, task_id: u64, since: u64) ![]ipc.EventView {
+    s.tasks_mutex.lockUncancelable(s.io);
+    defer s.tasks_mutex.unlock(s.io);
+    const task = findTaskLocked(s, task_id) orelse return error.NotFound;
+    var count: usize = 0;
+    for (task.ledger.items) |ev| {
+        if (ev.seq > since) count += 1;
+    }
+    const events = try a.alloc(ipc.EventView, count);
+    var idx: usize = 0;
+    for (task.ledger.items) |ev| {
+        if (ev.seq <= since) continue;
+        // 台账原始行已在上行侧校验；此处解析失败仅防御（置空对象占位）。
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, ev.raw, .{}) catch std.json.Value{ .object = .{} };
+        events[idx] = .{ .seq = ev.seq, .event = parsed };
+        idx += 1;
+    }
+    return events;
+}
+
 /// 连接 handler：读首帧（先读后鉴权，见下）→ SO_PEERCRED 同 uid 鉴权（§13.3）
-/// → 首帧必须是 hello → 后续帧循环（info/kill_server）。
+/// → 首帧必须是 hello → 后续帧循环（info/kill_server/task_*）。
 /// 先读后鉴权：拒绝也走"读首帧→回 error 帧→关连接"，客户端写 hello 不因
 /// 对端已关闭而 EPIPE，能收到明确的 permission_denied（旧路径在客户端写
 /// hello 时已 EPIPE，见 M2.5 ① 鉴权验证）。active 在握手成功时 +1。
@@ -286,6 +561,63 @@ fn handleConn(s: *State, stream: net.Stream) void {
                 s.shutdown.store(true, .release); // supervisor 收到即退出
                 return; // 关连接
             },
+            .task_spawn => |t| {
+                const task = spawnTask(s, t.name) catch |e| {
+                    sendErr(&fw, a, t.id, "spawn_failed", @errorName(e));
+                    continue;
+                };
+                const resp = ipc.responseLine(a, .{ .task_spawned = .{ .id = t.id, .task_id = task.id } }) catch {
+                    s.log.log("task_spawned serialize failed", .{});
+                    return;
+                };
+                sendLine(&fw, resp);
+            },
+            .task_list => |t| {
+                const tasks = snapshotTasks(s, a) catch {
+                    sendErr(&fw, a, t.id, "oom", "cannot build task list");
+                    continue;
+                };
+                const resp = ipc.responseLine(a, .{ .task_list_ok = .{ .id = t.id, .tasks = tasks } }) catch {
+                    s.log.log("task_list_ok serialize failed", .{});
+                    return;
+                };
+                sendLine(&fw, resp);
+            },
+            .task_events => |t| {
+                const events = snapshotEvents(s, a, t.task_id, t.since) catch |e| switch (e) {
+                    error.NotFound => {
+                        sendErr(&fw, a, t.id, "task_not_found", "no such task");
+                        continue;
+                    },
+                    else => {
+                        sendErr(&fw, a, t.id, "oom", "cannot build event list");
+                        continue;
+                    },
+                };
+                const resp = ipc.responseLine(a, .{ .task_events_ok = .{ .id = t.id, .task_id = t.task_id, .events = events } }) catch {
+                    s.log.log("task_events_ok serialize failed", .{});
+                    return;
+                };
+                sendLine(&fw, resp);
+            },
+            .task_kill => |t| {
+                const task = findTask(s, t.task_id) orelse {
+                    sendErr(&fw, a, t.id, "task_not_found", "no such task");
+                    continue;
+                };
+                // 只发信号不 wait（收割归 reaper 线程），规避跨线程共享 fd 竞态。
+                if (!task.exited.load(.acquire)) {
+                    platform.killPid(task.pid, .TERM) catch |e| {
+                        sendErr(&fw, a, t.id, "kill_failed", @errorName(e));
+                        continue;
+                    };
+                }
+                const resp = ipc.responseLine(a, .{ .task_killed = .{ .id = t.id, .task_id = t.task_id } }) catch {
+                    s.log.log("task_killed serialize failed", .{});
+                    return;
+                };
+                sendLine(&fw, resp);
+            },
         }
     }
 }
@@ -347,4 +679,5 @@ const Log = struct {
 
 test {
     _ = @import("ipc.zig");
+    _ = @import("instance_proto.zig");
 }

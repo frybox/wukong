@@ -9,10 +9,18 @@ const Io = std.Io;
 const posix = std.posix;
 const builtin = @import("builtin");
 const ipc = @import("ipc.zig");
+const instance_proto = @import("instance_proto.zig");
 const platform = @import("platform.zig");
 const net = Io.net;
 
-pub const Command = enum { info, kill_server };
+pub const Command = union(enum) {
+    info,
+    kill_server,
+    task_spawn: []const u8, // 任务名（快照，生命周期由调用方保证）
+    task_list,
+    task_events: struct { task_id: u64, since: u64 },
+    task_kill: u64, // task_id
+};
 
 const spawn_wait_ms: u64 = 5_000; // 拉起后等 daemon 就绪的上限
 const poll_interval_ms: u64 = 50; // 轮询连接间隔
@@ -104,6 +112,10 @@ fn dispatch(cmd: Command, fr: *net.Stream.Reader, fw: *net.Stream.Writer, gpa: s
     const req: ipc.Request = switch (cmd) {
         .info => .{ .info = .{ .id = 1 } },
         .kill_server => .{ .kill_server = .{ .id = 1 } },
+        .task_spawn => |name| .{ .task_spawn = .{ .id = 1, .name = name } },
+        .task_list => .{ .task_list = .{ .id = 1 } },
+        .task_events => |t| .{ .task_events = .{ .id = 1, .task_id = t.task_id, .since = t.since } },
+        .task_kill => |task_id| .{ .task_kill = .{ .id = 1, .task_id = task_id } },
     };
     const line = ipc.requestLine(a, req) catch return 3;
     if (!sendLine(fw, line)) return 1;
@@ -119,6 +131,37 @@ fn dispatch(cmd: Command, fr: *net.Stream.Reader, fw: *net.Stream.Writer, gpa: s
         },
         .shutdown_ack => |k| {
             printOut(out, "shutdown_ack id={d}\n", .{k.id});
+            return 0;
+        },
+        .task_spawned => |r| {
+            printOut(out, "task_spawned id={d}\n", .{r.task_id});
+            return 0;
+        },
+        .task_list_ok => |r| {
+            // 列名简单对齐：task_id/name/state/pid/events/exited/drained
+            for (r.tasks) |t| {
+                printOut(out, "{d}\t{s}\t{s}\tpid={d}\tevents={d}\texited={s}\tdrained={s}\n", .{
+                    t.task_id,
+                    t.name,
+                    t.state,
+                    t.pid,
+                    t.events,
+                    if (t.exited) "y" else "n",
+                    if (t.drained) "y" else "n",
+                });
+            }
+            return 0;
+        },
+        .task_events_ok => |r| {
+            // 事件用 instance_proto.eventDisplay 渲染（跨协议展示层的单一来源）
+            for (r.events) |ev| {
+                const display = instance_proto.eventDisplay(a, ev.event);
+                printOut(out, "#{d} {s}\n", .{ ev.seq, display });
+            }
+            return 0;
+        },
+        .task_killed => |r| {
+            printOut(out, "task_killed id={d}\n", .{r.task_id});
             return 0;
         },
         .@"error" => |e| {

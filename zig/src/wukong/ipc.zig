@@ -25,6 +25,28 @@ pub const Request = union(enum) {
     hello: struct { protocol_version: u32 },
     info: struct { id: u64 },
     kill_server: struct { id: u64 },
+    task_spawn: struct { id: u64, name: []const u8 },
+    task_list: struct { id: u64 },
+    task_events: struct { id: u64, task_id: u64, since: u64 },
+    task_kill: struct { id: u64, task_id: u64 },
+};
+
+/// 任务摘要（task_list_ok 元素；state 为 "running"/"done" 派生串，
+/// exited/drained 为 §13.4 两事件的原始标志）。
+pub const TaskSummary = struct {
+    task_id: u64,
+    name: []const u8,
+    state: []const u8,
+    pid: i64,
+    events: u64,
+    exited: bool,
+    drained: bool,
+};
+
+/// 回放事件（task_events_ok 元素；event 为 {"type":..} JSON 对象）。
+pub const EventView = struct {
+    seq: u64,
+    event: std.json.Value,
 };
 
 pub const Response = union(enum) {
@@ -40,6 +62,10 @@ pub const Response = union(enum) {
         server_version: []const u8,
     },
     shutdown_ack: struct { id: u64 },
+    task_spawned: struct { id: u64, task_id: u64 },
+    task_list_ok: struct { id: u64, tasks: []TaskSummary },
+    task_events_ok: struct { id: u64, task_id: u64, events: []EventView },
+    task_killed: struct { id: u64, task_id: u64 },
     @"error": struct {
         id: ?u64,
         code: []const u8,
@@ -74,6 +100,22 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
     if (std.mem.eql(u8, type_name, "kill_server")) {
         return .{ .kill_server = .{ .id = try reqId(obj) } };
     }
+    if (std.mem.eql(u8, type_name, "task_spawn")) {
+        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name") } };
+    }
+    if (std.mem.eql(u8, type_name, "task_list")) {
+        return .{ .task_list = .{ .id = try reqId(obj) } };
+    }
+    if (std.mem.eql(u8, type_name, "task_events")) {
+        return .{ .task_events = .{
+            .id = try reqId(obj),
+            .task_id = try intField(obj.get("task_id") orelse return error.InvalidParams, u64),
+            .since = try intField(obj.get("since") orelse return error.InvalidParams, u64),
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "task_kill")) {
+        return .{ .task_kill = .{ .id = try reqId(obj), .task_id = try intField(obj.get("task_id") orelse return error.InvalidParams, u64) } };
+    }
     return error.UnknownMethod;
 }
 
@@ -85,6 +127,25 @@ fn reqId(obj: std.json.ObjectMap) Error!u64 {
 /// JSON 整数 → 无符号整数，带符号/范围检查。
 fn intField(v: std.json.Value, comptime T: type) Error!T {
     if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(T)) return error.InvalidParams;
+    return @intCast(v.integer);
+}
+
+fn strField(obj: std.json.ObjectMap, name: []const u8) Error![]const u8 {
+    const v = obj.get(name) orelse return error.InvalidParams;
+    if (v != .string) return error.InvalidParams;
+    return v.string;
+}
+
+fn boolField(obj: std.json.ObjectMap, name: []const u8) Error!bool {
+    const v = obj.get(name) orelse return error.InvalidParams;
+    if (v != .bool) return error.InvalidParams;
+    return v.bool;
+}
+
+/// pid 有符号整数 → i64（同 info_ok 的 pid 解析；允许负哨兵）。
+fn pidField(obj: std.json.ObjectMap) Error!i64 {
+    const v = obj.get("pid") orelse return error.InvalidParams;
+    if (v != .integer) return error.InvalidParams;
     return @intCast(v.integer);
 }
 
@@ -130,6 +191,53 @@ pub fn parseResponse(a: std.mem.Allocator, line: []const u8) Error!Response {
     if (std.mem.eql(u8, type_name, "shutdown_ack")) {
         return .{ .shutdown_ack = .{ .id = try reqId(obj) } };
     }
+    if (std.mem.eql(u8, type_name, "task_spawned")) {
+        return .{ .task_spawned = .{
+            .id = try reqId(obj),
+            .task_id = try intField(obj.get("task_id") orelse return error.InvalidParams, u64),
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "task_list_ok")) {
+        const id = try reqId(obj);
+        const tasks_v = obj.get("tasks") orelse return error.InvalidParams;
+        if (tasks_v != .array) return error.InvalidParams;
+        const tasks = try a.alloc(TaskSummary, tasks_v.array.items.len);
+        for (tasks_v.array.items, 0..) |item, idx| {
+            if (item != .object) return error.InvalidParams;
+            const to = item.object;
+            tasks[idx] = .{
+                .task_id = try intField(to.get("task_id") orelse return error.InvalidParams, u64),
+                .name = try strField(to, "name"),
+                .state = try strField(to, "state"),
+                .pid = try pidField(to),
+                .events = try intField(to.get("events") orelse return error.InvalidParams, u64),
+                .exited = try boolField(to, "exited"),
+                .drained = try boolField(to, "drained"),
+            };
+        }
+        return .{ .task_list_ok = .{ .id = id, .tasks = tasks } };
+    }
+    if (std.mem.eql(u8, type_name, "task_events_ok")) {
+        const id = try reqId(obj);
+        const task_id = try intField(obj.get("task_id") orelse return error.InvalidParams, u64);
+        const events_v = obj.get("events") orelse return error.InvalidParams;
+        if (events_v != .array) return error.InvalidParams;
+        const events = try a.alloc(EventView, events_v.array.items.len);
+        for (events_v.array.items, 0..) |item, idx| {
+            if (item != .object) return error.InvalidParams;
+            const eo = item.object;
+            const ev_val = eo.get("event") orelse return error.InvalidParams;
+            if (ev_val != .object) return error.InvalidParams;
+            events[idx] = .{ .seq = try intField(eo.get("seq") orelse return error.InvalidParams, u64), .event = ev_val };
+        }
+        return .{ .task_events_ok = .{ .id = id, .task_id = task_id, .events = events } };
+    }
+    if (std.mem.eql(u8, type_name, "task_killed")) {
+        return .{ .task_killed = .{
+            .id = try reqId(obj),
+            .task_id = try intField(obj.get("task_id") orelse return error.InvalidParams, u64),
+        } };
+    }
     if (std.mem.eql(u8, type_name, "error")) {
         const code = obj.get("code") orelse return error.InvalidParams;
         if (code != .string) return error.InvalidParams;
@@ -158,6 +266,10 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         }, SO),
         .info => |i| std.json.Stringify.valueAlloc(a, .{ .type = "info", .id = i.id }, SO),
         .kill_server => |k| std.json.Stringify.valueAlloc(a, .{ .type = "kill_server", .id = k.id }, SO),
+        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name }, SO),
+        .task_list => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_list", .id = t.id }, SO),
+        .task_events => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_events", .id = t.id, .task_id = t.task_id, .since = t.since }, SO),
+        .task_kill => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_kill", .id = t.id, .task_id = t.task_id }, SO),
     };
 }
 
@@ -177,6 +289,10 @@ pub fn responseLine(a: std.mem.Allocator, resp: Response) ![]u8 {
             .server_version = r.server_version,
         }, SO),
         .shutdown_ack => |k| std.json.Stringify.valueAlloc(a, .{ .type = "shutdown_ack", .id = k.id }, SO),
+        .task_spawned => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawned", .id = t.id, .task_id = t.task_id }, SO),
+        .task_list_ok => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_list_ok", .id = t.id, .tasks = t.tasks }, SO),
+        .task_events_ok => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_events_ok", .id = t.id, .task_id = t.task_id, .events = t.events }, SO),
+        .task_killed => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_killed", .id = t.id, .task_id = t.task_id }, SO),
         .@"error" => |e| std.json.Stringify.valueAlloc(a, .{
             .type = "error",
             .id = e.id,
@@ -238,6 +354,7 @@ test "requestLine/parseRequest 往返" {
             .hello => |h| h.protocol_version == 1,
             .info => |i| i.id == 7,
             .kill_server => |k| k.id == 9,
+            else => unreachable, // 本测试仅覆盖 hello/info/kill_server
         });
     }
 }
@@ -271,6 +388,137 @@ test "responseLine/parseResponse 往返" {
         const line = try responseLine(a, r);
         const back = try parseResponse(a, line);
         // 解析后重序列化必须与原始行逐字节一致（roundtrip 稳定性）
+        const line2 = try responseLine(a, back);
+        try testing.expectEqualStrings(line, line2);
+    }
+}
+
+test "parseRequest：task_spawn/list/events/kill + 缺字段报错" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const s = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":1,\"name\":\"demo\"}");
+    try testing.expect(s == .task_spawn);
+    try testing.expectEqual(@as(u64, 1), s.task_spawn.id);
+    try testing.expectEqualStrings("demo", s.task_spawn.name);
+
+    const l = try parseRequest(a, "{\"type\":\"task_list\",\"id\":2}");
+    try testing.expect(l == .task_list);
+    try testing.expectEqual(@as(u64, 2), l.task_list.id);
+
+    const e = try parseRequest(a, "{\"type\":\"task_events\",\"id\":3,\"task_id\":9,\"since\":4}");
+    try testing.expect(e == .task_events);
+    try testing.expectEqual(@as(u64, 9), e.task_events.task_id);
+    try testing.expectEqual(@as(u64, 4), e.task_events.since);
+
+    const k = try parseRequest(a, "{\"type\":\"task_kill\",\"id\":5,\"task_id\":9}");
+    try testing.expect(k == .task_kill);
+    try testing.expectEqual(@as(u64, 9), k.task_kill.task_id);
+
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":1}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_events\",\"id\":3,\"task_id\":9}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_kill\",\"id\":5}"));
+}
+
+test "requestLine/parseRequest 往返（task_*）" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const reqs = [_]Request{
+        .{ .task_spawn = .{ .id = 1, .name = "demo" } },
+        .{ .task_list = .{ .id = 2 } },
+        .{ .task_events = .{ .id = 3, .task_id = 9, .since = 4 } },
+        .{ .task_kill = .{ .id = 5, .task_id = 9 } },
+    };
+    for (reqs) |r| {
+        const line = try requestLine(a, r);
+        const back = try parseRequest(a, line);
+        const line2 = try requestLine(a, back);
+        try testing.expectEqualStrings(line, line2);
+    }
+}
+
+test "parseResponse：task_spawned/task_killed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const sp = try parseResponse(a, "{\"type\":\"task_spawned\",\"id\":1,\"task_id\":7}");
+    try testing.expect(sp == .task_spawned);
+    try testing.expectEqual(@as(u64, 7), sp.task_spawned.task_id);
+
+    const k = try parseResponse(a, "{\"type\":\"task_killed\",\"id\":2,\"task_id\":7}");
+    try testing.expect(k == .task_killed);
+    try testing.expectEqual(@as(u64, 7), k.task_killed.task_id);
+}
+
+test "parseResponse：task_list_ok 解析 TaskSummary" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const r = try parseResponse(a, "{\"type\":\"task_list_ok\",\"id\":1,\"tasks\":[{\"task_id\":7,\"name\":\"demo\",\"state\":\"done\",\"pid\":1234,\"events\":3,\"exited\":true,\"drained\":true},{\"task_id\":8,\"name\":\"x\",\"state\":\"running\",\"pid\":-1,\"events\":0,\"exited\":false,\"drained\":false}]}");
+    try testing.expect(r == .task_list_ok);
+    try testing.expectEqual(@as(usize, 2), r.task_list_ok.tasks.len);
+
+    const t = r.task_list_ok.tasks[0];
+    try testing.expectEqual(@as(u64, 7), t.task_id);
+    try testing.expectEqualStrings("demo", t.name);
+    try testing.expectEqualStrings("done", t.state);
+    try testing.expectEqual(@as(i64, 1234), t.pid);
+    try testing.expectEqual(@as(u64, 3), t.events);
+    try testing.expect(t.exited);
+    try testing.expect(t.drained);
+
+    const t2 = r.task_list_ok.tasks[1];
+    try testing.expectEqual(@as(i64, -1), t2.pid);
+    try testing.expect(!t2.exited);
+    try testing.expect(!t2.drained);
+}
+
+test "parseResponse：task_events_ok 解析 EventView" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const r = try parseResponse(a, "{\"type\":\"task_events_ok\",\"id\":2,\"task_id\":7,\"events\":[{\"seq\":1,\"event\":{\"type\":\"thinking\",\"text\":\"理解用户意图\"}}]}");
+    try testing.expect(r == .task_events_ok);
+    try testing.expectEqual(@as(u64, 7), r.task_events_ok.task_id);
+    try testing.expectEqual(@as(usize, 1), r.task_events_ok.events.len);
+    try testing.expectEqual(@as(u64, 1), r.task_events_ok.events[0].seq);
+    try testing.expectEqualStrings("thinking", r.task_events_ok.events[0].event.object.get("type").?.string);
+    try testing.expectEqualStrings("理解用户意图", r.task_events_ok.events[0].event.object.get("text").?.string);
+}
+
+test "responseLine/parseResponse 往返（task_*）" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var tasks = [_]TaskSummary{.{
+        .task_id = 7,
+        .name = "demo",
+        .state = "running",
+        .pid = 1234,
+        .events = 2,
+        .exited = false,
+        .drained = false,
+    }};
+    var events = [_]EventView{.{
+        .seq = 1,
+        .event = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"thinking\",\"text\":\"x\"}", .{}),
+    }};
+    const resps = [_]Response{
+        .{ .task_spawned = .{ .id = 1, .task_id = 7 } },
+        .{ .task_list_ok = .{ .id = 2, .tasks = &tasks } },
+        .{ .task_events_ok = .{ .id = 3, .task_id = 7, .events = &events } },
+        .{ .task_killed = .{ .id = 4, .task_id = 7 } },
+    };
+    for (resps) |r| {
+        const line = try responseLine(a, r);
+        const back = try parseResponse(a, line);
         const line2 = try responseLine(a, back);
         try testing.expectEqualStrings(line, line2);
     }

@@ -1,12 +1,13 @@
 // wukong（悟空）——tmux 式 client-server agent 外壳（架构设计 §13）
 //
 // 入口分派：`wukong --internal-daemon` → 守护进程（由 client-first 拉起）；
-// `wukong info|kill-server` → 客户端；裸 `wukong` 等价 `wukong info`。
-// M2.5 ① 只含守护进程生命周期 + client↔daemon IPC；session/agent 拓扑
-// 在 M2.5 ②③ 落地。
+// `wukong --internal-instance` → agent 实例进程（由 daemon 拉起）；
+// `wukong info|kill-server|task <sub>` → 客户端；裸 `wukong` 等价 `wukong info`。
+// M2.5 ② 落地任务对象与 agent 实例骨架；session/agent 拓扑后续落地。
 
 const std = @import("std");
 const daemon = @import("daemon.zig");
+const instance = @import("instance.zig");
 const client = @import("client.zig");
 
 pub fn main(init: std.process.Init) !void {
@@ -21,8 +22,79 @@ fn dispatch(root: *const std.process.Init) u8 {
 
     const a = arg orelse return client.run(root, .info); // 裸 wukong → info
     if (std.mem.eql(u8, a, "--internal-daemon")) return daemon.run(root);
+    if (std.mem.eql(u8, a, "--internal-instance")) return instance.run(root);
     if (std.mem.eql(u8, a, "info")) return client.run(root, .info);
     if (std.mem.eql(u8, a, "kill-server")) return client.run(root, .kill_server);
+    if (std.mem.eql(u8, a, "task")) return taskCommand(root);
+
+    usage();
+    return 2;
+}
+
+/// `wukong task <sub>`：spawn <name> / list / events <id> [--since N] / kill <id>。
+fn taskCommand(root: *const std.process.Init) u8 {
+    var it = root.minimal.args.iterate();
+    _ = it.next(); // argv[0]
+    _ = it.next(); // "task"
+    const sub = it.next() orelse {
+        usage();
+        return 2;
+    };
+
+    if (std.mem.eql(u8, sub, "spawn")) {
+        // 剩余参数以空格拼接为任务名（多词名免引号）
+        var parts: std.ArrayList([]const u8) = .empty;
+        defer parts.deinit(root.gpa);
+        while (it.next()) |p| parts.append(root.gpa, p) catch return 3;
+        if (parts.items.len == 0) {
+            usage();
+            return 2;
+        }
+        const name = std.mem.join(root.gpa, " ", parts.items) catch return 3;
+        defer root.gpa.free(name);
+        return client.run(root, .{ .task_spawn = name });
+    }
+    if (std.mem.eql(u8, sub, "list")) {
+        return client.run(root, .task_list);
+    }
+    if (std.mem.eql(u8, sub, "events")) {
+        const id_str = it.next() orelse {
+            usage();
+            return 2;
+        };
+        const task_id = std.fmt.parseInt(u64, id_str, 10) catch {
+            usage();
+            return 2;
+        };
+        var since: u64 = 0;
+        if (it.next()) |flag| {
+            if (std.mem.eql(u8, flag, "--since")) {
+                const n_str = it.next() orelse {
+                    usage();
+                    return 2;
+                };
+                since = std.fmt.parseInt(u64, n_str, 10) catch {
+                    usage();
+                    return 2;
+                };
+            } else {
+                usage();
+                return 2;
+            }
+        }
+        return client.run(root, .{ .task_events = .{ .task_id = task_id, .since = since } });
+    }
+    if (std.mem.eql(u8, sub, "kill")) {
+        const id_str = it.next() orelse {
+            usage();
+            return 2;
+        };
+        const task_id = std.fmt.parseInt(u64, id_str, 10) catch {
+            usage();
+            return 2;
+        };
+        return client.run(root, .{ .task_kill = task_id });
+    }
 
     usage();
     return 2;
@@ -35,10 +107,15 @@ fn usage() void {
         \\  wukong              查看守护进程信息（等价 wukong info）
         \\  wukong info         守护进程 pid / socket / 版本
         \\  wukong kill-server  停止守护进程
+        \\  wukong task spawn <name>   派生一个 agent 实例任务
+        \\  wukong task list           列出任务（id/名称/状态/事件数）
+        \\  wukong task events <id> [--since N]  回放任务事件
+        \\  wukong task kill <id>      终止任务（SIGTERM）
         \\
     , .{});
 }
 
 test {
     _ = @import("ipc.zig");
+    _ = @import("instance_proto.zig");
 }

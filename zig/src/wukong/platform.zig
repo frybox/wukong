@@ -152,7 +152,8 @@ pub fn peerUid(fd: i32) anyerror!u32 {
     return cred.uid;
 }
 
-/// 打开/创建追加写文件（0600），返回 fd。日志用。
+/// 打开/创建追加写文件（O_APPEND|O_CLOEXEC 0600），返回 fd。日志用。
+/// CLOEXEC：daemon 派生实例时不把日志 fd 泄入子进程（§13.4 fd 卫生）。
 pub fn openAppend(path: []const u8) anyerror!i32 {
     if (builtin.os.tag != .linux) return error.NotSupported;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -160,7 +161,7 @@ pub fn openAppend(path: []const u8) anyerror!i32 {
     const rc = std.os.linux.openat(
         std.os.linux.AT.FDCWD,
         z,
-        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true },
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true },
         0o600,
     );
     switch (std.os.linux.errno(rc)) {
@@ -190,6 +191,43 @@ pub fn openLock(path: []const u8) anyerror!i32 {
 pub fn closeFd(fd: i32) void {
     if (builtin.os.tag != .linux) return;
     _ = std.os.linux.close(fd);
+}
+
+/// 创建 socketpair（SOCK.STREAM|SOCK.CLOEXEC，双端）。实例上行用：
+/// 一端留 daemon（CLOEXEC 防泄漏给后续实例），另一端清 CLOEXEC 后随
+/// fork+exec 继承给实例进程（§13.4）。
+pub fn socketpair(fds: *[2]i32) anyerror!void {
+    if (builtin.os.tag != .linux) return error.NotSupported;
+    const rc = std.os.linux.socketpair(
+        std.os.linux.AF.UNIX,
+        std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC,
+        0,
+        fds,
+    );
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => {},
+        else => |e| return errnoErr(e),
+    }
+}
+
+/// 清除 fd 的 CLOEXEC：该 fd 将随 exec 传给子进程（实例上行子端）。
+pub fn clearCloexec(fd: i32) anyerror!void {
+    if (builtin.os.tag != .linux) return error.NotSupported;
+    const rc = std.os.linux.fcntl(fd, std.os.linux.F.SETFD, 0);
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => {},
+        else => |e| return errnoErr(e),
+    }
+}
+
+/// 向进程发信号（task_kill 走 SIGTERM，避开跨线程关共享 fd 的竞态）。
+pub fn killPid(target_pid: i64, sig: std.os.linux.SIG) anyerror!void {
+    if (builtin.os.tag != .linux) return error.NotSupported;
+    const rc = std.os.linux.kill(@intCast(target_pid), sig);
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => {},
+        else => |e| return errnoErr(e),
+    }
 }
 
 /// 静默连接 Unix 域 socket：daemon 未就绪时 connect 得 ECONNREFUSED/ENOENT，
