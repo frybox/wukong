@@ -1,0 +1,489 @@
+// haomao JSONL 执行协议——纯协议层（规范：docs/JSONL执行协议.md v0）
+//
+// 职责：请求解析 + 事件序列化 + 死因/信号术语映射。无 IO、无副作用，
+// 单测全覆盖。executor 与 main 依赖本模块；协议语义单一来源——
+// wukong 进程内执行路径未来复用同一套类型与映射（产品方向 6.5）。
+
+const std = @import("std");
+
+pub const protocol_version: u32 = 1;
+pub const server_version = "0.1.0";
+pub const max_request_bytes: usize = 1024 * 1024; // 请求行长上限（§2）
+pub const max_chunk_bytes: usize = 64 * 1024; // output 帧载荷上限（§2）
+pub const default_grace_ms: u32 = 2000; // 升级击杀 TERM 宽限（§5）
+
+/// 解析失败分类（§9）：ParseError → 协议级（退出码 2）；
+/// 其余 → 请求级 error 事件，协议继续。
+pub const Error = error{
+    ParseError,
+    UnknownMethod,
+    InvalidParams,
+    UnsupportedFeature,
+    OutOfMemory,
+};
+
+/// 驱动方可请求转发的信号（§8.3；Windows M1 不支持转发）。
+pub const Sig = enum {
+    TERM,
+    KILL,
+    INT,
+    HUP,
+    QUIT,
+    USR1,
+    USR2,
+
+    pub fn fromName(s: []const u8) ?Sig {
+        inline for (@typeInfo(Sig).@"enum".fields) |f| {
+            if (std.mem.eql(u8, s, f.name)) return @field(Sig, f.name);
+        }
+        return null;
+    }
+
+    pub fn name(self: Sig) []const u8 {
+        return switch (self) {
+            .TERM => "SIGTERM",
+            .KILL => "SIGKILL",
+            .INT => "SIGINT",
+            .HUP => "SIGHUP",
+            .QUIT => "SIGQUIT",
+            .USR1 => "SIGUSR1",
+            .USR2 => "SIGUSR2",
+        };
+    }
+
+    /// posix 侧枚举值（Linux x86_64）——executor 转发用
+    pub fn posixNumber(self: Sig) u8 {
+        return switch (self) {
+            .HUP => 1,
+            .INT => 2,
+            .QUIT => 3,
+            .KILL => 9,
+            .USR1 => 10,
+            .USR2 => 12,
+            .TERM => 15,
+        };
+    }
+
+    /// posix 信号号 → Sig（signaled 回执 / term 映射共用）；未知 → null
+    pub fn sigFromNumber(n: u8) ?Sig {
+        return switch (n) {
+            1 => .HUP,
+            2 => .INT,
+            3 => .QUIT,
+            9 => .KILL,
+            10 => .USR1,
+            12 => .USR2,
+            15 => .TERM,
+            else => null,
+        };
+    }
+};
+
+pub const EnvPair = struct { key: []const u8, value: []const u8 };
+
+pub const Execute = struct {
+    id: u64,
+    argv: []const []const u8,
+    cwd: ?[]const u8 = null,
+    env: []const EnvPair = &.{},
+    /// 已解码字节（stdin_encoding 在解析期处理完）
+    stdin_data: ?[]const u8 = null,
+    timeout_ms: ?u32 = null,
+    grace_ms: u32 = default_grace_ms,
+};
+
+pub const Request = union(enum) {
+    hello: struct { protocol_version: u32 },
+    ping: struct { id: u64 },
+    execute: Execute,
+    signal: struct { id: u64, sig: Sig },
+    shutdown: struct { id: u64 },
+};
+
+/// term 结构化死因（§8.1）。signaled 携带跨平台信号名；
+/// 未知信号号 → "SIG<n>"（Windows 致死归一在 executor 映射层完成）。
+pub const TermInfo = union(enum) {
+    exited: u32,
+    signaled: []const u8,
+    stopped,
+    unknown,
+};
+
+pub fn termInfo(a: std.mem.Allocator, t: std.process.Child.Term) TermInfo {
+    return switch (t) {
+        .exited => |code| .{ .exited = @intCast(code) },
+        .signal => |sig| blk: {
+            const n: u8 = @intCast(@intFromEnum(sig) & 0xff);
+            if (Sig.sigFromNumber(n)) |k| break :blk .{ .signaled = k.name() };
+            break :blk .{ .signaled = std.fmt.allocPrint(a, "SIG{d}", .{n}) catch "SIGUNKNOWN" };
+        },
+        .stopped => .stopped,
+        .unknown => .unknown,
+    };
+}
+
+/// 击杀原因（§8.2）；自然死亡为 null。
+pub const KillReason = enum {
+    timeout,
+    driver,
+    driver_gone,
+    resource_limit,
+
+    pub fn str(self: KillReason) []const u8 {
+        return @tagName(self);
+    }
+};
+
+// ============================================================
+// 请求解析
+// ============================================================
+
+pub fn parse(a: std.mem.Allocator, line: []const u8) Error!Request {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.ParseError, // 非法 JSON → 协议级
+    };
+    if (value != .object) return error.ParseError;
+    const obj = value.object;
+
+    const type_val = obj.get("type") orelse return error.InvalidParams;
+    if (type_val != .string) return error.InvalidParams;
+    const type_name = type_val.string;
+
+    if (std.mem.eql(u8, type_name, "hello")) {
+        const v = obj.get("protocol_version") orelse return error.InvalidParams;
+        if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32)) return error.InvalidParams;
+        return .{ .hello = .{ .protocol_version = @intCast(v.integer) } };
+    }
+    if (std.mem.eql(u8, type_name, "ping")) {
+        return .{ .ping = .{ .id = try reqId(obj) } };
+    }
+    if (std.mem.eql(u8, type_name, "shutdown")) {
+        return .{ .shutdown = .{ .id = try reqId(obj) } };
+    }
+    if (std.mem.eql(u8, type_name, "signal")) {
+        const sig_val = obj.get("sig") orelse return error.InvalidParams;
+        if (sig_val != .string) return error.InvalidParams;
+        const sig = Sig.fromName(sig_val.string) orelse return error.InvalidParams;
+        if (obj.get("scope")) |s| {
+            if (s != .string or !std.mem.eql(u8, s.string, "tree")) return error.InvalidParams; // M1 只接受缺省/tree（§8.3）
+        }
+        return .{ .signal = .{ .id = try reqId(obj), .sig = sig } };
+    }
+    if (std.mem.eql(u8, type_name, "execute")) {
+        return .{ .execute = try parseExecute(a, obj) };
+    }
+    return error.UnknownMethod;
+}
+
+fn reqId(obj: std.json.ObjectMap) Error!u64 {
+    const v = obj.get("id") orelse return error.InvalidParams;
+    if (v != .integer or v.integer < 0) return error.InvalidParams;
+    return @intCast(v.integer);
+}
+
+fn parseExecute(a: std.mem.Allocator, obj: std.json.ObjectMap) Error!Execute {
+    var req: Execute = .{ .id = try reqId(obj), .argv = &.{} };
+
+    const argv_val = obj.get("argv") orelse return error.InvalidParams;
+    if (argv_val != .array or argv_val.array.items.len == 0) return error.InvalidParams;
+    var argv = try a.alloc([]const u8, argv_val.array.items.len);
+    for (argv_val.array.items, 0..) |item, i| {
+        if (item != .string) return error.InvalidParams;
+        argv[i] = item.string;
+    }
+    req.argv = argv;
+
+    if (obj.get("cwd")) |v| {
+        if (v != .string) return error.InvalidParams;
+        req.cwd = v.string;
+    }
+    if (obj.get("env")) |v| {
+        if (v != .object) return error.InvalidParams;
+        var pairs = try a.alloc(EnvPair, v.object.count());
+        var it = v.object.iterator();
+        var i: usize = 0;
+        while (it.next()) |e| {
+            if (e.value_ptr.* != .string) return error.InvalidParams;
+            pairs[i] = .{ .key = e.key_ptr.*, .value = e.value_ptr.string };
+            i += 1;
+        }
+        req.env = pairs;
+    }
+    if (obj.get("stdin_encoding")) |v| {
+        if (v != .string) return error.InvalidParams;
+        if (!std.mem.eql(u8, v.string, "utf8") and !std.mem.eql(u8, v.string, "base64"))
+            return error.InvalidParams;
+        if (std.mem.eql(u8, v.string, "base64")) {
+            const data = obj.get("stdin_data") orelse return error.InvalidParams;
+            if (data != .string) return error.InvalidParams;
+            req.stdin_data = try b64Decode(a, data.string);
+        }
+    }
+    if (req.stdin_data == null) {
+        if (obj.get("stdin_data")) |v| {
+            if (v != .string) return error.InvalidParams;
+            req.stdin_data = v.string;
+        }
+    }
+    if (obj.get("timeout_ms")) |v| {
+        if (v != .integer or v.integer <= 0 or v.integer > std.math.maxInt(u32)) return error.InvalidParams;
+        req.timeout_ms = @intCast(v.integer);
+    }
+    if (obj.get("grace_ms")) |v| {
+        if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32)) return error.InvalidParams;
+        req.grace_ms = @intCast(v.integer);
+    }
+    // 保留字段：非 null → unsupported_feature，任务不启动（§4）
+    for ([_][]const u8{ "pty", "limits" }) |reserved| {
+        if (obj.get(reserved)) |v| {
+            if (v != .null) return error.UnsupportedFeature;
+        }
+    }
+    return req;
+}
+
+fn b64Decode(a: std.mem.Allocator, s: []const u8) Error![]u8 {
+    const dec = std.base64.standard.Decoder;
+    const n = dec.calcSizeForSlice(s) catch return error.InvalidParams;
+    const out = try a.alloc(u8, n);
+    dec.decode(out, s) catch return error.InvalidParams;
+    return out;
+}
+
+// ============================================================
+// 事件序列化（stdout 帧）
+// ============================================================
+
+const SO = std.json.Stringify.Options{ .emit_null_optional_fields = false };
+
+pub fn helloOk(a: std.mem.Allocator) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{
+        .type = "hello_ok",
+        .protocol_version = protocol_version,
+        .server_version = server_version,
+    }, SO);
+}
+
+pub fn pong(a: std.mem.Allocator, id: u64) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .type = "pong", .id = id }, SO);
+}
+
+pub fn started(a: std.mem.Allocator, id: u64, pid: usize) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .type = "started", .id = id, .pid = pid }, SO);
+}
+
+/// output 帧：块内含非法 UTF-8 时整块 base64（§6）
+pub fn output(a: std.mem.Allocator, id: u64, stream: []const u8, data: []const u8) ![]u8 {
+    if (std.unicode.utf8ValidateSlice(data)) {
+        return std.json.Stringify.valueAlloc(a, .{
+            .type = "output",
+            .id = id,
+            .stream = stream,
+            .data = data,
+        }, SO);
+    }
+    const enc = std.base64.standard.Encoder;
+    const b64 = try a.alloc(u8, enc.calcSize(data.len));
+    _ = enc.encode(b64, data);
+    return std.json.Stringify.valueAlloc(a, .{
+        .type = "output",
+        .id = id,
+        .stream = stream,
+        .data = b64,
+        .encoding = "base64",
+    }, SO);
+}
+
+pub fn exited(
+    a: std.mem.Allocator,
+    id: u64,
+    term: TermInfo,
+    kill_reason: ?KillReason,
+    duration_ms: u64,
+) ![]u8 {
+    const kr: ?[]const u8 = if (kill_reason) |k| k.str() else null;
+    switch (term) {
+        .exited => |code| return std.json.Stringify.valueAlloc(a, .{
+            .type = "exited",
+            .id = id,
+            .term = .{ .kind = "exited", .code = code },
+            .kill_reason = kr,
+            .duration_ms = duration_ms,
+        }, SO),
+        .signaled => |sig_name| return std.json.Stringify.valueAlloc(a, .{
+            .type = "exited",
+            .id = id,
+            .term = .{ .kind = "signaled", .signal = sig_name },
+            .kill_reason = kr,
+            .duration_ms = duration_ms,
+        }, SO),
+        .stopped => return std.json.Stringify.valueAlloc(a, .{
+            .type = "exited",
+            .id = id,
+            .term = .{ .kind = "stopped" },
+            .kill_reason = kr,
+            .duration_ms = duration_ms,
+        }, SO),
+        .unknown => return std.json.Stringify.valueAlloc(a, .{
+            .type = "exited",
+            .id = id,
+            .term = .{ .kind = "unknown" },
+            .kill_reason = kr,
+            .duration_ms = duration_ms,
+        }, SO),
+    }
+}
+
+pub fn signaled(a: std.mem.Allocator, id: u64, sig: Sig) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{
+        .type = "signaled",
+        .id = id,
+        .sig = sig.name(),
+    }, SO);
+}
+
+pub fn err(
+    a: std.mem.Allocator,
+    id: ?u64,
+    code: []const u8,
+    message: []const u8,
+) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{
+        .type = "error",
+        .id = id,
+        .code = code,
+        .message = message,
+    }, SO);
+}
+
+pub fn shutdownAck(a: std.mem.Allocator, id: u64) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .type = "shutdown_ack", .id = id }, SO);
+}
+
+// ============================================================
+// 测试
+// ============================================================
+
+const testing = std.testing;
+
+// parse 用 parseFromSliceLeaky 分配（argv/env/stdin_data 切片指向解析产物），
+// 测试一律走 per-test arena 整体回收。
+fn parseOk(a: std.mem.Allocator, line: []const u8) !Request {
+    return parse(a, line);
+}
+
+test "parse：hello 版本号" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const r = try parseOk(arena.allocator(), "{\"type\":\"hello\",\"protocol_version\":1}");
+    try testing.expect(r == .hello);
+    try testing.expectEqual(@as(u32, 1), r.hello.protocol_version);
+}
+
+test "parse：execute 全字段 + 未知字段忽略" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const r = try parseOk(arena.allocator(),
+        \\{"type":"execute","id":7,"argv":["bash","-lc","make"],"cwd":"/src",
+        \\ "env":{"LANG":"C"},"stdin_data":"aGk=","stdin_encoding":"base64",
+        \\ "timeout_ms":3000,"grace_ms":500,"future_field":{"x":1}}
+    );
+    const e = r.execute;
+    try testing.expectEqual(@as(u64, 7), e.id);
+    try testing.expectEqual(@as(usize, 3), e.argv.len);
+    try testing.expectEqualStrings("/src", e.cwd.?);
+    try testing.expectEqual(@as(usize, 1), e.env.len);
+    try testing.expectEqualStrings("LANG", e.env[0].key);
+    try testing.expectEqualStrings("hi", e.stdin_data.?); // base64 已解码
+    try testing.expectEqual(@as(u32, 3000), e.timeout_ms.?);
+    try testing.expectEqual(@as(u32, 500), e.grace_ms);
+}
+
+test "parse：execute 默认值" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const r = try parseOk(arena.allocator(), "{\"type\":\"execute\",\"id\":1,\"argv\":[\"ls\"]}");
+    try testing.expect(r.execute.cwd == null);
+    try testing.expect(r.execute.stdin_data == null);
+    try testing.expect(r.execute.timeout_ms == null);
+    try testing.expectEqual(default_grace_ms, r.execute.grace_ms);
+}
+
+test "parse：signal 合法/非法" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try parseOk(a, "{\"type\":\"signal\",\"id\":2,\"sig\":\"TERM\"}");
+    try testing.expectEqual(Sig.TERM, r.signal.sig);
+    // scope 缺省与 "tree" 均合法（M1 只接受这两种，§8.3）
+    const r2 = try parseOk(a, "{\"type\":\"signal\",\"id\":2,\"sig\":\"TERM\",\"scope\":\"tree\"}");
+    try testing.expectEqual(Sig.TERM, r2.signal.sig);
+    try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"signal\",\"id\":2,\"sig\":\"BANANA\"}"));
+    try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"signal\",\"id\":2,\"sig\":\"TERM\",\"scope\":\"process\"}"));
+}
+
+test "parse：错误分类" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectError(error.ParseError, parseOk(a, "not json"));
+    try testing.expectError(error.UnknownMethod, parseOk(a, "{\"type\":\"teleport\"}"));
+    try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"execute\",\"id\":1}")); // 缺 argv
+    try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"execute\",\"id\":1,\"argv\":[]}")); // 空 argv
+    try testing.expectError(error.UnsupportedFeature, parseOk(a, "{\"type\":\"execute\",\"id\":1,\"argv\":[\"ls\"],\"pty\":{}}"));
+    try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"execute\",\"id\":1,\"argv\":[\"ls\"],\"stdin_data\":\"!!!\",\"stdin_encoding\":\"base64\"}"));
+    try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"ping\"}")); // 缺 id
+}
+
+test "output：utf8 直通 / 非法字节整块 base64" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const t1 = try output(a, 1, "stdout", "ok\n");
+    try testing.expect(std.mem.indexOf(u8, t1, "\"encoding\"") == null);
+
+    const t2 = try output(a, 1, "stdout", "\xff\xfe");
+    try testing.expect(std.mem.indexOf(u8, t2, "\"encoding\":\"base64\"") != null);
+    // 解码回原字节
+    const dec = std.base64.standard.Decoder;
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, t2, .{});
+    const data = v.object.get("data").?.string;
+    const n = try dec.calcSizeForSlice(data);
+    const raw = try a.alloc(u8, n);
+    try dec.decode(raw, data);
+    try testing.expectEqualSlices(u8, "\xff\xfe", raw);
+}
+
+test "exited：四种 term 形态 + kill_reason 缺省/存在" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const t1 = try exited(a, 1, .{ .exited = 0 }, null, 12);
+    try testing.expect(std.mem.indexOf(u8, t1, "\"kind\":\"exited\",\"code\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, t1, "kill_reason") == null);
+
+    const t2 = try exited(a, 1, .{ .signaled = "SIGKILL" }, .timeout, 99);
+    try testing.expect(std.mem.indexOf(u8, t2, "\"kind\":\"signaled\",\"signal\":\"SIGKILL\"") != null);
+    try testing.expect(std.mem.indexOf(u8, t2, "\"kill_reason\":\"timeout\"") != null);
+
+    const t3 = try exited(a, 1, .stopped, null, 1);
+    try testing.expect(std.mem.indexOf(u8, t3, "\"kind\":\"stopped\"") != null);
+    const t4 = try exited(a, 1, .unknown, null, 1);
+    try testing.expect(std.mem.indexOf(u8, t4, "\"kind\":\"unknown\"") != null);
+}
+
+test "termInfo：Term → TermInfo 映射" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const t1 = termInfo(a, .{ .exited = 3 });
+    try testing.expectEqual(@as(u32, 3), t1.exited);
+    const t2 = termInfo(a, .{ .signal = @enumFromInt(9) });
+    try testing.expectEqualStrings("SIGKILL", t2.signaled);
+    const t3 = termInfo(a, .{ .signal = @enumFromInt(33) }); // 未列信号 → SIG<n>
+    try testing.expectEqualStrings("SIG33", t3.signaled);
+}

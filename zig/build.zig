@@ -3,6 +3,8 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // -Dstrip：体积门量测用（NFR-1：haomao strip 后 ≤1MB）
+    const strip = b.option(bool, "strip", "去除调试符号（体积门口径）") orelse false;
 
     const exe = b.addExecutable(.{
         .name = "haomao",
@@ -10,6 +12,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
         }),
     });
     b.installArtifact(exe);

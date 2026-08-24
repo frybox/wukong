@@ -1,0 +1,75 @@
+# CI：三平台一等公民 + haomao ≤1MB 体积门（产品方向 6.5 发布门）
+# 兼阶段 0.5 遗留验证：Windows / macOS 真机上跑 brain-spike（网络 IO 走真实 AFD/本机栈，
+# wine 验不了的部分在这里闭环）。tui-spike 为交互式全屏应用，runner 无 tty，只做本机构建。
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  ZIG_VERSION: "0.16.0"
+  # NFR-1 体积门：haomao strip 后 ≤1 MiB（1048576 B）
+  HAOMAO_MAX_BYTES: 1048576
+
+jobs:
+  build-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: zig build test（haomao 单测）
+        working-directory: zig
+        run: zig build test
+
+      - name: zig build ReleaseSmall + strip（体积门口径）
+        working-directory: zig
+        run: zig build -Doptimize=ReleaseSmall -Dstrip=true
+
+      - name: 体积门（unix）
+        if: runner.os != 'Windows'
+        working-directory: zig
+        run: |
+          size=$(stat -c %s zig-out/bin/haomao 2>/dev/null || stat -f %z zig-out/bin/haomao)
+          echo "haomao stripped size: ${size} B (gate: ${HAOMAO_MAX_BYTES} B)"
+          if [ "$size" -gt "$HAOMAO_MAX_BYTES" ]; then
+            echo "::error::体积门失守——haomao strip 后 ${size}B > ${HAOMAO_MAX_BYTES}B（NFR-1）"
+            exit 1
+          fi
+
+      - name: 体积门（windows）
+        if: runner.os == 'Windows'
+        working-directory: zig
+        shell: pwsh
+        run: |
+          $size = (Get-Item zig-out/bin/haomao.exe).Length
+          Write-Output "haomao stripped size: $size B (gate: $env:HAOMAO_MAX_BYTES B)"
+          if ($size -gt $env:HAOMAO_MAX_BYTES) {
+            Write-Output "::error::体积门失守——haomao strip 后 ${size}B > $($env:HAOMAO_MAX_BYTES)B（NFR-1）"
+            exit 1
+          }
+
+      # ---- 阶段 0.5 遗留：spikes 真机冒烟 ----
+      - name: brain-spike 构建 + selftest + acp-server EOF 冒烟
+        working-directory: spikes/zig-spike/brain
+        run: |
+          zig build -Doptimize=ReleaseSmall
+          timeout 60 ./zig-out/bin/brain-spike selftest
+          printf '' | timeout 30 ./zig-out/bin/brain-spike acp-server
+
+      - name: tui-spike 构建（本机工具链；交互冒烟需真机 tty，不在 CI 跑）
+        working-directory: spikes/zig-spike/tui
+        run: zig build -Doptimize=ReleaseSmall
