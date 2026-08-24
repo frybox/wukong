@@ -15,6 +15,9 @@ pub const LOCK_EX: i32 = 2;
 pub const LOCK_NB: i32 = 4;
 pub const LOCK_UN: i32 = 8;
 
+/// PR_SET_PDEATHSIG（<linux/prctl.h>）：父进程死亡 → 内核向本进程发该信号。
+pub const PR_SET_PDEATHSIG: i32 = 1;
+
 /// struct ucred（getsockopt SO_PEERCRED 回填，12 字节）
 pub const Ucred = extern struct {
     pid: i32,
@@ -141,6 +144,24 @@ pub fn euid() u32 {
 pub fn pid() i64 {
     if (builtin.os.tag != .linux) return 0;
     return @intCast(std.os.linux.getpid());
+}
+
+/// 本进程的父进程 pid（§13.6：实例用它检测 PDEATHSIG 的 fork→prctl 竞态）。
+pub fn ppid() i64 {
+    if (builtin.os.tag != .linux) return 0;
+    return @intCast(std.os.linux.getppid());
+}
+
+/// 设父进程死亡信号（Linux PDEATHSIG，§13.6）：父进程死亡（含 SIGKILL）时
+/// 内核向本进程发 sig。实例启动时设 SIGTERM → daemon 死 → 实例走中断路径
+/// 优雅收尾（加速兜底；写失败路径仍保底）。非 Linux 打桩 NotSupported。
+pub fn setPdeathsig(sig: std.os.linux.SIG) anyerror!void {
+    if (builtin.os.tag != .linux) return error.NotSupported;
+    const rc = std.os.linux.prctl(PR_SET_PDEATHSIG, @intFromEnum(sig), 0, 0, 0);
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => {},
+        else => |e| return errnoErr(e),
+    }
 }
 
 /// 对端（client）uid：SO_PEERCRED（§13.3 同 uid 鉴权）。

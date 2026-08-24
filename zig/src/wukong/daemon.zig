@@ -5,6 +5,10 @@
 // 退出只经 std.process.exit：run 永不返回，run 栈帧中的 State/Server 常驻。
 // 关键决策（M2.5 ①）：re-exec 而非 socketpair+double-fork（§13.8 刻意差异，
 // 因 Zig 0.16 Threaded Io 引擎先于 main 构造，fork-after-threads 不安全）。
+// M2.5 ⑤：shutdown（kill_server / SIGTERM）走 destroy-all 有界排干——向未
+// 终结实例发 SIGTERM（实例走中断路径优雅收尾，含 haomao signal 帧击杀）→
+// 等待 running_tasks 归零 → 超时强杀残留 → 退出；实例侧 PDEATHSIG 兜底
+// daemon 被 SIGKILL/崩溃的死亡路径（§13.6 孤儿纪律收尾）。
 
 const std = @import("std");
 const Io = std.Io;
@@ -19,6 +23,7 @@ pub const startup_timeout_ms: u64 = 15_000; // 首连看门狗（无任何会话
 pub const exit_empty_grace_ms: u64 = 2_000; // exit-empty 空窗宽限（§13.2）
 pub const poll_interval_ms: u64 = 100; // supervisor 轮询周期
 pub const listen_backlog: u31 = 128; // 内核未 accept 队列上限
+pub const destroy_grace_ms: u64 = 3_000; // destroy-all 等待实例排干的上限（§13.6）
 
 const State = struct {
     io: Io,
@@ -29,7 +34,7 @@ const State = struct {
     active: std.atomic.Value(u32) = .init(0),
     /// 是否曾有客户端完成握手：启动看门狗与 exit-empty 的分界。
     ever_connected: std.atomic.Value(bool) = .init(false),
-    /// kill_server 置位：supervisor 立即退出。
+    /// kill_server / SIGTERM 置位：supervisor 走 destroy-all 后退出。
     shutdown: std.atomic.Value(bool) = .init(false),
     /// 任务登记表（Task 指针；daemon 生命周期内不释放）。
     tasks_mutex: Io.Mutex = .init,
@@ -75,6 +80,17 @@ const Task = struct {
     }
 };
 
+/// SIGTERM → shutdown 的全局入口（handler 拿不到栈上 State，用全局指针；
+/// run 里 state 创建后立即赋值，封死"信号早于指针就位"的窗口）。
+var g_state: ?*State = null;
+
+/// SIGTERM handler（M2.5 ⑤）：置 shutdown，supervisor 收到即走 destroy-all。
+/// 仅原子 store，async-signal-safe；不碰 IO/分配。
+fn onSigterm(sig: posix.SIG) callconv(.c) void {
+    _ = sig;
+    if (g_state) |s| s.shutdown.store(true, .release);
+}
+
 pub fn run(root: *const std.process.Init) u8 {
     const io = root.io;
     const gpa = root.gpa;
@@ -118,6 +134,17 @@ pub fn run(root: *const std.process.Init) u8 {
     };
 
     var state: State = .{ .io = io, .gpa = gpa, .log = &log, .paths = paths };
+    g_state = &state;
+    // SIGTERM（kill -TERM daemon）：置 shutdown → supervisor 走 destroy-all
+    // 有界排干后退出（M2.5 ⑤）。先赋 g_state 再装 handler，封死信号早到窗口。
+    if (builtin.os.tag != .windows) {
+        const term: posix.Sigaction = .{
+            .handler = .{ .handler = onSigterm },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        };
+        posix.sigaction(posix.SIG.TERM, &term, null);
+    }
     log.log("daemon ready pid={d}", .{platform.pid()});
 
     const acc_th = std.Thread.spawn(.{}, acceptLoop, .{ &state, &server }) catch {
@@ -139,7 +166,9 @@ fn supervise(io: Io, s: *State) noreturn {
 
     while (true) {
         if (s.shutdown.load(.acquire)) {
-            s.log.log("exit: kill_server", .{});
+            s.log.log("exit: shutdown (kill_server / SIGTERM)", .{});
+            destroyAll(s);
+            s.log.log("exit: destroy-all done", .{});
             std.process.exit(0);
         }
         const now = Io.Timestamp.now(io, .awake);
@@ -163,6 +192,49 @@ fn supervise(io: Io, s: *State) noreturn {
         }
         Io.sleep(io, .fromMilliseconds(poll_interval_ms), .awake) catch {};
     }
+}
+
+/// destroy-all（§13.6，M2.5 ⑤）：shutdown（kill_server / SIGTERM）时的有界
+/// 排干——向未终结实例发 SIGTERM（实例走 M2.5 ④ 中断路径优雅收尾：工具经
+/// haomao signal 帧击杀并排干）→ 有界等待 running_tasks 归零（reaper/uplink
+/// 收敛 finalize）→ 超时对残留强杀 SIGKILL（KILL 不可忽略）→ 返回。
+/// 直接子进程（llama-server / 递归实例，阶段 3）届时同款登记/强杀。
+fn destroyAll(s: *State) void {
+    // 快照未终结任务并逐个 SIGTERM（锁外发信号，不占 tasks_mutex）。
+    var targets: std.ArrayList(*Task) = .empty;
+    defer targets.deinit(s.gpa);
+    s.tasks_mutex.lockUncancelable(s.io);
+    for (s.tasks.items) |t| {
+        if (!t.finalized.load(.acquire)) targets.append(s.gpa, t) catch {};
+    }
+    s.tasks_mutex.unlock(s.io);
+    for (targets.items) |t| {
+        if (!t.exited.load(.acquire)) {
+            platform.killPid(t.pid, .TERM) catch {};
+            s.log.log("destroy: task {d} SIGTERM", .{t.id});
+        }
+    }
+    // 有界等待：实例收尾（含 haomao 排干）→ 退出 → reaper/uplink 收敛 finalize。
+    const started = Io.Timestamp.now(s.io, .awake);
+    while (s.running_tasks.load(.acquire) != 0) {
+        if (msSince(started, Io.Timestamp.now(s.io, .awake)) >= destroy_grace_ms) break;
+        Io.sleep(s.io, .fromMilliseconds(poll_interval_ms), .awake) catch {};
+    }
+    // 超时强杀残留（KILL 即刻生效；给 reaper 一点收尾时间再返回）。
+    var stragglers: usize = 0;
+    s.tasks_mutex.lockUncancelable(s.io);
+    for (s.tasks.items) |t| {
+        if (!t.finalized.load(.acquire)) {
+            platform.killPid(t.pid, .KILL) catch {};
+            stragglers += 1;
+        }
+    }
+    s.tasks_mutex.unlock(s.io);
+    if (stragglers > 0) {
+        s.log.log("destroy: force-killed {d} stragglers", .{stragglers});
+        Io.sleep(s.io, .fromMilliseconds(200), .awake) catch {};
+    }
+    s.log.log("destroy: all tasks drained (stragglers={d})", .{stragglers});
 }
 
 /// accept 线程：阻塞 accept，每连接派生 handler 线程（detached）。

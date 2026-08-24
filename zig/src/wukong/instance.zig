@@ -11,6 +11,8 @@
 // haomao 孤儿由驱动层 defer 兜底（关 stdin → driver_gone 击杀整树）。
 // M2.5 ④：SIGTERM 由 handler 置中断标志，工具执行期驱动层向 haomao 发
 // signal(TERM, tree) 精确转发并排干收尾（优雅击杀而非死亡级联）。
+// M2.5 ⑤：Linux 启动即设 PDEATHSIG=SIGTERM——daemon（父进程）死亡（含
+// SIGKILL/崩溃）时内核补发 SIGTERM，走同一中断路径优雅收尾（加速兜底）。
 
 const std = @import("std");
 const Io = std.Io;
@@ -53,14 +55,21 @@ pub fn run(root: *const std.process.Init) u8 {
             .flags = 0,
         };
         posix.sigaction(posix.SIG.PIPE, &ign, null);
-        // SIGTERM（daemon task kill 的下发信号）：置中断标志，不终止进程——
-        // 优雅收尾由主流程/驱动层负责（M2.5 ④）。
+        // SIGTERM（daemon task kill / destroy-all / PDEATHSIG 的下发信号）：
+        // 置中断标志，不终止进程——优雅收尾由主流程/驱动层负责（M2.5 ④）。
         const term: posix.Sigaction = .{
             .handler = .{ .handler = onSigterm },
             .mask = posix.sigemptyset(),
             .flags = 0,
         };
         posix.sigaction(posix.SIG.TERM, &term, null);
+        // Linux PDEATHSIG（M2.5 ⑤）：daemon 死亡 → 内核向本进程发 SIGTERM。
+        // 封死 fork→prctl 竞态：prctl 后父进程 pid 已变 → 信号不会补发，手动置中断。
+        if (builtin.os.tag == .linux) {
+            const parent_pid = platform.ppid();
+            platform.setPdeathsig(posix.SIG.TERM) catch {};
+            if (platform.ppid() != parent_pid) g_interrupt.store(true, .seq_cst);
+        }
     }
 
     const stream = net.Stream{ .socket = .{ .handle = uplink_fd, .address = .{ .ip4 = .loopback(0) } } };
