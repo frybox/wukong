@@ -2,10 +2,13 @@
 //
 // 由 daemon 拉起：socketpair 子端随 fork+exec 以非 CLOEXEC fd 继承，
 // `--uplink-fd=N` 指定 fd 号。实例在自身进程内跑 agent loop 骨架——
-// M2.5 ② 为合成事件序列（thinking/tool_call/output），验证任务对象与
-// job 三态；真实 agent loop（思考步/本地脑/工具编排）后续替换本骨架。
+// M2.5 ② 为合成事件序列，M2.5 ③ 起工具步真实执行：定位兄弟二进制
+// haomao，经 JSONL 驱动 run_shell（bash -lc <cmd>；--cmd 缺省 "echo hi"），
+// 输出/退出码流回事件流（instance_exit 携带工具退出码）。真实 agent loop
+// （思考步/本地脑/工具编排）后续替换本骨架。
 // 事件经上行 socketpair 流回 daemon（instance_proto 行帧）。
-// 孤儿纪律：本骨架自终止（写失败即退）；读侧 EOF 反应随真实 agent loop。
+// 孤儿纪律：本骨架自终止（写失败即退；工具失败也发 instance_exit 再退）；
+// haomao 孤儿由驱动层 defer 兜底（关 stdin → driver_gone 击杀整树）。
 
 const std = @import("std");
 const Io = std.Io;
@@ -13,9 +16,12 @@ const posix = std.posix;
 const builtin = @import("builtin");
 const ipc = @import("instance_proto.zig");
 const platform = @import("platform.zig");
+const haomao_driver = @import("haomao_driver.zig");
 const net = Io.net;
 
 const event_interval_ms = 200; // 事件间睡眠：让 daemon 侧 running 态可观测
+const default_cmd = "echo hi"; // --cmd 缺省时的示例命令（M2.5 ③ 默认）
+const SO = std.json.Stringify.Options{ .emit_null_optional_fields = false };
 
 pub fn run(root: *const std.process.Init) u8 {
     const io = root.io;
@@ -26,6 +32,7 @@ pub fn run(root: *const std.process.Init) u8 {
 
     const uplink_fd = parseUplinkFd(root.minimal.args, a) orelse return 2;
     _ = parseTaskId(root.minimal.args, a); // 仅日志占位，M2.5 ② 未用
+    const cmd = parseCmd(root.minimal.args, a) orelse default_cmd;
 
     if (builtin.os.tag != .windows) {
         const ign: posix.Sigaction = .{
@@ -42,18 +49,45 @@ pub fn run(root: *const std.process.Init) u8 {
     var wbuf: [4096]u8 = undefined;
     var fw: net.Stream.Writer = .init(stream, io, &wbuf);
 
-    // 合成 agent loop：ready → 思考/工具/输出 → exit
+    // agent loop 骨架：ready → 思考 → 工具调用 → 真实执行 → 输出 → 汇总 → 退出。
+    // 工具执行经 JSONL 驱动兄弟二进制 haomao（架构设计 §13.4，M2.5 ③）。
     if (!sendEvent(&fw, a, .{ .instance_ready = .{ .pid = @intCast(platform.pid()) } })) return 1;
     sleep(io);
     if (!sendEvent(&fw, a, .{ .thinking = .{ .text = "理解用户意图" } })) return 1;
     sleep(io);
-    if (!sendEvent(&fw, a, .{ .tool_call = .{ .name = "run_shell", .arguments = "{\"cmd\":\"echo hi\"}" } })) return 1;
+
+    // 工具调用帧：arguments 为 run_shell 参数 JSON（cmd 经 Stringify 转义）
+    const args_json = toolArgs(a, cmd) orelse return 1;
+    if (!sendEvent(&fw, a, .{ .tool_call = .{ .name = "run_shell", .arguments = args_json } })) return 1;
     sleep(io);
-    if (!sendEvent(&fw, a, .{ .output = .{ .text = "hi" } })) return 1;
+
+    const haomao_exe = platform.siblingExePath(a, "haomao") catch {
+        if (!sendEvent(&fw, a, .{ .output = .{ .text = "工具执行失败：无法定位 haomao" } })) return 1;
+        _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = 1 } });
+        return 1;
+    };
+    var server_err: ?haomao_driver.ServerError = null;
+    const res = haomao_driver.runShell(io, gpa, a, haomao_exe, cmd, haomao_driver.default_timeout_ms, &server_err) catch |e| {
+        // 工具失败：输出错误详情（ServerError 带服务端 code/message）+ instance_exit{1}
+        const text = if (e == error.ServerError and server_err != null)
+            std.fmt.allocPrint(a, "工具执行失败：{s}: {s}", .{ server_err.?.code, server_err.?.message })
+        else
+            std.fmt.allocPrint(a, "工具执行失败：{s}", .{@errorName(e)});
+        const msg = text catch "工具执行失败";
+        if (!sendEvent(&fw, a, .{ .output = .{ .text = msg } })) return 1;
+        _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = 1 } });
+        return 1;
+    };
+    if (!sendEvent(&fw, a, .{ .output = .{ .text = res.output } })) return 1;
     sleep(io);
     if (!sendEvent(&fw, a, .{ .thinking = .{ .text = "任务完成，汇总" } })) return 1;
-    _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = 0 } });
+    _ = sendEvent(&fw, a, .{ .instance_exit = .{ .code = res.code } });
     return 0;
+}
+
+/// run_shell 工具参数 JSON：{"cmd":"<cmd>"}（Stringify 转义引号/换行等）。
+fn toolArgs(a: std.mem.Allocator, cmd: []const u8) ?[]const u8 {
+    return std.json.Stringify.valueAlloc(a, .{ .cmd = cmd }, SO) catch null;
 }
 
 /// 发送一行事件帧；写失败（daemon 已死等）→ false。
@@ -92,6 +126,18 @@ fn parseTaskId(args: std.process.Args, a: std.mem.Allocator) ?u64 {
         if (std.mem.startsWith(u8, arg, prefix)) {
             return std.fmt.parseInt(u64, arg[prefix.len..], 10) catch null;
         }
+    }
+    _ = a;
+    return null;
+}
+
+/// 解析 `--cmd=<shell>`；缺省 → null（调用方回落到默认命令）。
+fn parseCmd(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
+    var it = args.iterate();
+    _ = it.next(); // argv[0]
+    while (it.next()) |arg| {
+        const prefix = "--cmd=";
+        if (std.mem.startsWith(u8, arg, prefix)) return arg[prefix.len..];
     }
     _ = a;
     return null;

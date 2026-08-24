@@ -100,6 +100,20 @@ pub const Request = union(enum) {
     shutdown: struct { id: u64 },
 };
 
+/// 服务端 → 驱动方帧（驱动方 parseResponse 的目标，§2 事件表）。
+/// 字段镜像服务端序列化产物：started.pid 为进程号（usize）；
+/// output.data 已按 encoding 解码为原始字节。
+pub const Response = union(enum) {
+    hello_ok: struct { protocol_version: u32, server_version: []const u8 },
+    pong: struct { id: u64 },
+    started: struct { id: u64, pid: usize },
+    output: struct { id: u64, stream: []const u8, data: []const u8 },
+    exited: struct { id: u64, term: TermInfo, kill_reason: ?KillReason, duration_ms: u64 },
+    signaled: struct { id: u64, sig: Sig },
+    shutdown_ack: struct { id: u64 },
+    @"error": struct { id: ?u64, code: []const u8, message: []const u8 },
+};
+
 /// term 结构化死因（§8.1）。signaled 携带跨平台信号名；
 /// 未知信号号 → "SIG<n>"（Windows 致死归一在 executor 映射层完成）。
 pub const TermInfo = union(enum) {
@@ -182,6 +196,12 @@ fn reqId(obj: std.json.ObjectMap) Error!u64 {
     return @intCast(v.integer);
 }
 
+/// JSON 整数 → 无符号整数，带符号/范围检查。
+fn intField(v: std.json.Value, comptime T: type) Error!T {
+    if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(T)) return error.InvalidParams;
+    return @intCast(v.integer);
+}
+
 fn parseExecute(a: std.mem.Allocator, obj: std.json.ObjectMap) Error!Execute {
     var req: Execute = .{ .id = try reqId(obj), .argv = &.{} };
 
@@ -249,6 +269,159 @@ fn b64Decode(a: std.mem.Allocator, s: []const u8) Error![]u8 {
     const out = try a.alloc(u8, n);
     dec.decode(out, s) catch return error.InvalidParams;
     return out;
+}
+
+// ============================================================
+// 请求序列化 + 响应解析（驱动方——wukong 实例经 JSONL 驱动 haomao）
+// ============================================================
+
+pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
+    return switch (req) {
+        .hello => |h| std.json.Stringify.valueAlloc(a, .{
+            .type = "hello",
+            .protocol_version = h.protocol_version,
+        }, SO),
+        .ping => |p| std.json.Stringify.valueAlloc(a, .{ .type = "ping", .id = p.id }, SO),
+        .execute => |e| blk: {
+            // env 是 key→value 对象（非 EnvPair 数组），故手工组装后 Stringify
+            var obj: std.json.ObjectMap = .empty;
+            try obj.put(a, "type", .{ .string = "execute" });
+            try obj.put(a, "id", .{ .integer = @intCast(e.id) });
+            // std.json.Array 是 managed ArrayList（无 .empty，用 .init(a)）
+            var argv: std.json.Array = .init(a);
+            for (e.argv) |arg| try argv.append(.{ .string = arg });
+            try obj.put(a, "argv", .{ .array = argv });
+            if (e.cwd) |cwd| try obj.put(a, "cwd", .{ .string = cwd });
+            if (e.env.len > 0) {
+                var env: std.json.ObjectMap = .empty;
+                for (e.env) |p| try env.put(a, p.key, .{ .string = p.value });
+                try obj.put(a, "env", .{ .object = env });
+            }
+            if (e.stdin_data) |data| try obj.put(a, "stdin_data", .{ .string = data });
+            if (e.timeout_ms) |t| try obj.put(a, "timeout_ms", .{ .integer = t });
+            try obj.put(a, "grace_ms", .{ .integer = e.grace_ms });
+            // 包成 Value 走 jsonStringify（直接传裸 ObjectMap 会让 Stringify
+            // 序列化 HashMap 内部结构，见 Value.jsonStringify 的 .object 分支）
+            break :blk std.json.Stringify.valueAlloc(a, std.json.Value{ .object = obj }, SO);
+        },
+        .signal => |s| std.json.Stringify.valueAlloc(a, .{
+            // 请求侧信号名是裸枚举名（"TERM"），与 name() 的 "SIGTERM" 不同
+            .type = "signal",
+            .id = s.id,
+            .sig = @tagName(s.sig),
+        }, SO),
+        .shutdown => |s| std.json.Stringify.valueAlloc(a, .{ .type = "shutdown", .id = s.id }, SO),
+    };
+}
+
+pub fn parseResponse(a: std.mem.Allocator, line: []const u8) Error!Response {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.ParseError,
+    };
+    if (value != .object) return error.ParseError;
+    const obj = value.object;
+
+    const type_val = obj.get("type") orelse return error.InvalidParams;
+    if (type_val != .string) return error.InvalidParams;
+    const type_name = type_val.string;
+
+    if (std.mem.eql(u8, type_name, "hello_ok")) {
+        const sv = obj.get("server_version") orelse return error.InvalidParams;
+        if (sv != .string) return error.InvalidParams;
+        return .{ .hello_ok = .{
+            .protocol_version = try intField(obj.get("protocol_version") orelse return error.InvalidParams, u32),
+            .server_version = sv.string,
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "pong")) {
+        return .{ .pong = .{ .id = try reqId(obj) } };
+    }
+    if (std.mem.eql(u8, type_name, "started")) {
+        const pid_v = obj.get("pid") orelse return error.InvalidParams;
+        if (pid_v != .integer or pid_v.integer < 0) return error.InvalidParams;
+        return .{ .started = .{ .id = try reqId(obj), .pid = @intCast(pid_v.integer) } };
+    }
+    if (std.mem.eql(u8, type_name, "output")) {
+        const stream = obj.get("stream") orelse return error.InvalidParams;
+        if (stream != .string) return error.InvalidParams;
+        const data_v = obj.get("data") orelse return error.InvalidParams;
+        if (data_v != .string) return error.InvalidParams;
+        var data: []const u8 = data_v.string;
+        if (obj.get("encoding")) |enc| {
+            if (enc != .string or !std.mem.eql(u8, enc.string, "base64")) return error.InvalidParams;
+            data = try b64Decode(a, data_v.string);
+        }
+        return .{ .output = .{ .id = try reqId(obj), .stream = stream.string, .data = data } };
+    }
+    if (std.mem.eql(u8, type_name, "exited")) {
+        return .{ .exited = .{
+            .id = try reqId(obj),
+            .term = try parseTerm(obj),
+            .kill_reason = try parseKillReason(obj),
+            .duration_ms = try intField(obj.get("duration_ms") orelse return error.InvalidParams, u64),
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "signaled")) {
+        const sig_v = obj.get("sig") orelse return error.InvalidParams;
+        if (sig_v != .string) return error.InvalidParams;
+        // signaled 帧的信号名是 name() 产物（"SIGTERM"）；fromName 匹配裸枚举名
+        return .{ .signaled = .{ .id = try reqId(obj), .sig = sigFromName(sig_v.string) orelse return error.InvalidParams } };
+    }
+    if (std.mem.eql(u8, type_name, "shutdown_ack")) {
+        return .{ .shutdown_ack = .{ .id = try reqId(obj) } };
+    }
+    if (std.mem.eql(u8, type_name, "error")) {
+        const code = obj.get("code") orelse return error.InvalidParams;
+        if (code != .string) return error.InvalidParams;
+        const message = obj.get("message") orelse return error.InvalidParams;
+        if (message != .string) return error.InvalidParams;
+        const id: ?u64 = if (obj.get("id")) |v|
+            if (v == .null) null else try intField(v, u64)
+        else
+            null;
+        return .{ .@"error" = .{ .id = id, .code = code.string, .message = message.string } };
+    }
+    return error.UnknownMethod;
+}
+
+/// term 子对象 → TermInfo（kind/字段按 §8.1 事件表）。
+fn parseTerm(obj: std.json.ObjectMap) Error!TermInfo {
+    const t = obj.get("term") orelse return error.InvalidParams;
+    if (t != .object) return error.InvalidParams;
+    const to = t.object;
+    const kind = to.get("kind") orelse return error.InvalidParams;
+    if (kind != .string) return error.InvalidParams;
+    if (std.mem.eql(u8, kind.string, "exited")) {
+        return .{ .exited = try intField(to.get("code") orelse return error.InvalidParams, u32) };
+    }
+    if (std.mem.eql(u8, kind.string, "signaled")) {
+        const s = to.get("signal") orelse return error.InvalidParams;
+        if (s != .string) return error.InvalidParams;
+        return .{ .signaled = s.string };
+    }
+    if (std.mem.eql(u8, kind.string, "stopped")) return .stopped;
+    if (std.mem.eql(u8, kind.string, "unknown")) return .unknown;
+    return error.InvalidParams;
+}
+
+/// 信号名（带/不带 "SIG" 前缀）→ Sig；无法识别 → null。
+/// 兼容 signaled 帧的 name() 产物（"SIGTERM"）与 signal 请求的裸名（"TERM"）。
+fn sigFromName(s: []const u8) ?Sig {
+    if (std.mem.startsWith(u8, s, "SIG")) return Sig.fromName(s[3..]);
+    return Sig.fromName(s);
+}
+
+/// kill_reason（可选字符串，§8.2）；缺省/null → null。
+fn parseKillReason(obj: std.json.ObjectMap) Error!?KillReason {
+    const v = obj.get("kill_reason") orelse return null;
+    if (v == .null) return null;
+    if (v != .string) return error.InvalidParams;
+    if (std.mem.eql(u8, v.string, "timeout")) return .timeout;
+    if (std.mem.eql(u8, v.string, "driver")) return .driver;
+    if (std.mem.eql(u8, v.string, "driver_gone")) return .driver_gone;
+    if (std.mem.eql(u8, v.string, "resource_limit")) return .resource_limit;
+    return error.InvalidParams;
 }
 
 // ============================================================
@@ -486,4 +659,139 @@ test "termInfo：Term → TermInfo 映射" {
     try testing.expectEqualStrings("SIGKILL", t2.signaled);
     const t3 = termInfo(a, .{ .signal = @enumFromInt(33) }); // 未列信号 → SIG<n>
     try testing.expectEqualStrings("SIG33", t3.signaled);
+}
+
+test "requestLine：hello/ping/shutdown/signal" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const h = try requestLine(a, .{ .hello = .{ .protocol_version = 1 } });
+    try testing.expectEqualStrings("{\"type\":\"hello\",\"protocol_version\":1}", h);
+
+    const p = try requestLine(a, .{ .ping = .{ .id = 3 } });
+    try testing.expectEqualStrings("{\"type\":\"ping\",\"id\":3}", p);
+
+    const sd = try requestLine(a, .{ .shutdown = .{ .id = 4 } });
+    try testing.expectEqualStrings("{\"type\":\"shutdown\",\"id\":4}", sd);
+
+    // 请求侧信号名是裸枚举名（驱动方发 "TERM"），与 name() 的 "SIGTERM" 区分
+    const g = try requestLine(a, .{ .signal = .{ .id = 5, .sig = .TERM } });
+    try testing.expectEqualStrings("{\"type\":\"signal\",\"id\":5,\"sig\":\"TERM\"}", g);
+}
+
+test "requestLine：execute 全字段 → parse 往返" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const argv = [_][]const u8{ "/bin/bash", "-lc", "echo hi" };
+    const env = [_]EnvPair{.{ .key = "LANG", .value = "C" }};
+    const line = try requestLine(a, .{ .execute = .{
+        .id = 7,
+        .argv = &argv,
+        .cwd = "/src",
+        .env = &env,
+        .stdin_data = "hi",
+        .timeout_ms = 3000,
+        .grace_ms = 500,
+    } });
+    const back = try parse(a, line);
+    try testing.expect(back == .execute);
+    const e = back.execute;
+    try testing.expectEqual(@as(u64, 7), e.id);
+    try testing.expectEqual(@as(usize, 3), e.argv.len);
+    try testing.expectEqualStrings("/bin/bash", e.argv[0]);
+    try testing.expectEqualStrings("/src", e.cwd.?);
+    try testing.expectEqual(@as(usize, 1), e.env.len);
+    try testing.expectEqualStrings("LANG", e.env[0].key);
+    try testing.expectEqualStrings("hi", e.stdin_data.?);
+    try testing.expectEqual(@as(u32, 3000), e.timeout_ms.?);
+    try testing.expectEqual(@as(u32, 500), e.grace_ms);
+}
+
+test "requestLine：execute argv 含特殊字符转义往返" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cmd = "echo \"hi 你好\"\nprintf '\\x41'; true";
+    const argv = [_][]const u8{ "/bin/bash", "-lc", cmd };
+    const line = try requestLine(a, .{ .execute = .{ .id = 1, .argv = &argv } });
+    const back = try parse(a, line);
+    try testing.expectEqualStrings(cmd, back.execute.argv[2]);
+}
+
+test "parseResponse：hello_ok/pong/started/output/shutdown_ack/signaled 从序列化帧往返" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const h = try parseResponse(a, try helloOk(a));
+    try testing.expect(h == .hello_ok);
+    try testing.expectEqual(@as(u32, protocol_version), h.hello_ok.protocol_version);
+
+    const p = try parseResponse(a, try pong(a, 3));
+    try testing.expectEqual(@as(u64, 3), p.pong.id);
+
+    const st = try parseResponse(a, try started(a, 1, 1234));
+    try testing.expect(st == .started);
+    try testing.expectEqual(@as(usize, 1234), st.started.pid);
+
+    const o = try parseResponse(a, try output(a, 1, "stdout", "hi\n"));
+    try testing.expect(o == .output);
+    try testing.expectEqualStrings("stdout", o.output.stream);
+    try testing.expectEqualStrings("hi\n", o.output.data);
+
+    // 非法 UTF-8 → 整块 base64，解析须还原原始字节
+    const ob = try parseResponse(a, try output(a, 1, "stderr", "\xff\xfe"));
+    try testing.expectEqualSlices(u8, "\xff\xfe", ob.output.data);
+
+    const sa = try parseResponse(a, try shutdownAck(a, 9));
+    try testing.expectEqual(@as(u64, 9), sa.shutdown_ack.id);
+
+    const sg = try parseResponse(a, try signaled(a, 1, .TERM));
+    try testing.expect(sg == .signaled);
+    try testing.expectEqual(Sig.TERM, sg.signaled.sig);
+}
+
+test "parseResponse：exited 四种 term 形态 + kill_reason" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const e1 = try parseResponse(a, try exited(a, 1, .{ .exited = 0 }, null, 12));
+    try testing.expect(e1 == .exited);
+    try testing.expectEqual(@as(u32, 0), e1.exited.term.exited);
+    try testing.expect(e1.exited.kill_reason == null);
+    try testing.expectEqual(@as(u64, 12), e1.exited.duration_ms);
+
+    const e2 = try parseResponse(a, try exited(a, 1, .{ .signaled = "SIGKILL" }, .timeout, 99));
+    try testing.expectEqualStrings("SIGKILL", e2.exited.term.signaled);
+    try testing.expectEqual(KillReason.timeout, e2.exited.kill_reason.?);
+
+    const e3 = try parseResponse(a, try exited(a, 1, .stopped, null, 1));
+    try testing.expect(e3.exited.term == .stopped);
+    const e4 = try parseResponse(a, try exited(a, 1, .unknown, null, 1));
+    try testing.expect(e4.exited.term == .unknown);
+}
+
+test "parseResponse：error 帧（带/不带 id）+ 非法输入" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const e = try parseResponse(a, "{\"type\":\"error\",\"id\":3,\"code\":\"spawn_failed\",\"message\":\"boom\"}");
+    try testing.expect(e == .@"error");
+    try testing.expectEqual(@as(?u64, 3), e.@"error".id);
+    try testing.expectEqualStrings("spawn_failed", e.@"error".code);
+
+    const e2 = try parseResponse(a, "{\"type\":\"error\",\"code\":\"x\",\"message\":\"m\"}");
+    try testing.expectEqual(@as(?u64, null), e2.@"error".id);
+
+    try testing.expectError(error.ParseError, parseResponse(a, "{not json"));
+    try testing.expectError(error.ParseError, parseResponse(a, "[1,2]"));
+    try testing.expectError(error.UnknownMethod, parseResponse(a, "{\"type\":\"nope\"}"));
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"pong\"}"));
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"started\",\"id\":1,\"pid\":-1}"));
 }

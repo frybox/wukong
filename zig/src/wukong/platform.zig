@@ -95,6 +95,16 @@ pub fn selfExePath(a: std.mem.Allocator) anyerror![]u8 {
     return a.dupe(u8, buf[0..rc]);
 }
 
+/// 定位同目录兄弟可执行文件（实例进程用它定位 haomao，M2.5 ③）。
+/// 走 /proc/self/exe 真实路径而非 argv[0]：不依赖 PATH 与调用方 cwd。
+/// 非 Linux 由 selfExePath 统一打桩返回 NotSupported。
+pub fn siblingExePath(a: std.mem.Allocator, name: []const u8) anyerror![]u8 {
+    const self = try selfExePath(a);
+    defer a.free(self);
+    const dir = std.fs.path.dirname(self) orelse return error.InvalidArgument;
+    return std.fs.path.join(a, &.{ dir, name });
+}
+
 /// 新会话（setsid）：守护进程脱离控制终端与父进程进程组（§13.2 re-exec）。
 pub fn detachSession() anyerror!void {
     if (builtin.os.tag != .linux) return error.NotSupported;

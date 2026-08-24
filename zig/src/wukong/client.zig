@@ -16,7 +16,7 @@ const net = Io.net;
 pub const Command = union(enum) {
     info,
     kill_server,
-    task_spawn: []const u8, // 任务名（快照，生命周期由调用方保证）
+    task_spawn: struct { name: []const u8, cmd: ?[]const u8 },
     task_list,
     task_events: struct { task_id: u64, since: u64 },
     task_kill: u64, // task_id
@@ -112,7 +112,7 @@ fn dispatch(cmd: Command, fr: *net.Stream.Reader, fw: *net.Stream.Writer, gpa: s
     const req: ipc.Request = switch (cmd) {
         .info => .{ .info = .{ .id = 1 } },
         .kill_server => .{ .kill_server = .{ .id = 1 } },
-        .task_spawn => |name| .{ .task_spawn = .{ .id = 1, .name = name } },
+        .task_spawn => |t| .{ .task_spawn = .{ .id = 1, .name = t.name, .cmd = t.cmd } },
         .task_list => .{ .task_list = .{ .id = 1 } },
         .task_events => |t| .{ .task_events = .{ .id = 1, .task_id = t.task_id, .since = t.since } },
         .task_kill => |task_id| .{ .task_kill = .{ .id = 1, .task_id = task_id } },

@@ -25,7 +25,7 @@ pub const Request = union(enum) {
     hello: struct { protocol_version: u32 },
     info: struct { id: u64 },
     kill_server: struct { id: u64 },
-    task_spawn: struct { id: u64, name: []const u8 },
+    task_spawn: struct { id: u64, name: []const u8, cmd: ?[]const u8 },
     task_list: struct { id: u64 },
     task_events: struct { id: u64, task_id: u64, since: u64 },
     task_kill: struct { id: u64, task_id: u64 },
@@ -101,7 +101,12 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
         return .{ .kill_server = .{ .id = try reqId(obj) } };
     }
     if (std.mem.eql(u8, type_name, "task_spawn")) {
-        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name") } };
+        // cmd 可选：缺省/非法类型 → InvalidParams；缺省 → null（实例跑默认命令）
+        const cmd: ?[]const u8 = if (obj.get("cmd")) |v|
+            if (v != .string) return error.InvalidParams else v.string
+        else
+            null;
+        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd } };
     }
     if (std.mem.eql(u8, type_name, "task_list")) {
         return .{ .task_list = .{ .id = try reqId(obj) } };
@@ -266,7 +271,7 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         }, SO),
         .info => |i| std.json.Stringify.valueAlloc(a, .{ .type = "info", .id = i.id }, SO),
         .kill_server => |k| std.json.Stringify.valueAlloc(a, .{ .type = "kill_server", .id = k.id }, SO),
-        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name }, SO),
+        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd }, SO),
         .task_list => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_list", .id = t.id }, SO),
         .task_events => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_events", .id = t.id, .task_id = t.task_id, .since = t.since }, SO),
         .task_kill => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_kill", .id = t.id, .task_id = t.task_id }, SO),
@@ -402,6 +407,12 @@ test "parseRequest：task_spawn/list/events/kill + 缺字段报错" {
     try testing.expect(s == .task_spawn);
     try testing.expectEqual(@as(u64, 1), s.task_spawn.id);
     try testing.expectEqualStrings("demo", s.task_spawn.name);
+    try testing.expect(s.task_spawn.cmd == null); // cmd 缺省 → null
+
+    const s2 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":2,\"name\":\"demo\",\"cmd\":\"echo hi\"}");
+    try testing.expectEqualStrings("echo hi", s2.task_spawn.cmd.?);
+
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"cmd\":42}"));
 
     const l = try parseRequest(a, "{\"type\":\"task_list\",\"id\":2}");
     try testing.expect(l == .task_list);
@@ -427,9 +438,10 @@ test "requestLine/parseRequest 往返（task_*）" {
     const a = arena.allocator();
 
     const reqs = [_]Request{
-        .{ .task_spawn = .{ .id = 1, .name = "demo" } },
-        .{ .task_list = .{ .id = 2 } },
-        .{ .task_events = .{ .id = 3, .task_id = 9, .since = 4 } },
+        .{ .task_spawn = .{ .id = 1, .name = "demo", .cmd = null } },
+        .{ .task_spawn = .{ .id = 2, .name = "demo", .cmd = "echo hi" } },
+        .{ .task_list = .{ .id = 3 } },
+        .{ .task_events = .{ .id = 4, .task_id = 9, .since = 4 } },
         .{ .task_kill = .{ .id = 5, .task_id = 9 } },
     };
     for (reqs) |r| {

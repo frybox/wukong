@@ -188,9 +188,10 @@ fn acceptLoop(s: *State, server: *net.Server) void {
 
 /// 派生一个 agent 实例任务：socketpair 传上行 fd（子端清 CLOEXEC 随 spawn
 /// fork+exec 继承，见 spawnPosix：fork 后仅 dup2 stdio 与 prog_fileno，不关
-/// 其他 fd），daemon 端登记并起 uplink/reaper 两线程。返回已登记的 *Task；
-/// 任何失败路径回滚登记与 running_tasks，不留 stuck 任务阻塞 exit-empty。
-fn spawnTask(s: *State, name: []const u8) !*Task {
+/// 其他 fd），daemon 端登记并起 uplink/reaper 两线程。cmd 非空时透传给
+/// 实例（`--cmd=<shell>`，实例驱动 haomao 真实执行，M2.5 ③）。返回已登记的
+/// *Task；任何失败路径回滚登记与 running_tasks，不留 stuck 任务阻塞 exit-empty。
+fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8) !*Task {
     const task = try s.gpa.create(Task);
     errdefer s.gpa.destroy(task);
     task.* = .{
@@ -223,9 +224,17 @@ fn spawnTask(s: *State, name: []const u8) !*Task {
     const exe = try platform.selfExePath(a); // 直接落账在任务 arena
     const uplink_arg = try std.fmt.allocPrint(a, "--uplink-fd={d}", .{fds[1]});
     const task_arg = try std.fmt.allocPrint(a, "--task-id={d}", .{task.id});
+    const cmd_arg: ?[]const u8 = if (cmd) |c| try std.fmt.allocPrint(a, "--cmd={s}", .{c}) else null;
+    const has_cmd: usize = if (cmd_arg != null) 1 else 0;
+    const argv = try a.alloc([]const u8, 4 + has_cmd);
+    argv[0] = exe;
+    argv[1] = "--internal-instance";
+    argv[2] = uplink_arg;
+    argv[3] = task_arg;
+    if (cmd_arg) |ca| argv[4] = ca;
 
     const child = std.process.spawn(s.io, .{
-        .argv = &.{ exe, "--internal-instance", uplink_arg, task_arg },
+        .argv = argv,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
@@ -263,7 +272,7 @@ fn spawnTask(s: *State, name: []const u8) !*Task {
     };
     reaper_th.detach();
 
-    s.log.log("task {d} spawned name={s} pid={d}", .{ task.id, task.name, task.pid });
+    s.log.log("task {d} spawned name={s} cmd={s} pid={d}", .{ task.id, task.name, cmd orelse "", task.pid });
     return task;
 }
 
@@ -562,7 +571,7 @@ fn handleConn(s: *State, stream: net.Stream) void {
                 return; // 关连接
             },
             .task_spawn => |t| {
-                const task = spawnTask(s, t.name) catch |e| {
+                const task = spawnTask(s, t.name, t.cmd) catch |e| {
                     sendErr(&fw, a, t.id, "spawn_failed", @errorName(e));
                     continue;
                 };

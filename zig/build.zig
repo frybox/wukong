@@ -17,6 +17,13 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(haomao);
 
+    // haomao 协议层：wukong 模块经导入名访问（跨模块路径，见 §13.4 驱动层）
+    const protocol_mod = b.createModule(.{
+        .root_source_file = b.path("src/protocol.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const wukong = b.addExecutable(.{
         .name = "wukong",
         .root_module = b.createModule(.{
@@ -24,6 +31,9 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .strip = strip,
+            .imports = &.{
+                .{ .name = "haomao_protocol", .module = protocol_mod },
+            },
         }),
     });
     b.installArtifact(wukong);
