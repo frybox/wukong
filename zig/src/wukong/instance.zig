@@ -56,6 +56,10 @@ pub fn run(root: *const std.process.Init) u8 {
     const a = arena.allocator();
 
     const uplink_fd = parseUplinkFd(root.minimal.args, a) orelse return 2;
+    // M5 继承 fd 收敛：上行 fd 系 daemon 以非 CLOEXEC 传入（否则过不了 exec），
+    // 实例立即重设 CLOEXEC——自身照常用，但不再随 exec 泄入 haomao→bash→
+    // 命令整棵树（实例死亡 → 上行 EOF 即时到达，不依赖后代逐个退场）。
+    platform.setCloexec(uplink_fd) catch {};
     const task_id = parseTaskId(root.minimal.args, a); // 任务标签用（M2.5 ② 占位）
     const goal = parseGoal(root.minimal.args, a);
     const cmd = parseCmd(root.minimal.args, a);

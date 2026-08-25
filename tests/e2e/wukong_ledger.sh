@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# wukong M5 会话台账持久化：ledger.jsonl 追加落账 + daemon 重启后恢复回放。
+# 覆盖：默认会话元数据落账；任务事件写穿；kill-server 后文件仍在；重启后
+# session list / attach 回放事件齐全且 seq 不重复不重置；重启后新事件续号。
+# 用法: bash wukong_ledger.sh [wukong 路径]
+set -u
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+W="${1:-$REPO/zig/zig-out/bin/wukong}"
+RT_DIR="${XDG_RUNTIME_DIR:-/tmp/wukong-$(id -u)}"
+LEDGER="$RT_DIR/ledger.jsonl"
+WORK=/tmp/wukong_m5_ledger
+rm -rf "$WORK"; mkdir -p "$WORK"
+PASS=0; FAIL=0
+ok()  { PASS=$((PASS+1)); echo "  ok    $1"; }
+bad() { FAIL=$((FAIL+1)); echo "  FAIL  $1"; }
+check() { # check <desc> <needle> <haystack>
+  if [[ "$3" == *"$2"* ]]; then ok "$1"; else bad "$1  (want '$2', got: [$3])"; fi
+}
+# 等待 task 进入 exited（task list 第 7 列 "exited=y"，上限 5s）。
+wait_task_done() {
+  local id="$1"
+  for _ in $(seq 1 50); do
+    if $W task list 2>/dev/null | awk -F'\t' -v id="$id" '$1==id && $7=="exited=y" {f=1} END{exit !f}'; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+# 取会话 1 的事件数（session list 第 4 列 events=N）。
+sess_events() { $W session list 2>/dev/null | awk -F'\t' '$1==1 { sub(/^events=/,"",$4); print $4 }'; }
+# 取会话 1 的任务数（session list 第 3 列 tasks=N；跨重启恢复即验证任务 id 水位）。
+sess_tasks() { $W session list 2>/dev/null | awk -F'\t' '$1==1 { sub(/^tasks=/,"",$3); print $3 }'; }
+
+echo "== 0. 清场：kill 残留 daemon + 删旧台账 =="
+$W kill-server > /dev/null 2>&1
+sleep 1
+rm -f "$LEDGER"
+check "0a 旧台账已删" "gone" "$( [ -e "$LEDGER" ] && echo exists || echo gone )"
+$W info > "$WORK/info0.txt" 2>&1
+check "0b info 拉起 daemon" "pid=" "$(cat "$WORK/info0.txt")"
+check "0c 台账文件已创建" "exists" "$( [ -e "$LEDGER" ] && echo exists || echo missing )"
+
+echo "== 1. 默认会话元数据落账 =="
+SL0=$($W session list 2>/dev/null)
+check "1a 默认会话在列表" "1	default" "$SL0"
+check "1b 初始事件数 0" "events=0" "$SL0"
+check "1c 台账含 session 行" "type\":\"session" "$(cat "$LEDGER")"
+
+echo "== 2. 任务事件写穿台账 =="
+$W task spawn led-a --cmd 'echo ledger-hello-42' > "$WORK/leda.txt" 2>&1
+A_ID=$(sed -n 's/.*task_spawned id=\([0-9]*\).*/\1/p' "$WORK/leda.txt")
+check "2a 任务 led-a 派生" "task_spawned id=" "$(cat "$WORK/leda.txt")"
+wait_task_done "$A_ID"
+check "2b 任务 led-a 完成" "exited=y" "$($W task list 2>/dev/null | awk -F'\t' -v id="$A_ID" '$1==id {print $7}')"
+$W task events "$A_ID" > "$WORK/leda_ev.txt" 2>&1
+check "2c 任务事件含输出" "ledger-hello-42" "$(cat "$WORK/leda_ev.txt")"
+EA=$(sess_events)
+if [[ "$EA" =~ ^[0-9]+$ ]] && [ "$EA" -ge 4 ]; then
+  ok "2d 会话事件数已增长（$EA ≥ 4）"
+else
+  bad "2d 会话事件数异常（$EA）"
+fi
+check "2e 台账含 event 行" "type\":\"event" "$(cat "$LEDGER")"
+
+echo "== 3. kill-server 后台账文件仍在，重启可恢复 =="
+$W kill-server > /dev/null 2>&1
+sleep 1
+check "3a 台账文件非空" "nonempty" "$( [ -s "$LEDGER" ] && echo nonempty || echo empty )"
+$W info > "$WORK/info1.txt" 2>&1
+check "3b 重启拉起 daemon" "pid=" "$(cat "$WORK/info1.txt")"
+SL1=$($W session list 2>/dev/null)
+check "3c 重启后默认会话仍在" "1	default" "$SL1"
+EB=$(sess_events)
+if [[ "$EB" =~ ^[0-9]+$ ]] && [ "$EB" -eq "$EA" ]; then
+  ok "3d 重启后事件数与重启前一致（$EB = $EA）"
+else
+  bad "3d 事件数不一致（重启前 $EA → 重启后 $EB）"
+fi
+( sleep 2; echo q ) | $W attach 1 --since 0 > "$WORK/att1.txt" 2>&1
+check "3e 重启后 attach 回放旧事件" "ledger-hello-42" "$(cat "$WORK/att1.txt")"
+check "3f attach 正常分离" "detached session=1" "$(cat "$WORK/att1.txt")"
+check "3g 重启后任务数恢复（tasks=1）" "tasks=1" "$SL1"
+
+echo "== 4. 重启后新事件续号，seq 全程唯一 =="
+$W task spawn led-b --cmd 'echo ledger-hello-43' > "$WORK/ledb.txt" 2>&1
+B_ID=$(sed -n 's/.*task_spawned id=\([0-9]*\).*/\1/p' "$WORK/ledb.txt")
+wait_task_done "$B_ID"
+check "4a 任务 led-b 完成" "exited=y" "$($W task list 2>/dev/null | awk -F'\t' -v id="$B_ID" '$1==id {print $7}')"
+EC=$(sess_events)
+if [[ "$EC" =~ ^[0-9]+$ ]] && [ "$EC" -gt "$EB" ]; then
+  ok "4b 重启后事件续号（$EB → $EC）"
+else
+  bad "4b 重启后事件数未增长（$EB → $EC）"
+fi
+( sleep 2; echo q ) | $W attach 1 --since 0 > "$WORK/att2.txt" 2>&1
+check "4c 回放含两次重启前的旧事件" "ledger-hello-42" "$(cat "$WORK/att2.txt")"
+check "4d 回放含重启后的新事件" "ledger-hello-43" "$(cat "$WORK/att2.txt")"
+grep '^#' "$WORK/att2.txt" | sed -n 's/^#\([0-9]*\) .*/\1/p' | sort -n | uniq -d > "$WORK/dup.txt"
+check "4e 回放 seq 无重复" "0" "$(wc -l < "$WORK/dup.txt")"
+
+echo "== 5. 再重启一次，跨重启累计回放完整 =="
+$W kill-server > /dev/null 2>&1
+sleep 1
+$W info > "$WORK/info2.txt" 2>&1
+check "5a 二次重启拉起 daemon" "pid=" "$(cat "$WORK/info2.txt")"
+ED=$(sess_events)
+if [[ "$ED" =~ ^[0-9]+$ ]] && [ "$ED" -eq "$EC" ]; then
+  ok "5b 二次重启事件数保持（$ED = $EC）"
+else
+  bad "5b 二次重启事件数异常（期望 $EC，实得 $ED）"
+fi
+( sleep 2; echo q ) | $W attach 1 --since 0 > "$WORK/att3.txt" 2>&1
+check "5c 跨重启累计回放含 42 与 43" "ledger-hello-42" "$(cat "$WORK/att3.txt")"
+check "5d 跨重启累计回放含新任务事件" "ledger-hello-43" "$(cat "$WORK/att3.txt")"
+SL3=$($W session list 2>/dev/null)
+check "5e 二次重启后任务数恢复（tasks=2，任务 id 跨重启不复用）" "tasks=2" "$SL3"
+
+$W kill-server > /dev/null 2>&1
+echo ""
+echo "== 汇总：PASS=$PASS FAIL=$FAIL =="
+exit $(( FAIL > 0 ? 1 : 0 ))

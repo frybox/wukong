@@ -53,6 +53,8 @@ run_suite "e2e haomao pty"   bash "$REPO/tests/e2e/haomao_pty.sh" "$REPO/zig/zig
 run_suite "e2e tui (FR-3)"   bash "$REPO/tests/e2e/wukong_tui.sh" "$W"
 run_suite "e2e i18n (FR-2.5)" bash "$REPO/tests/e2e/wukong_i18n.sh" "$W"
 run_suite "e2e sandbox (FR-7)" bash "$REPO/tests/e2e/wukong_sandbox.sh" "$W"
+run_suite "e2e ledger (M5)"    bash "$REPO/tests/e2e/wukong_ledger.sh" "$W"
+run_suite "e2e fd (M5)"        bash "$REPO/tests/e2e/wukong_fd.sh" "$W"
 run_suite "crash 注入"       bash "$REPO/tests/crash/wukong_crash.sh" "$W"
 # bench 自建 ReleaseFast 前缀树（zig-out-bench，不动 Debug 产物），不接二进制路径。
 run_suite "bench (NFR-1)"    bash "$REPO/tests/bench/wukong_bench.sh"

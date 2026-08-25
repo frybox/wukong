@@ -142,6 +142,8 @@ const Session = struct {
     next_seq: u64 = 1,
     /// 本会话累计派生任务数（spawnTask 登记后 +1）。
     task_count: u64 = 0,
+    /// 台账恢复用：最后一个事件所属任务 id（loadLedger 统计去重任务数用）。
+    last_task_id: u64 = 0,
 
     const SessionEvent = struct {
         seq: u64,
@@ -191,6 +193,11 @@ const State = struct {
     last_empty_at: ?Io.Timestamp = null,
     /// 本地脑托管状态（FR-2，M1c）：daemon 直接 fork 的 llama-server 监管。
     brain: Brain = .{},
+    /// 会话台账持久化（M5）：ledger.jsonl 追加写 fd 与路径。事件落账即追加
+    /// 一行（写穿）；daemon 重启时 loadLedger 恢复会话与事件供回放。fd=-1 →
+    /// 持久化不可用（打不开文件），daemon 照常跑、仅不落盘。
+    ledger_path: []u8 = "",
+    ledger_fd: i32 = -1,
 };
 
 /// 本地脑托管状态（FR-2，M1c）。pid 语义：>0 = daemon 派生（监督：崩溃重启 /
@@ -318,13 +325,18 @@ pub fn run(root: *const std.process.Init) u8 {
     };
     state.started_at = Io.Timestamp.now(io, .awake);
     g_state = &state;
-    // 默认会话（id=1）：task_spawn 未显式指定会话时归此（§13.3）。
-    // daemon 生命周期内常驻；创建失败为致命路径（后续所有 spawn 都要用）。
-    _ = createSession(&state, "default") catch {
-        log.log("create default session failed", .{});
-        platform.closeFd(listener);
-        return 3;
-    };
+    // 会话台账持久化（M5）：打开 ledger.jsonl 追加 fd + 恢复既有会话/事件。
+    // 持久化失败降级（不落盘，daemon 照常跑）；默认会话缺失仍为致命路径
+    // （后续所有 spawn 都要用）。
+    initLedger(&state);
+    if (findSession(&state, 1) == null) {
+        const def = createSessionAlloc(&state, 1, "default") catch {
+            log.log("create default session failed", .{});
+            platform.closeFd(listener);
+            return 3;
+        };
+        persistSessionMeta(&state, def);
+    }
     // SIGTERM（kill -TERM daemon）：置 shutdown → 事件循环走 destroy-all
     // 有界排干后退出（M2.5 ⑤）。先赋 g_state 再装 handler，封死信号早到窗口。
     if (builtin.os.tag != .windows) {
@@ -963,6 +975,7 @@ fn consumeTaskLines(s: *State, t: *Task) bool {
 }
 
 /// 抄一条事件入任务台账与会话台账（双写；原始行抄入各自 arena）。
+/// 会话台账同时写穿持久化文件（M5）：daemon 重启后回放/attach 仍可用。
 fn appendLedger(s: *State, t: *Task, line: []const u8) void {
     const a = t.ledger_arena.allocator();
     const raw = a.dupe(u8, line) catch return;
@@ -974,6 +987,138 @@ fn appendLedger(s: *State, t: *Task, line: []const u8) void {
     const sseq = t.session.next_seq;
     t.session.ledger.append(s.gpa, .{ .seq = sseq, .task_id = t.id, .raw = sraw }) catch return;
     t.session.next_seq = sseq + 1;
+    persistSessionEvent(s, t.session, sseq, t.id, sraw);
+}
+
+// ============================================================
+// 会话台账持久化（M5）：ledger.jsonl 追加写 + 启动恢复
+// ============================================================
+
+const ledger_max_bytes: usize = 256 * 1024 * 1024; // 恢复上限（防御失控增长）
+
+/// 会话元数据行：{"type":"session","id":N,"name":"..."}
+const LedgerMeta = struct {
+    type: []const u8,
+    id: u64,
+    name: []const u8,
+};
+
+/// 会话事件行：{"type":"event","session":S,"seq":N,"task":T,"event":<原始事件 JSON>}
+/// event 字段为内嵌 JSON 字符串（原始事件行，本身即 JSON 对象）。
+const LedgerEvent = struct {
+    type: []const u8,
+    session: u64,
+    seq: u64,
+    task: u64,
+    event: []const u8,
+};
+
+/// 全局状态行：{"type":"state","next_task_id":N}
+/// 任务 id 是 daemon 全局单调分配、重启会归 1 复用——把水位持久化进台账，
+/// 重启后任务 id 跨重启不复用（会话 task_count 去重计数随之精确）。
+const LedgerState = struct {
+    type: []const u8,
+    next_task_id: u64,
+};
+
+/// 追加一行到 ledger 文件（O_APPEND 单次 write，行原子）。fd=-1 → 跳过。
+fn writeLedgerLine(s: *State, line: []const u8) void {
+    if (s.ledger_fd < 0) return;
+    platform.writeAll(s.ledger_fd, line);
+    platform.writeAll(s.ledger_fd, "\n");
+}
+
+fn persistSessionMeta(s: *State, sess: *Session) void {
+    if (s.ledger_fd < 0) return;
+    const line = std.json.Stringify.valueAlloc(
+        s.gpa,
+        LedgerMeta{ .type = "session", .id = sess.id, .name = sess.name },
+        .{},
+    ) catch return;
+    defer s.gpa.free(line);
+    writeLedgerLine(s, line);
+}
+
+fn persistSessionEvent(s: *State, sess: *Session, seq: u64, task_id: u64, raw: []const u8) void {
+    if (s.ledger_fd < 0) return;
+    const line = std.json.Stringify.valueAlloc(
+        s.gpa,
+        LedgerEvent{ .type = "event", .session = sess.id, .seq = seq, .task = task_id, .event = raw },
+        .{},
+    ) catch return;
+    defer s.gpa.free(line);
+    writeLedgerLine(s, line);
+}
+
+/// 落全局任务 id 水位行（M5）：init 与每次分配新任务 id 后调用，重启恢复用。
+fn persistState(s: *State) void {
+    if (s.ledger_fd < 0) return;
+    const line = std.json.Stringify.valueAlloc(
+        s.gpa,
+        LedgerState{ .type = "state", .next_task_id = s.next_task_id },
+        .{},
+    ) catch return;
+    defer s.gpa.free(line);
+    writeLedgerLine(s, line);
+}
+
+/// 从 ledger 文件恢复会话与事件（启动时调用一次）。逐行防御：坏行跳过
+/// （崩溃中断写的半行/损坏行不阻塞恢复）。事件 seq 恢复后接续，attach 的
+/// --since 游标与回放语义跨重启保持一致。
+fn loadLedger(s: *State) void {
+    if (s.ledger_path.len == 0) return;
+    const data = platform.readFileAlloc(s.gpa, s.ledger_path, ledger_max_bytes) catch return;
+    defer s.gpa.free(data);
+    var it = std.mem.splitScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const v = std.json.parseFromSliceLeaky(std.json.Value, s.gpa, line, .{}) catch continue;
+        const obj = v.object;
+        const t = obj.get("type") orelse continue;
+        if (t != .string) continue;
+        if (std.mem.eql(u8, t.string, "session")) {
+            const id_v = obj.get("id") orelse continue;
+            const name_v = obj.get("name") orelse continue;
+            if (id_v != .integer or name_v != .string) continue;
+            const id: u64 = @intCast(id_v.integer);
+            if (findSession(s, id) == null) {
+                _ = createSessionAlloc(s, id, name_v.string) catch continue;
+            }
+        } else if (std.mem.eql(u8, t.string, "state")) {
+            const nt_v = obj.get("next_task_id") orelse continue;
+            if (nt_v != .integer) continue;
+            const nt: u64 = @intCast(nt_v.integer);
+            if (nt > s.next_task_id) s.next_task_id = nt;
+        } else if (std.mem.eql(u8, t.string, "event")) {
+            const sid_v = obj.get("session") orelse continue;
+            const seq_v = obj.get("seq") orelse continue;
+            const task_v = obj.get("task") orelse continue;
+            const ev_v = obj.get("event") orelse continue;
+            if (sid_v != .integer or seq_v != .integer or task_v != .integer or ev_v != .string) continue;
+            const sid: u64 = @intCast(sid_v.integer);
+            const seq: u64 = @intCast(seq_v.integer);
+            const task_id: u64 = @intCast(task_v.integer);
+            const sess = findSession(s, sid) orelse continue;
+            const a = sess.ledger_arena.allocator();
+            const raw = a.dupe(u8, ev_v.string) catch break;
+            sess.ledger.append(s.gpa, .{ .seq = seq, .task_id = task_id, .raw = raw }) catch break;
+            if (seq >= sess.next_seq) sess.next_seq = seq + 1;
+            // 任务数恢复：按事件序列中去重任务 id 近似（跨重启 id 复用，仅计数）。
+            if (task_id > 0 and task_id != sess.last_task_id) {
+                sess.task_count += 1;
+                sess.last_task_id = task_id;
+            }
+        }
+    }
+}
+
+/// 台账初始化：算路径 + 打开追加 fd + 恢复既有会话/事件。持久化不可用 →
+/// 静默降级（ledger_path 空 / fd=-1），不阻塞 daemon 启动。
+fn initLedger(s: *State) void {
+    s.ledger_path = std.fs.path.join(s.gpa, &.{ s.paths.dir, "ledger.jsonl" }) catch return;
+    s.ledger_fd = platform.openAppend(s.ledger_path) catch -1;
+    loadLedger(s);
+    persistState(s); // 恢复后落当前水位，文件始终反映最新 next_task_id
 }
 
 fn markDrained(s: *State, t: *Task) void {
@@ -1051,6 +1196,7 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
         .ledger = .empty,
     };
     s.next_task_id += 1;
+    persistState(s); // 水位落台账：任务 id 跨重启单调不复用
     errdefer task.ledger_arena.deinit();
     const a = task.ledger_arena.allocator();
     task.name = try a.dupe(u8, name);
@@ -1385,16 +1531,24 @@ fn brainStep(s: *State) void {
 // ============================================================
 
 /// 创建并登记一个会话（id 由 next_session_id 分配；name 抄入会话 arena）。
+/// 同时把会话元数据追加进持久化台账（M5），使重启后 session 列表可恢复。
 fn createSession(s: *State, name: []const u8) !*Session {
+    const session = try createSessionAlloc(s, s.next_session_id, name);
+    persistSessionMeta(s, session);
+    return session;
+}
+
+/// 按显式 id 创建会话（启动台账恢复用）。不写台账——恢复的行本就来自文件。
+fn createSessionAlloc(s: *State, id: u64, name: []const u8) !*Session {
     const session = try s.gpa.create(Session);
     errdefer s.gpa.destroy(session);
     session.* = .{
-        .id = s.next_session_id,
+        .id = id,
         .name = undefined,
         .ledger_arena = .init(s.gpa),
         .ledger = .empty,
     };
-    s.next_session_id += 1;
+    if (id >= s.next_session_id) s.next_session_id = id + 1;
     errdefer session.ledger_arena.deinit();
     const a = session.ledger_arena.allocator();
     session.name = try a.dupe(u8, name);

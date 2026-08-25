@@ -86,6 +86,43 @@ pub fn unlinkPath(path: []const u8) void {
     _ = std.os.linux.unlink(z);
 }
 
+/// 整读文件（会话台账启动恢复用，M5）。上限 max 防御；不存在 → FileNotFound。
+/// 原始 syscall 实现（与 openAppend/readPortFile 同风格，避开 std.Io 打点）。
+pub fn readFileAlloc(a: std.mem.Allocator, path: []const u8, max: usize) ![]u8 {
+    if (builtin.os.tag != .linux) return error.NotSupported;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const z = withZ(&pb, path) orelse return error.NameTooLong;
+    const raw = std.os.linux.openat(
+        std.os.linux.AT.FDCWD,
+        z,
+        .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+        0,
+    );
+    const fd: i32 = switch (std.os.linux.errno(raw)) {
+        .SUCCESS => @intCast(raw),
+        else => |e| return errnoErr(e),
+    };
+    defer closeFd(fd);
+    var out = try a.alloc(u8, @min(4096, max));
+    var total: usize = 0;
+    while (true) {
+        if (total == out.len) {
+            if (out.len == max) return error.StreamTooLong;
+            out = try a.realloc(out, @min(out.len * 2, max));
+        }
+        const rc = std.os.linux.read(fd, out.ptr + total, out.len - total);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) break; // EOF
+                total += rc;
+            },
+            .INTR => continue,
+            else => |e| return errnoErr(e),
+        }
+    }
+    return a.realloc(out, total);
+}
+
 /// 文件是否存在（access F_OK）。本地脑端口文件校验锁定用（FR-2）。
 pub fn fileExists(path: []const u8) bool {
     if (builtin.os.tag != .linux) return false;
@@ -284,6 +321,18 @@ pub fn socketpair(fds: *[2]i32) anyerror!void {
 pub fn clearCloexec(fd: i32) anyerror!void {
     if (builtin.os.tag != .linux) return error.NotSupported;
     const rc = std.os.linux.fcntl(fd, std.os.linux.F.SETFD, 0);
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => {},
+        else => |e| return errnoErr(e),
+    }
+}
+
+/// 重设 fd 的 CLOEXEC（M5 继承 fd 收敛）：实例拿到上行 fd 后立即重设，
+/// 使该 fd 不再随 exec 泄漏给 haomao→bash→命令整棵树（守护 EOF 判定：
+/// 实例死亡即上行 EOF，不依赖后代进程逐个退场）。
+pub fn setCloexec(fd: i32) anyerror!void {
+    if (builtin.os.tag != .linux) return error.NotSupported;
+    const rc = std.os.linux.fcntl(fd, std.os.linux.F.SETFD, 1);
     switch (std.os.linux.errno(rc)) {
         .SUCCESS => {},
         else => |e| return errnoErr(e),

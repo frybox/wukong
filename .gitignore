@@ -14,3 +14,4 @@ zig-out-bench-strip/
 zig-pkg/
 dist/
 .zig-gate-*.log
+.scratch-tui/
