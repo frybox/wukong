@@ -55,11 +55,18 @@ pub const Request = union(enum) {
     /// 本地脑托管（FR-2）：spawn / 收养校验 / 动态端口学习（daemon 侧监管）。
     /// bin 缺省 → wukong-brain-mock（兄弟可执行）；port 缺省 → 动态端口学习；
     /// crash_after 仅 mock 透传（崩溃重启验证）。
+    /// real=true（真实 llama-server 后端，FR-2 扩展）：bin 为 llama-server 可执行，
+    /// model 为 GGUF 模型路径（必需），n_ctx 为上下文长度（0 → daemon 缺省）；
+    /// 真实后端须显式固定端口（llama-server 无 --port-file，daemon 按固定端口
+    /// 健康探测），crash_after 不适用（真实后端无崩溃注入概念）。
     brain_serve: struct {
         id: u64,
         bin: ?[]const u8 = null,
         port: ?u16 = null,
         crash_after: ?u64 = null,
+        real: bool = false,
+        model: ?[]const u8 = null,
+        n_ctx: u64 = 0,
     },
     /// 本地脑状态查询（FR-2）：want_running / url / pid / healthy / restarts。
     brain_status: struct { id: u64 },
@@ -130,6 +137,8 @@ pub const BrainStatusOk = struct {
     pid: i64,
     healthy: bool,
     restarts: u64,
+    /// 托管模型标识（真实后端 → GGUF 路径；mock → null）。
+    model: ?[]const u8 = null,
 };
 
 /// 模型目录条目（model_list_ok 元素；params 为参数量显示串如 "0.6B"）。
@@ -321,7 +330,21 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
             if (v == .null) null else try intField(v, u64)
         else
             null;
-        return .{ .brain_serve = .{ .id = try reqId(obj), .bin = bin, .port = port, .crash_after = crash_after } };
+        // real/model/n_ctx 可选（真实 llama-server 后端：real=true 时 model 必需、
+        // n_ctx 缺省 0 → daemon 缺省上下文）
+        const real: bool = if (obj.get("real")) |v|
+            if (v == .bool) v.bool else return error.InvalidParams
+        else
+            false;
+        const model: ?[]const u8 = if (obj.get("model")) |v|
+            if (v == .null) null else if (v != .string) return error.InvalidParams else v.string
+        else
+            null;
+        const n_ctx: u64 = if (obj.get("n_ctx")) |v|
+            try intField(v, u64)
+        else
+            0;
+        return .{ .brain_serve = .{ .id = try reqId(obj), .bin = bin, .port = port, .crash_after = crash_after, .real = real, .model = model, .n_ctx = n_ctx } };
     }
     if (std.mem.eql(u8, type_name, "brain_status")) {
         return .{ .brain_status = .{ .id = try reqId(obj) } };
@@ -526,6 +549,11 @@ pub fn parseResponse(a: std.mem.Allocator, line: []const u8) Error!Response {
             .pid = try pidField(obj),
             .healthy = try boolField(obj, "healthy"),
             .restarts = try intField(obj.get("restarts") orelse return error.InvalidParams, u64),
+            // model 可选（真实后端 → GGUF 路径；mock → null）
+            .model = if (obj.get("model")) |v|
+                if (v == .null) null else if (v != .string) return error.InvalidParams else v.string
+            else
+                null,
         } };
     }
     if (std.mem.eql(u8, type_name, "model_list_ok")) {
@@ -610,7 +638,7 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         .session_create => |s| std.json.Stringify.valueAlloc(a, .{ .type = "session_create", .id = s.id, .name = s.name }, SO),
         .attach => |t| std.json.Stringify.valueAlloc(a, .{ .type = "attach", .id = t.id, .session_id = t.session_id, .since = t.since }, SO),
         .detach => |d| std.json.Stringify.valueAlloc(a, .{ .type = "detach", .id = d.id }, SO),
-        .brain_serve => |b| std.json.Stringify.valueAlloc(a, .{ .type = "brain_serve", .id = b.id, .bin = b.bin, .port = b.port, .crash_after = b.crash_after }, SO),
+        .brain_serve => |b| std.json.Stringify.valueAlloc(a, .{ .type = "brain_serve", .id = b.id, .bin = b.bin, .port = b.port, .crash_after = b.crash_after, .real = b.real, .model = b.model, .n_ctx = b.n_ctx }, SO),
         .brain_status => |s| std.json.Stringify.valueAlloc(a, .{ .type = "brain_status", .id = s.id }, SO),
         .model_list => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_list", .id = m.id }, SO),
         .model_recommend => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_recommend", .id = m.id }, SO),
@@ -642,7 +670,7 @@ pub fn responseLine(a: std.mem.Allocator, resp: Response) ![]u8 {
         .attach_ok => |s| std.json.Stringify.valueAlloc(a, .{ .type = "attach_ok", .id = s.id, .session_id = s.session_id }, SO),
         .detach_ok => |s| std.json.Stringify.valueAlloc(a, .{ .type = "detach_ok", .id = s.id, .session_id = s.session_id }, SO),
         .brain_serve_ok => |b| std.json.Stringify.valueAlloc(a, .{ .type = "brain_serve_ok", .id = b.id, .url = b.url, .pid = b.pid, .healthy = b.healthy, .restarts = b.restarts }, SO),
-        .brain_status_ok => |b| std.json.Stringify.valueAlloc(a, .{ .type = "brain_status_ok", .id = b.id, .want_running = b.want_running, .url = b.url, .pid = b.pid, .healthy = b.healthy, .restarts = b.restarts }, SO),
+        .brain_status_ok => |b| std.json.Stringify.valueAlloc(a, .{ .type = "brain_status_ok", .id = b.id, .want_running = b.want_running, .url = b.url, .pid = b.pid, .healthy = b.healthy, .restarts = b.restarts, .model = b.model }, SO),
         .model_list_ok => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_list_ok", .id = m.id, .models = m.models }, SO),
         .model_recommend_ok => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_recommend_ok", .id = m.id, .tier = m.tier, .tier_display = m.tier_display, .ram_mb = m.ram_mb, .vram_mb = m.vram_mb, .model = m.model, .quant = m.quant, .size_mb = m.size_mb, .reason = m.reason }, SO),
         .replay_done => |s| std.json.Stringify.valueAlloc(a, .{ .type = "replay_done", .id = s.id, .session_id = s.session_id }, SO),
@@ -924,9 +952,24 @@ test "parseRequest：brain_serve/brain_status" {
     try testing.expect(s3.brain_serve.port == null);
     try testing.expect(s3.brain_serve.crash_after == null);
 
+    // 真实 llama-server 后端（FR-2 扩展）：real/model/n_ctx 透传
+    const s4 = try parseRequest(a, "{\"type\":\"brain_serve\",\"id\":4,\"bin\":\"/opt/llama-server\",\"port\":18100,\"real\":true,\"model\":\"/m/tiny.gguf\",\"n_ctx\":2048}");
+    try testing.expect(s4.brain_serve.real);
+    try testing.expectEqualStrings("/opt/llama-server", s4.brain_serve.bin.?);
+    try testing.expectEqualStrings("/m/tiny.gguf", s4.brain_serve.model.?);
+    try testing.expectEqual(@as(u64, 2048), s4.brain_serve.n_ctx);
+    try testing.expectEqual(@as(?u16, 18100), s4.brain_serve.port);
+
+    // 缺省：real=false / model=null / n_ctx=0
+    try testing.expect(!s3.brain_serve.real);
+    try testing.expect(s3.brain_serve.model == null);
+    try testing.expectEqual(@as(u64, 0), s3.brain_serve.n_ctx);
+
     // 类型错误 → InvalidParams
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"brain_serve\",\"id\":3,\"bin\":42}"));
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"brain_serve\",\"id\":3,\"port\":-1}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"brain_serve\",\"id\":3,\"real\":1}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"brain_serve\",\"id\":3,\"n_ctx\":-1}"));
 
     const st = try parseRequest(a, "{\"type\":\"brain_status\",\"id\":4}");
     try testing.expect(st == .brain_status);
@@ -966,10 +1009,18 @@ test "parseResponse：brain_serve_ok/brain_status_ok" {
     try testing.expect(!st.brain_status_ok.want_running);
     try testing.expect(st.brain_status_ok.url == null);
     try testing.expectEqual(@as(i64, -1), st.brain_status_ok.pid);
+    try testing.expect(st.brain_status_ok.model == null); // mock 无模型
+
+    // 真实后端：model 携带 GGUF 路径
+    const st2 = try parseResponse(a, "{\"type\":\"brain_status_ok\",\"id\":3,\"want_running\":true,\"url\":\"http://127.0.0.1:18100/v1\",\"pid\":7,\"healthy\":true,\"restarts\":0,\"model\":\"/m/tiny.gguf\"}");
+    try testing.expect(st2.brain_status_ok.want_running);
+    try testing.expectEqualStrings("/m/tiny.gguf", st2.brain_status_ok.model.?);
+    try testing.expectEqualStrings("http://127.0.0.1:18100/v1", st2.brain_status_ok.url.?);
 
     // 缺失必需字段 → InvalidParams
     try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"brain_serve_ok\",\"id\":1,\"url\":\"x\",\"pid\":1,\"healthy\":true}"));
     try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"brain_status_ok\",\"id\":2,\"want_running\":false,\"pid\":0,\"healthy\":false}"));
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"brain_status_ok\",\"id\":2,\"want_running\":false,\"pid\":0,\"healthy\":false,\"model\":42}"));
 }
 
 test "parseResponse：model_list_ok/model_recommend_ok" {

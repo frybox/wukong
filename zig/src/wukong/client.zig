@@ -30,7 +30,7 @@ pub const Command = union(enum) {
     attach: struct { session: ?[]const u8, since: u64 },
     // TUI（FR-3）：与 attach 同协议（attach 帧 + 事件流），展示走 vaxis 全屏。
     tui: struct { session: ?[]const u8, since: u64 },
-    model_serve: struct { bin: ?[]const u8, port: ?u16, crash_after: ?u64 },
+    model_serve: struct { bin: ?[]const u8, port: ?u16, crash_after: ?u64, real: bool = false, model: ?[]const u8 = null, n_ctx: u64 = 0 },
     model_status,
     model_list,
     model_recommend,
@@ -175,7 +175,7 @@ fn dispatch(
             };
             break :blk .{ .attach = .{ .id = 1, .session_id = sid, .since = t.since } };
         },
-        .model_serve => |m| .{ .brain_serve = .{ .id = 1, .bin = m.bin, .port = m.port, .crash_after = m.crash_after } },
+        .model_serve => |m| .{ .brain_serve = .{ .id = 1, .bin = m.bin, .port = m.port, .crash_after = m.crash_after, .real = m.real, .model = m.model, .n_ctx = m.n_ctx } },
         .model_status => .{ .brain_status = .{ .id = 1 } },
         .model_list => .{ .model_list = .{ .id = 1 } },
         .model_recommend => .{ .model_recommend = .{ .id = 1 } },
@@ -283,6 +283,9 @@ fn dispatch(
             printOut(out, "pid={d}\n", .{r.pid});
             printOut(out, "healthy={s}\n", .{if (r.healthy) "y" else "n"});
             printOut(out, "restarts={d}\n", .{r.restarts});
+            if (r.model) |m| {
+                printOut(out, "model={s}\n", .{m});
+            }
             return 0;
         },
         .model_list_ok => |r| {

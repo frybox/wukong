@@ -36,6 +36,8 @@ pub const destroy_kill_extra_ms: u64 = 200; // 强杀后再宽限 reaper 收尾
 pub const brain_health_interval_ms: u64 = 1_000;
 pub const brain_restart_backoff_ms: u64 = 200;
 pub const brain_health_timeout_ms: u64 = 1_000;
+/// 真实 llama-server 后端（FR-2 扩展）：n_ctx 缺省上下文（llama-server -c）。
+pub const real_brain_default_n_ctx: u64 = 2048;
 
 /// 连接/任务/轮询上限（单线程事件循环的静态配额，pollfd 数组定长）。
 pub const max_conns: usize = 256; // 同时在连上限（超出即接受即关）
@@ -222,6 +224,13 @@ const Brain = struct {
     port: ?u16 = null,
     /// mock 崩溃注入参数（累计 N 次 chat 后崩溃退出；正常模型无此概念）。
     crash_after: u64 = 0,
+    /// 真实 llama-server 后端（FR-2 扩展）：true = 以 llama-server argv 派生，
+    /// false = mock 后端。真实后端无 crash_after 概念。
+    real: bool = false,
+    /// 真实后端 GGUF 模型路径（gpa 长生命周期；mock → null）。
+    model: ?[]const u8 = null,
+    /// 真实后端上下文长度（0 → daemon 缺省）。
+    n_ctx: u64 = 0,
     /// 重启间隔起点（崩溃后延迟再拉起；null = 无需延迟）。
     restart_after: ?Io.Timestamp = null,
     /// 上次健康探测时刻（throttle：≥ brain_health_interval_ms 才再探）。
@@ -761,7 +770,7 @@ fn requestFrame(s: *State, c: *Conn, line: []const u8) bool {
         .brain_serve => |b| {
             // 托管/收养本地脑（FR-2）：阻塞等待就绪（动态端口学习 + 健康门）。
             // 失败 → 行级报错（连接保留，client 可查 brain_status）。
-            const ok = serveBrain(s, c.arena.allocator(), b.id, b.bin, b.port, b.crash_after) catch |e| {
+            const ok = serveBrain(s, c.arena.allocator(), b.id, b.bin, b.port, b.crash_after, b.real, b.model, b.n_ctx) catch |e| {
                 appendErr(s, c, b.id, "brain_serve_failed", @errorName(e));
                 return true;
             };
@@ -1356,7 +1365,10 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
 /// 托管/收养本地脑（brain_serve）：幂等（已托管 → 等就绪返回当前状态）、
 /// 收养校验（端口文件 + 健康探测）、自拉（spawn + 就绪等待）。bin 为
 /// 连接 arena 切片（随连接结束失效），此处 dupe 进 gpa 长生命周期。
-fn serveBrain(s: *State, a: std.mem.Allocator, id: u64, bin: ?[]const u8, port: ?u16, crash_after: ?u64) !ipc.BrainServeOk {
+/// real=true（真实 llama-server 后端）：bin 为 llama-server 可执行、model 为
+/// GGUF 路径（必需）、n_ctx 上下文长度（0 → daemon 缺省）、crash_after 须为
+/// null（mock 专属注入概念）。真实后端要求固定端口（无端口文件机制）。
+fn serveBrain(s: *State, a: std.mem.Allocator, id: u64, bin: ?[]const u8, port: ?u16, crash_after: ?u64, real: bool, model: ?[]const u8, n_ctx: u64) !ipc.BrainServeOk {
     // 幂等：已托管（含收养）→ 等就绪后返回当前状态（重复 serve 不改配置）。
     if (s.brain.want_running) {
         _ = waitBrainReady(s);
@@ -1377,6 +1389,10 @@ fn serveBrain(s: *State, a: std.mem.Allocator, id: u64, bin: ?[]const u8, port: 
                 }
                 s.brain.fixed_port = null;
                 s.brain.crash_after = 0;
+                s.brain.real = false;
+                if (s.brain.model) |old| s.gpa.free(old);
+                s.brain.model = null;
+                s.brain.n_ctx = 0;
                 s.brain.restarts = 0;
                 s.brain.restart_after = null;
                 s.brain.last_health_at = Io.Timestamp.now(s.io, .awake);
@@ -1390,8 +1406,19 @@ fn serveBrain(s: *State, a: std.mem.Allocator, id: u64, bin: ?[]const u8, port: 
     const new_bin = if (bin) |b| try s.gpa.dupe(u8, b) else try platform.siblingExePath(s.gpa, "wukong-brain-mock");
     if (s.brain.bin) |old| s.gpa.free(old);
     s.brain.bin = new_bin;
+    // 真实后端：模型路径 dupe 进 gpa 长生命周期。
+    if (real) {
+        const new_model = try s.gpa.dupe(u8, model orelse return error.BrainModelMissing);
+        if (s.brain.model) |old| s.gpa.free(old);
+        s.brain.model = new_model;
+    } else if (s.brain.model) |old| {
+        s.gpa.free(old);
+        s.brain.model = null;
+    }
+    s.brain.real = real;
     s.brain.fixed_port = port;
     s.brain.crash_after = crash_after orelse 0;
+    s.brain.n_ctx = n_ctx;
     s.brain.restarts = 0;
     s.brain.restart_after = null;
     s.brain.want_running = true;
@@ -1410,6 +1437,41 @@ fn spawnBrain(s: *State) !void {
     platform.unlinkPath(s.paths.brain_port); // 陈旧端口文件清掉（spawn 后学习新的）
     const a = s.gpa;
     const bin = s.brain.bin orelse return error.BrainBinMissing;
+    // 真实 llama-server 后端：llama-server 无端口文件机制（固定端口直连）。
+    // argv：--host 127.0.0.1 --port <p> -m <model> -c <n_ctx>；就绪判定 =
+    // waitBrainReady 对固定端口健康探测（spawn 后 port = fixed_port）。
+    if (s.brain.real) {
+        const port = s.brain.fixed_port orelse return error.BrainPortMissing;
+        const n_ctx = if (s.brain.n_ctx > 0) s.brain.n_ctx else real_brain_default_n_ctx;
+        const model = s.brain.model orelse return error.BrainModelMissing;
+        const port_arg = try std.fmt.allocPrint(a, "{d}", .{port});
+        defer a.free(port_arg);
+        const n_ctx_arg = try std.fmt.allocPrint(a, "{d}", .{n_ctx});
+        defer a.free(n_ctx_arg);
+        const argv = try a.alloc([]const u8, 9);
+        defer a.free(argv);
+        argv[0] = bin;
+        argv[1] = "--host";
+        argv[2] = "127.0.0.1";
+        argv[3] = "--port";
+        argv[4] = port_arg;
+        argv[5] = "-m";
+        argv[6] = model;
+        argv[7] = "-c";
+        argv[8] = n_ctx_arg;
+        const child = std.process.spawn(s.io, .{
+            .argv = argv,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) catch |e| return e; // 无子进程：want_running 由调用方回滚
+        s.brain.pid = @intCast(child.id.?);
+        s.brain.port = s.brain.fixed_port;
+        s.brain.healthy = false;
+        s.brain.restart_after = null;
+        s.log.log("brain: spawned real llama-server bin={s} pid={d} port={d} model={s}", .{ bin, s.brain.pid, port, model });
+        return;
+    }
     const port_file_arg = try std.fmt.allocPrint(a, "--port-file={s}", .{s.paths.brain_port});
     defer a.free(port_file_arg);
     const port_arg = if (s.brain.fixed_port) |p| try std.fmt.allocPrint(a, "--port={d}", .{p}) else null;
@@ -1497,6 +1559,7 @@ fn statusBrain(s: *State, a: std.mem.Allocator, id: u64) ipc.BrainStatusOk {
         .pid = s.brain.pid,
         .healthy = s.brain.healthy,
         .restarts = s.brain.restarts,
+        .model = if (s.brain.real) s.brain.model else null,
     };
 }
 
