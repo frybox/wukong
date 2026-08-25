@@ -27,6 +27,7 @@ const agent_loop = @import("agent_loop.zig");
 const brain = @import("brain.zig");
 const tools = @import("tools.zig");
 const mcp = @import("mcp.zig");
+const sandbox = @import("sandbox.zig");
 const net = Io.net;
 
 const event_interval_ms = 200; // 事件间睡眠：让 daemon 侧 running 态可观测
@@ -61,6 +62,9 @@ pub fn run(root: *const std.process.Init) u8 {
     const mcp_spec = parseMcp(root.minimal.args, a);
     const brain_url = parseBrain(root.minimal.args, a);
     const brain_model = parseBrainModel(root.minimal.args, a) orelse default_brain_model;
+    const sandbox_mode = parseSandbox(root.minimal.args, a);
+    const mem_limit_mb = parseMemLimitMb(root.minimal.args, a);
+    const cpu_limit_secs = parseCpuLimitSecs(root.minimal.args, a);
     const plan = makePlan(a, goal, cmd) catch return 1; // 任务目标 → 规划
 
     if (builtin.os.tag != .windows) {
@@ -92,6 +96,36 @@ pub fn run(root: *const std.process.Init) u8 {
 
     var wbuf: [4096]u8 = undefined;
     var fw: net.Stream.Writer = .init(stream, io, &wbuf);
+
+    // 沙箱应用（FR-7 阶段 4）：--sandbox/--mem-limit-mb/--cpu-limit-secs 由 daemon
+    // 透传，实例在此应用——seccomp 过滤器与 rlimit 随 fork/exec 被后代（haomao→
+    // bash→命令）继承，覆盖整棵执行树。逐项尽力；任一项失败 → Applied=false 并
+    // 随 output 事件显式告知（降级不静默）。平台/配置不支持 → 显式失败退出。
+    if (sandbox_mode != null or mem_limit_mb != null or cpu_limit_secs != null) {
+        const applied = sandbox.apply(.{
+            .mode = sandbox_mode,
+            .mem_limit_mb = mem_limit_mb,
+            .cpu_limit_secs = cpu_limit_secs,
+        }) catch |e| {
+            _ = sendEvent(&fw, a, .{ .output = .{
+                .text = std.fmt.allocPrint(a, "沙箱不可用（{s}），任务拒绝执行", .{@errorName(e)}) catch "沙箱不可用，任务拒绝执行",
+            } });
+            return 2;
+        };
+        if (sandbox_mode != null) {
+            if (applied.seccomp) {
+                _ = sendEvent(&fw, a, .{ .output = .{ .text = "沙箱已启用：seccomp（默认 ALLOW，阻断危险 syscall）" } });
+            } else {
+                _ = sendEvent(&fw, a, .{ .output = .{ .text = "沙箱降级：seccomp 不可用" } });
+            }
+        }
+        if (applied.mem) {
+            _ = sendEvent(&fw, a, .{ .output = .{ .text = "内存上限已设（RLIMIT_AS）" } });
+        }
+        if (applied.cpu) {
+            _ = sendEvent(&fw, a, .{ .output = .{ .text = "CPU 上限已设（RLIMIT_CPU）" } });
+        }
+    }
 
     // 真实 agent loop（M2.5 ⑩）：ready → 逐步骤（thinking → tool_call →
     // 真实执行 → output）→ 决策（继续/中止/完成）→ 汇总退出。工具执行经
@@ -406,6 +440,46 @@ fn parseBrainModel(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
     while (it.next()) |arg| {
         const prefix = "--brain-model=";
         if (std.mem.startsWith(u8, arg, prefix)) return arg[prefix.len..];
+    }
+    _ = a;
+    return null;
+}
+
+/// 解析 `--sandbox=<模式>`（FR-7 沙箱模式，当前 "seccomp"）；缺省 → null。
+fn parseSandbox(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
+    var it = args.iterate();
+    _ = it.next(); // argv[0]
+    while (it.next()) |arg| {
+        const prefix = "--sandbox=";
+        if (std.mem.startsWith(u8, arg, prefix)) return arg[prefix.len..];
+    }
+    _ = a;
+    return null;
+}
+
+/// 解析 `--mem-limit-mb=N`（RLIMIT_AS MB，FR-7.4 资源上限）；缺省/非法 → null。
+fn parseMemLimitMb(args: std.process.Args, a: std.mem.Allocator) ?u64 {
+    var it = args.iterate();
+    _ = it.next(); // argv[0]
+    while (it.next()) |arg| {
+        const prefix = "--mem-limit-mb=";
+        if (std.mem.startsWith(u8, arg, prefix)) {
+            return std.fmt.parseInt(u64, arg[prefix.len..], 10) catch null;
+        }
+    }
+    _ = a;
+    return null;
+}
+
+/// 解析 `--cpu-limit-secs=N`（RLIMIT_CPU 秒）；缺省/非法 → null。
+fn parseCpuLimitSecs(args: std.process.Args, a: std.mem.Allocator) ?u64 {
+    var it = args.iterate();
+    _ = it.next(); // argv[0]
+    while (it.next()) |arg| {
+        const prefix = "--cpu-limit-secs=";
+        if (std.mem.startsWith(u8, arg, prefix)) {
+            return std.fmt.parseInt(u64, arg[prefix.len..], 10) catch null;
+        }
     }
     _ = a;
     return null;

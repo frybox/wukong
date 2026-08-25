@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # wukong 提交门（gating 启动门）：全量回归入口。
 # 顺序执行：build → 单元测试 → 全部 e2e（lifecycle/nested/agent_loop/tools_mcp/brain/
-# haomao pty/tui/i18n）→ crash 注入 → bench。任一环节失败 → 门红（exit 1），并打印
+# haomao pty/tui/i18n/sandbox）→ crash 注入 → bench。任一环节失败 → 门红（exit 1），并打印
 # 失败清单。
 # 用法: bash tests/gate.sh [wukong 路径] [mock 路径]
 set -u
@@ -52,6 +52,7 @@ run_suite "e2e brain (FR-2)" bash "$REPO/tests/e2e/wukong_brain.sh" "$W" "$MOCK"
 run_suite "e2e haomao pty"   bash "$REPO/tests/e2e/haomao_pty.sh" "$REPO/zig/zig-out/bin/haomao"
 run_suite "e2e tui (FR-3)"   bash "$REPO/tests/e2e/wukong_tui.sh" "$W"
 run_suite "e2e i18n (FR-2.5)" bash "$REPO/tests/e2e/wukong_i18n.sh" "$W"
+run_suite "e2e sandbox (FR-7)" bash "$REPO/tests/e2e/wukong_sandbox.sh" "$W"
 run_suite "crash 注入"       bash "$REPO/tests/crash/wukong_crash.sh" "$W"
 # bench 自建 ReleaseFast 前缀树（zig-out-bench，不动 Debug 产物），不接二进制路径。
 run_suite "bench (NFR-1)"    bash "$REPO/tests/bench/wukong_bench.sh"

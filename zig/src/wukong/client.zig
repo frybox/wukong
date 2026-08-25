@@ -20,7 +20,7 @@ const tui = @import("tui.zig");
 pub const Command = union(enum) {
     info,
     kill_server,
-    task_spawn: struct { name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: ?[]const u8, mcp: ?[]const u8, brain: ?[]const u8 = null, brain_model: ?[]const u8 = null },
+    task_spawn: struct { name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: ?[]const u8, mcp: ?[]const u8, brain: ?[]const u8 = null, brain_model: ?[]const u8 = null, sandbox: ?[]const u8 = null, mem_limit_mb: ?u64 = null, cpu_limit_secs: ?u64 = null },
     task_list,
     task_tree,
     task_events: struct { task_id: u64, since: u64 },
@@ -152,7 +152,7 @@ fn dispatch(
                 printMsg(out, lang, "err.session_not_found", .{});
                 return 2;
             };
-            break :blk .{ .task_spawn = .{ .id = 1, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = sid, .parent_task_id = if (nested) |n| n.parent_task_id else null, .mcp = t.mcp, .brain = t.brain, .brain_model = t.brain_model } };
+            break :blk .{ .task_spawn = .{ .id = 1, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = sid, .parent_task_id = if (nested) |n| n.parent_task_id else null, .mcp = t.mcp, .brain = t.brain, .brain_model = t.brain_model, .sandbox = t.sandbox, .mem_limit_mb = t.mem_limit_mb, .cpu_limit_secs = t.cpu_limit_secs } };
         },
         .task_list => .{ .task_list = .{ .id = 1 } },
         .task_tree => .{ .task_list = .{ .id = 1 } },
@@ -211,9 +211,10 @@ fn dispatch(
             }
             // 列名简单对齐：task_id/name/state/session/pid/events/exited/drained，
             // 末尾为嵌套归属与资源记账（parent=0 独立任务；children=直接子任务，
-            // descendants=子树累计派生，subtree_running=子树当前未终结）。
+            // descendants=子树累计派生，subtree_running=子树当前未终结；cpu_ms/
+            // rss_kb/wall_ms/exit 为资源记账 FR-7.4——exit 运行中为 "-"）。
             for (r.tasks) |t| {
-                printOut(out, "{d}\t{s}\t{s}\tsession={d}\tpid={d}\tevents={d}\texited={s}\tdrained={s}\tparent={d}\tchildren={d}\tdescendants={d}\tsubtree_running={d}\n", .{
+                printOut(out, "{d}\t{s}\t{s}\tsession={d}\tpid={d}\tevents={d}\texited={s}\tdrained={s}\tparent={d}\tchildren={d}\tdescendants={d}\tsubtree_running={d}\tcpu_ms={d}\trss_kb={d}\twall_ms={d}\texit={s}\n", .{
                     t.task_id,
                     t.name,
                     t.state,
@@ -226,6 +227,10 @@ fn dispatch(
                     t.children,
                     t.descendants,
                     t.subtree_running,
+                    t.cpu_ms,
+                    t.rss_kb,
+                    t.wall_ms,
+                    if (t.exit_code) |c| std.fmt.allocPrint(a, "{d}", .{c}) catch "?" else "-",
                 });
             }
             return 0;

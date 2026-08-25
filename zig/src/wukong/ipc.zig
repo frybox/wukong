@@ -39,6 +39,11 @@ pub const Request = union(enum) {
         brain: ?[]const u8 = null,
         /// 本地脑模型名（--brain-model 透传；缺省 → 实例默认模型）。
         brain_model: ?[]const u8 = null,
+        /// 沙箱（FR-7 阶段 4）：--sandbox 模式（当前仅 "seccomp"），缺省 → 不装过滤器。
+        sandbox: ?[]const u8 = null,
+        /// 资源上限：RLIMIT_AS（MB）/ RLIMIT_CPU（秒），缺省 → 不设。
+        mem_limit_mb: ?u64 = null,
+        cpu_limit_secs: ?u64 = null,
     },
     task_list: struct { id: u64 },
     task_events: struct { id: u64, task_id: u64, since: u64 },
@@ -82,6 +87,13 @@ pub const TaskSummary = struct {
     children: u64,
     descendants: u64,
     subtree_running: u64,
+    /// 资源记账（阶段 4 FR-7.4）：CPU 用户+系统毫秒 / RSS 峰值 KB / 墙钟毫秒 /
+    /// 退出码（运行中 → null）。exited 后 cpu_ms/rss_kb/wall_ms 为终结汇总；
+    /// 运行中 wall_ms 为实时累计。缺省字段向后兼容旧 daemon 应答。
+    cpu_ms: u64 = 0,
+    rss_kb: u64 = 0,
+    wall_ms: u64 = 0,
+    exit_code: ?u32 = null,
 };
 
 /// 回放事件（task_events_ok 元素；event 为 {"type":..} JSON 对象）。
@@ -247,7 +259,22 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
             if (v != .string) return error.InvalidParams else v.string
         else
             null;
-        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .goal = goal, .session_id = session_id, .parent_task_id = parent_task_id, .mcp = mcp, .brain = brain, .brain_model = brain_model } };
+        // sandbox 可选（FR-7 沙箱模式，当前 "seccomp"）：缺省 → null
+        const sandbox: ?[]const u8 = if (obj.get("sandbox")) |v|
+            if (v != .string) return error.InvalidParams else v.string
+        else
+            null;
+        // mem_limit_mb 可选（RLIMIT_AS MB）：缺省/显式 null → null；非法 → InvalidParams
+        const mem_limit_mb: ?u64 = if (obj.get("mem_limit_mb")) |v|
+            if (v == .null) null else try intField(v, u64)
+        else
+            null;
+        // cpu_limit_secs 可选（RLIMIT_CPU 秒）：语义同 mem_limit_mb
+        const cpu_limit_secs: ?u64 = if (obj.get("cpu_limit_secs")) |v|
+            if (v == .null) null else try intField(v, u64)
+        else
+            null;
+        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .goal = goal, .session_id = session_id, .parent_task_id = parent_task_id, .mcp = mcp, .brain = brain, .brain_model = brain_model, .sandbox = sandbox, .mem_limit_mb = mem_limit_mb, .cpu_limit_secs = cpu_limit_secs } };
     }
     if (std.mem.eql(u8, type_name, "task_list")) {
         return .{ .task_list = .{ .id = try reqId(obj) } };
@@ -410,6 +437,14 @@ pub fn parseResponse(a: std.mem.Allocator, line: []const u8) Error!Response {
                 .children = try intField(to.get("children") orelse return error.InvalidParams, u64),
                 .descendants = try intField(to.get("descendants") orelse return error.InvalidParams, u64),
                 .subtree_running = try intField(to.get("subtree_running") orelse return error.InvalidParams, u64),
+                // 资源记账字段（FR-7.4）：缺省向后兼容（旧 daemon 应答 → 0/null）
+                .cpu_ms = if (to.get("cpu_ms")) |v| try intField(v, u64) else 0,
+                .rss_kb = if (to.get("rss_kb")) |v| try intField(v, u64) else 0,
+                .wall_ms = if (to.get("wall_ms")) |v| try intField(v, u64) else 0,
+                .exit_code = if (to.get("exit_code")) |v|
+                    if (v == .null) null else try intField(v, u32)
+                else
+                    null,
             };
         }
         return .{ .task_list_ok = .{ .id = id, .tasks = tasks } };
@@ -567,7 +602,7 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         }, SO),
         .info => |i| std.json.Stringify.valueAlloc(a, .{ .type = "info", .id = i.id }, SO),
         .kill_server => |k| std.json.Stringify.valueAlloc(a, .{ .type = "kill_server", .id = k.id }, SO),
-        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = t.session_id, .parent_task_id = t.parent_task_id, .mcp = t.mcp, .brain = t.brain, .brain_model = t.brain_model }, SO),
+        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = t.session_id, .parent_task_id = t.parent_task_id, .mcp = t.mcp, .brain = t.brain, .brain_model = t.brain_model, .sandbox = t.sandbox, .mem_limit_mb = t.mem_limit_mb, .cpu_limit_secs = t.cpu_limit_secs }, SO),
         .task_list => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_list", .id = t.id }, SO),
         .task_events => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_events", .id = t.id, .task_id = t.task_id, .since = t.since }, SO),
         .task_kill => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_kill", .id = t.id, .task_id = t.task_id }, SO),
@@ -698,8 +733,8 @@ test "responseLine/parseResponse 往返" {
     const a = arena.allocator();
 
     var roundtrips = [_]TaskSummary{
-        .{ .task_id = 1, .name = "parent", .state = "done", .session_id = 1, .pid = 11, .events = 4, .exited = true, .drained = true, .parent_id = 0, .children = 1, .descendants = 2, .subtree_running = 0 },
-        .{ .task_id = 2, .name = "child", .state = "running", .session_id = 1, .pid = 22, .events = 2, .exited = false, .drained = false, .parent_id = 1, .children = 1, .descendants = 1, .subtree_running = 1 },
+        .{ .task_id = 1, .name = "parent", .state = "done", .session_id = 1, .pid = 11, .events = 4, .exited = true, .drained = true, .parent_id = 0, .children = 1, .descendants = 2, .subtree_running = 0, .cpu_ms = 12, .rss_kb = 3456, .wall_ms = 1000, .exit_code = 0 },
+        .{ .task_id = 2, .name = "child", .state = "running", .session_id = 1, .pid = 22, .events = 2, .exited = false, .drained = false, .parent_id = 1, .children = 1, .descendants = 1, .subtree_running = 1, .cpu_ms = 3, .rss_kb = 512, .wall_ms = 250, .exit_code = null },
         .{ .task_id = 3, .name = "grand", .state = "running", .session_id = 1, .pid = 33, .events = 1, .exited = false, .drained = false, .parent_id = 2, .children = 0, .descendants = 0, .subtree_running = 0 },
     };
 
@@ -762,6 +797,22 @@ test "parseRequest：task_spawn/list/events/kill + 缺字段报错" {
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"brain\":42}"));
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"brain_model\":42}"));
 
+    // sandbox/mem_limit_mb/cpu_limit_secs 可选（FR-7 沙箱 + 资源上限）：缺省 → null
+    try testing.expect(s.task_spawn.sandbox == null);
+    try testing.expect(s.task_spawn.mem_limit_mb == null);
+    try testing.expect(s.task_spawn.cpu_limit_secs == null);
+    const sb = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":14,\"name\":\"demo\",\"sandbox\":\"seccomp\",\"mem_limit_mb\":256,\"cpu_limit_secs\":5}");
+    try testing.expectEqualStrings("seccomp", sb.task_spawn.sandbox.?);
+    try testing.expectEqual(@as(?u64, 256), sb.task_spawn.mem_limit_mb);
+    try testing.expectEqual(@as(?u64, 5), sb.task_spawn.cpu_limit_secs);
+    const sb2 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":15,\"name\":\"demo\",\"sandbox\":\"seccomp\",\"mem_limit_mb\":null,\"cpu_limit_secs\":null}");
+    try testing.expectEqualStrings("seccomp", sb2.task_spawn.sandbox.?);
+    try testing.expect(sb2.task_spawn.mem_limit_mb == null); // 显式 null 等同缺省
+    try testing.expect(sb2.task_spawn.cpu_limit_secs == null);
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"sandbox\":42}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"mem_limit_mb\":\"x\"}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"cpu_limit_secs\":-1}"));
+
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"cmd\":42}"));
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"goal\":42}"));
 
@@ -793,6 +844,7 @@ test "requestLine/parseRequest 往返（task_*）" {
         .{ .task_spawn = .{ .id = 2, .name = "demo", .cmd = "echo hi", .goal = null, .session_id = 5, .parent_task_id = 9, .mcp = "mock_mcp.sh" } },
         .{ .task_spawn = .{ .id = 10, .name = "multi", .cmd = null, .goal = "echo one\necho two", .session_id = null, .parent_task_id = null, .mcp = null } },
         .{ .task_spawn = .{ .id = 11, .name = "brain", .cmd = null, .goal = null, .session_id = null, .parent_task_id = null, .mcp = null, .brain = "http://127.0.0.1:8080/v1", .brain_model = "qwen3-4b-instruct" } },
+        .{ .task_spawn = .{ .id = 12, .name = "sbox", .cmd = null, .goal = null, .session_id = null, .parent_task_id = null, .mcp = null, .sandbox = "seccomp", .mem_limit_mb = 256, .cpu_limit_secs = 5 } },
         .{ .task_list = .{ .id = 3 } },
         .{ .task_events = .{ .id = 4, .task_id = 9, .since = 4 } },
         .{ .task_kill = .{ .id = 5, .task_id = 9 } },
@@ -1104,6 +1156,10 @@ test "responseLine/parseResponse 往返（task_*）" {
         .children = 0,
         .descendants = 0,
         .subtree_running = 0,
+        .cpu_ms = 7,
+        .rss_kb = 2048,
+        .wall_ms = 300,
+        .exit_code = null,
     }};
     var events = [_]EventView{.{
         .seq = 1,

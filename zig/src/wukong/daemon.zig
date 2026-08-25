@@ -107,6 +107,14 @@ const Task = struct {
     children: u64 = 0,
     descendants: u64 = 0,
     subtree_running: u64 = 0,
+    /// 资源记账（阶段 4 FR-7.4）：启动打点（spawn 成功即记）；reaperStep 用
+    /// wait4/rusage 采集 CPU/RSS 与退出码（exit_code），wall_ms 在退出时冻结，
+    /// 运行中由 snapshotTasks 实时累计。
+    started_at: Io.Timestamp = .zero,
+    cpu_ms: u64 = 0,
+    rss_kb: u64 = 0,
+    wall_ms: u64 = 0,
+    exit_code: ?u32 = null,
 
     const TaskEvent = struct {
         seq: u64,
@@ -643,7 +651,7 @@ fn requestFrame(s: *State, c: *Conn, line: []const u8) bool {
                     appendErr(s, c, t.id, "session_not_found", "no such session");
                     return true;
                 };
-            const task = spawnTask(s, t.name, t.cmd, t.goal, session, t.parent_task_id, t.mcp, t.brain, t.brain_model) catch |e| {
+            const task = spawnTask(s, t.name, t.cmd, t.goal, session, t.parent_task_id, t.mcp, t.brain, t.brain_model, t.sandbox, t.mem_limit_mb, t.cpu_limit_secs) catch |e| {
                 appendErr(s, c, t.id, "spawn_failed", @errorName(e));
                 return true;
             };
@@ -1003,9 +1011,15 @@ fn checkFinalize(s: *State, t: *Task) void {
 fn reaperStep(s: *State) void {
     for (s.tasks.items) |t| {
         if (t.finalized or t.exited) continue;
-        const code = platform.reapNb(t.pid) orelse continue;
+        // wait4/rusage 恰好一次收割（FR-7.4）：退出码（信号折算 128+n）+ CPU 毫秒
+        // + RSS 峰值 KB；wall_ms 在退出时刻冻结。
+        const rr = platform.reapNbRusage(t.pid) orelse continue;
         t.exited = true;
-        s.log.log("task {d} exited pid={d} code={d}", .{ t.id, t.pid, code });
+        t.exit_code = rr.code;
+        t.cpu_ms = rr.cpu_ms;
+        t.rss_kb = rr.rss_kb;
+        t.wall_ms = msSince(t.started_at, Io.Timestamp.now(s.io, .awake));
+        s.log.log("task {d} exited pid={d} code={d} cpu_ms={d} rss_kb={d} wall_ms={d}", .{ t.id, t.pid, rr.code, rr.cpu_ms, rr.rss_kb, t.wall_ms });
         checkFinalize(s, t);
     }
     brainStep(s);
@@ -1019,9 +1033,11 @@ fn reaperStep(s: *State) void {
 /// 成功后沿祖先链做资源记账（见下）。mcp 非空时透传 `--mcp=<spec>`（FR-4.3：
 /// 实例以 bash -lc 拉起 MCP server 并注册其工具）。brain 非空时透传
 /// `--brain=<url>`、`--brain-model=<名>`（FR-2 本地脑：实例以 LLM 决策，HTTP+SSE
-/// 驱动，参考决策兜底）。返回已登记的 *Task；任何失败
-/// 路径回滚登记与 running_tasks，不留 stuck 任务阻塞 exit-empty。
-fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: *Session, parent_id: ?u64, mcp: ?[]const u8, brain: ?[]const u8, brain_model: ?[]const u8) !*Task {
+/// 驱动，参考决策兜底）。sandbox/mem_limit_mb/cpu_limit_secs 非空时透传
+/// `--sandbox=`/`--mem-limit-mb=`/`--cpu-limit-secs=`（FR-7 沙箱 + 资源上限：
+/// 实例启动即应用，seccomp/rlimit 随 fork/exec 覆盖整棵执行树）。返回已登记的
+/// *Task；任何失败路径回滚登记与 running_tasks，不留 stuck 任务阻塞 exit-empty。
+fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: *Session, parent_id: ?u64, mcp: ?[]const u8, brain: ?[]const u8, brain_model: ?[]const u8, sandbox: ?[]const u8, mem_limit_mb: ?u64, cpu_limit_secs: ?u64) !*Task {
     if (s.running_tasks >= max_tasks) return error.ResourceLimit;
     const task = try s.gpa.create(Task);
     errdefer s.gpa.destroy(task);
@@ -1062,21 +1078,31 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
     const mcp_arg: ?[]const u8 = if (mcp) |m| try std.fmt.allocPrint(a, "--mcp={s}", .{m}) else null;
     const brain_arg: ?[]const u8 = if (brain) |b| try std.fmt.allocPrint(a, "--brain={s}", .{b}) else null;
     const brain_model_arg: ?[]const u8 = if (brain_model) |bm| try std.fmt.allocPrint(a, "--brain-model={s}", .{bm}) else null;
+    const sandbox_arg: ?[]const u8 = if (sandbox) |sb| try std.fmt.allocPrint(a, "--sandbox={s}", .{sb}) else null;
+    const mem_arg: ?[]const u8 = if (mem_limit_mb) |mb| try std.fmt.allocPrint(a, "--mem-limit-mb={d}", .{mb}) else null;
+    const cpu_arg: ?[]const u8 = if (cpu_limit_secs) |cs| try std.fmt.allocPrint(a, "--cpu-limit-secs={d}", .{cs}) else null;
     const has_cmd: usize = if (cmd_arg != null) 1 else 0;
     const has_goal: usize = if (goal_arg != null) 1 else 0;
     const has_mcp: usize = if (mcp_arg != null) 1 else 0;
     const has_brain: usize = if (brain_arg != null) 1 else 0;
     const has_brain_model: usize = if (brain_model_arg != null) 1 else 0;
-    const argv = try a.alloc([]const u8, 4 + has_cmd + has_goal + has_mcp + has_brain + has_brain_model);
+    const has_sandbox: usize = if (sandbox_arg != null) 1 else 0;
+    const has_mem: usize = if (mem_arg != null) 1 else 0;
+    const has_cpu: usize = if (cpu_arg != null) 1 else 0;
+    const argv = try a.alloc([]const u8, 4 + has_cmd + has_goal + has_mcp + has_brain + has_brain_model + has_sandbox + has_mem + has_cpu);
     argv[0] = exe;
     argv[1] = "--internal-instance";
     argv[2] = uplink_arg;
     argv[3] = task_arg;
-    if (cmd_arg) |ca| argv[4] = ca;
-    if (goal_arg) |ga| argv[4 + has_cmd] = ga;
-    if (mcp_arg) |ma| argv[4 + has_cmd + has_goal] = ma;
-    if (brain_arg) |ba| argv[4 + has_cmd + has_goal + has_mcp] = ba;
-    if (brain_model_arg) |bma| argv[4 + has_cmd + has_goal + has_mcp + has_brain] = bma;
+    var idx: usize = 4;
+    if (cmd_arg) |ca| { argv[idx] = ca; idx += 1; }
+    if (goal_arg) |ga| { argv[idx] = ga; idx += 1; }
+    if (mcp_arg) |ma| { argv[idx] = ma; idx += 1; }
+    if (brain_arg) |ba| { argv[idx] = ba; idx += 1; }
+    if (brain_model_arg) |bma| { argv[idx] = bma; idx += 1; }
+    if (sandbox_arg) |sa| { argv[idx] = sa; idx += 1; }
+    if (mem_arg) |ma2| { argv[idx] = ma2; idx += 1; }
+    if (cpu_arg) |ca2| { argv[idx] = ca2; idx += 1; }
 
     // WUKONG env：通知实例（及其后代 haomao→bash，因实例不重设 env 而继承）
     // 所在 socket / daemon pid / 会话 id / 本任务 id（末位供嵌套 client 识别
@@ -1087,6 +1113,8 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
     const wukong_val = try std.fmt.allocPrint(a, "{s},{d},{d},{d}", .{ s.paths.socket, platform.pid(), session.id, task.id });
     try env_map.put("WUKONG", wukong_val);
 
+    // 资源记账打点：spawn 前冻结启动时刻（wall_ms 从此算起，FR-7.4）。
+    task.started_at = Io.Timestamp.now(s.io, .awake);
     const child = std.process.spawn(s.io, .{
         .argv = argv,
         .stdin = .ignore,
@@ -1404,6 +1432,7 @@ fn snapshotSessions(s: *State, a: std.mem.Allocator) ![]ipc.SessionSummary {
 
 /// 任务列表快照（应答结构随连接 arena，连接结束即释放）。
 fn snapshotTasks(s: *State, a: std.mem.Allocator) ![]ipc.TaskSummary {
+    const now = Io.Timestamp.now(s.io, .awake); // 运行中任务 wall_ms 的统一基准
     const tasks = try a.alloc(ipc.TaskSummary, s.tasks.items.len);
     for (s.tasks.items, 0..) |t, i| {
         tasks[i] = .{
@@ -1419,6 +1448,11 @@ fn snapshotTasks(s: *State, a: std.mem.Allocator) ![]ipc.TaskSummary {
             .children = t.children,
             .descendants = t.descendants,
             .subtree_running = t.subtree_running,
+            // 资源记账（FR-7.4）：退出后为终结汇总；运行中 wall_ms 实时累计
+            .cpu_ms = t.cpu_ms,
+            .rss_kb = t.rss_kb,
+            .wall_ms = if (t.exited) t.wall_ms else msSince(t.started_at, now),
+            .exit_code = t.exit_code,
         };
     }
     return tasks;

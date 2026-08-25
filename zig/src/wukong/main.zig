@@ -11,6 +11,7 @@ const daemon = @import("daemon.zig");
 const instance = @import("instance.zig");
 const client = @import("client.zig");
 const i18n = @import("i18n.zig");
+const sandbox = @import("sandbox.zig");
 
 pub fn main(init: std.process.Init) !void {
     const code = dispatch(&init);
@@ -146,13 +147,16 @@ fn taskCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
 
     if (std.mem.eql(u8, sub, "spawn")) {
         // 语法：spawn <name...> [--session <id-or-name>] [--cmd <命令...> | --goal <目标...>]
-        // [--mcp-server <spec>] [--brain <url>] [--brain-model <名>]。name 取到首个
-        // --session/--cmd/--goal/--mcp-server/--brain 为止；--cmd/--goal 之后的剩余参数以
+        // [--mcp-server <spec>] [--brain <url>] [--brain-model <名>] [--sandbox <seccomp>]
+        // [--mem-limit-mb <MB>] [--cpu-limit-secs <秒>]。name 取到首个
+        // --session/--cmd/--goal/--mcp-server/--brain/--sandbox/--mem-limit-mb/--cpu-limit-secs
+        // 为止；--cmd/--goal 之后的剩余参数以
         // 空格拼接（--goal 为换行分隔步骤列表，多步经引号包裹的单个参数传入）。--cmd 与
         // --goal 互斥：--cmd 单步快捷、--goal 多步 plan（M2.5 ⑩）。--mcp-server 指定 MCP
         // server（FR-4.3，bash -lc 执行）。--brain 指定本地脑 base_url（FR-2：缺省 →
         // 参考决策；置值 → LLM 决策经真实 HTTP+SSE），--brain-model 指定模型名（缺省 →
-        // 实例默认模型，mock 回显证明透传）。
+        // 实例默认模型，mock 回显证明透传）。--sandbox 指定沙箱模式（FR-7：当前仅
+        // seccomp，实例启动即应用），--mem-limit-mb/--cpu-limit-secs 指定资源上限。
         var name_parts: std.ArrayList([]const u8) = .empty;
         defer name_parts.deinit(root.gpa);
         var cmd_parts: std.ArrayList([]const u8) = .empty;
@@ -163,6 +167,9 @@ fn taskCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
         var mcp_ref: ?[]const u8 = null;
         var brain_ref: ?[]const u8 = null;
         var brain_model_ref: ?[]const u8 = null;
+        var sandbox_ref: ?[]const u8 = null;
+        var mem_limit_mb: ?u64 = null;
+        var cpu_limit_secs: ?u64 = null;
         var in_cmd = false;
         var in_goal = false;
         while (it.next()) |p| {
@@ -235,6 +242,60 @@ fn taskCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
                 }
                 continue;
             }
+            // --sandbox <模式>（FR-7 沙箱）：模式经 supportedMode 校验（显式降级错误）
+            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--sandbox")) {
+                sandbox_ref = it.next() orelse {
+                    usage(lang);
+                    return 2;
+                };
+                continue;
+            }
+            if (!in_cmd and !in_goal and std.mem.startsWith(u8, p, "--sandbox=")) {
+                sandbox_ref = p["--sandbox=".len..];
+                if (sandbox_ref.?.len == 0) {
+                    usage(lang);
+                    return 2;
+                }
+                continue;
+            }
+            // --mem-limit-mb <MB>（RLIMIT_AS）：非负整数，非法 → usage
+            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--mem-limit-mb")) {
+                const v = it.next() orelse {
+                    usage(lang);
+                    return 2;
+                };
+                mem_limit_mb = std.fmt.parseUnsigned(u64, v, 10) catch {
+                    usage(lang);
+                    return 2;
+                };
+                continue;
+            }
+            if (!in_cmd and !in_goal and std.mem.startsWith(u8, p, "--mem-limit-mb=")) {
+                mem_limit_mb = std.fmt.parseUnsigned(u64, p["--mem-limit-mb=".len..], 10) catch {
+                    usage(lang);
+                    return 2;
+                };
+                continue;
+            }
+            // --cpu-limit-secs <秒>（RLIMIT_CPU）：语义同 --mem-limit-mb
+            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--cpu-limit-secs")) {
+                const v = it.next() orelse {
+                    usage(lang);
+                    return 2;
+                };
+                cpu_limit_secs = std.fmt.parseUnsigned(u64, v, 10) catch {
+                    usage(lang);
+                    return 2;
+                };
+                continue;
+            }
+            if (!in_cmd and !in_goal and std.mem.startsWith(u8, p, "--cpu-limit-secs=")) {
+                cpu_limit_secs = std.fmt.parseUnsigned(u64, p["--cpu-limit-secs=".len..], 10) catch {
+                    usage(lang);
+                    return 2;
+                };
+                continue;
+            }
             if (in_cmd) {
                 cmd_parts.append(root.gpa, p) catch return 3;
             } else if (in_goal) {
@@ -275,7 +336,14 @@ fn taskCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
             break :blk g;
         };
         defer if (goal) |g| root.gpa.free(g);
-        return client.run(root, .{ .task_spawn = .{ .name = name, .cmd = cmd, .goal = goal, .session = session_ref, .mcp = mcp_ref, .brain = brain_ref, .brain_model = brain_model_ref } }, lang);
+        // 沙箱模式校验（FR-7）：未知模式 → 显式降级错误（exit 2），不静默放行。
+        if (sandbox_ref) |sbm| {
+            if (!sandbox.supportedMode(sbm)) {
+                printErr(lang, "err.unknown_sandbox_mode", .{sbm});
+                return 2;
+            }
+        }
+        return client.run(root, .{ .task_spawn = .{ .name = name, .cmd = cmd, .goal = goal, .session = session_ref, .mcp = mcp_ref, .brain = brain_ref, .brain_model = brain_model_ref, .sandbox = sandbox_ref, .mem_limit_mb = mem_limit_mb, .cpu_limit_secs = cpu_limit_secs } }, lang);
     }
     if (std.mem.eql(u8, sub, "list")) {
         return client.run(root, .task_list, lang);
@@ -446,6 +514,14 @@ fn usageLine(lang: i18n.Lang, comptime key: []const u8) void {
     }
 }
 
+/// 打印带占位符的错误文案（同 usageLine 的语言分支，args 为打印参数）。
+fn printErr(lang: i18n.Lang, comptime key: []const u8, args: anytype) void {
+    switch (lang) {
+        .zh => std.debug.print(i18n.zh(key), args),
+        .en => std.debug.print(i18n.en(key), args),
+    }
+}
+
 test {
     _ = @import("ipc.zig");
     _ = @import("instance_proto.zig");
@@ -467,4 +543,6 @@ test {
     _ = @import("tui.zig");
     // i18n.zig 多语言文案基座测试（纯逻辑目录/查找，显式接入）。
     _ = @import("i18n.zig");
+    // sandbox.zig 任务沙箱测试（seccomp BPF 构建/模式校验，显式接入）。
+    _ = @import("sandbox.zig");
 }

@@ -469,6 +469,42 @@ pub fn reapNb(target_pid: i64) ?u32 {
     return null;
 }
 
+/// 资源记账收尸结果（阶段 4：wait4/rusage 采集 CPU/RSS/墙钟与退出码）。
+pub const ReapResult = struct {
+    /// 退出码：正常退出 → 退出码；signal 死亡 → 128+signo（与 shell 惯例一致）。
+    code: u32,
+    /// 累计 CPU 时间（用户+系统，毫秒）。
+    cpu_ms: u64,
+    /// 峰值常驻内存（KB，Linux maxrss 口径）。
+    rss_kb: u64,
+};
+
+/// 带资源记账的非阻塞收尸（wait4 W.NOHANG + rusage）：语义同 reapNb，
+/// 额外回填已回收进程的 CPU（utime+stime）/峰值 RSS（maxrss，KB）。非 Linux
+/// → null。CPU 换算：timeval{sec,usec} → 微秒 → 毫秒。
+pub fn reapNbRusage(target_pid: i64) ?ReapResult {
+    if (builtin.os.tag != .linux) return null;
+    var status: u32 = 0;
+    var usage: std.os.linux.rusage = undefined;
+    const rc = std.os.linux.wait4(@intCast(target_pid), &status, std.os.linux.W.NOHANG, &usage);
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => {},
+        else => return null, // ECHILD（已 reap / 不存在）按未退出处理
+    }
+    if (rc == 0) return null; // 仍存活
+    const code: u32 = if (std.os.linux.W.IFEXITED(status))
+        std.os.linux.W.EXITSTATUS(status)
+    else if (std.os.linux.W.IFSIGNALED(status))
+        128 + @as(u32, @intFromEnum(std.os.linux.W.TERMSIG(status)))
+    else
+        return null;
+    const utime_us = @as(i64, usage.utime.sec) * 1_000_000 + usage.utime.usec;
+    const stime_us = @as(i64, usage.stime.sec) * 1_000_000 + usage.stime.usec;
+    const cpu_ms = @as(u64, @intCast(@max(@as(i64, 0), @divTrunc(utime_us + stime_us, 1_000))));
+    const rss_kb: u64 = if (usage.maxrss >= 0) @intCast(usage.maxrss) else 0;
+    return .{ .code = code, .cpu_ms = cpu_ms, .rss_kb = rss_kb };
+}
+
 /// 原始写入（单次 write；fd 由调用方管理）。日志用，非 Linux 空操作。
 pub fn writeAll(fd: i32, data: []const u8) void {
     if (builtin.os.tag != .linux) return;
