@@ -1004,6 +1004,16 @@ const LedgerMeta = struct {
     tasks: u64,
 };
 
+/// 任务元数据行：{"type":"task","id":N,"session":S,"name":"..."}
+/// 派生时落账（先于该任务任何 event 行）；重启恢复任务对象供 per-task
+/// 事件视图（task list / task events）跨重启可见。
+const LedgerTaskMeta = struct {
+    type: []const u8,
+    id: u64,
+    session: u64,
+    name: []const u8,
+};
+
 /// 会话事件行：{"type":"event","session":S,"seq":N,"task":T,"event":<原始事件 JSON>}
 /// event 字段为内嵌 JSON 字符串（原始事件行，本身即 JSON 对象）。
 const LedgerEvent = struct {
@@ -1034,6 +1044,18 @@ fn persistSessionMeta(s: *State, sess: *Session) void {
     const line = std.json.Stringify.valueAlloc(
         s.gpa,
         LedgerMeta{ .type = "session", .id = sess.id, .name = sess.name, .tasks = sess.task_count },
+        .{},
+    ) catch return;
+    defer s.gpa.free(line);
+    writeLedgerLine(s, line);
+}
+
+/// 落任务元数据行（M5 扩展）：派生时写任务名，重启恢复任务对象用。
+fn persistTaskMeta(s: *State, task: *Task) void {
+    if (s.ledger_fd < 0) return;
+    const line = std.json.Stringify.valueAlloc(
+        s.gpa,
+        LedgerTaskMeta{ .type = "task", .id = task.id, .session = task.session.id, .name = task.name },
         .{},
     ) catch return;
     defer s.gpa.free(line);
@@ -1092,6 +1114,17 @@ fn loadLedger(s: *State) void {
             if (sess) |s2| {
                 if (tasks > s2.task_count) s2.task_count = tasks;
             }
+        } else if (std.mem.eql(u8, t.string, "task")) {
+            // 任务元数据行（M5 扩展）：恢复任务对象（id/name/session），
+            // 供 per-task 事件视图（task list / task events）跨重启可见。
+            const id_v = obj.get("id") orelse continue;
+            const sid_v = obj.get("session") orelse continue;
+            const name_v = obj.get("name") orelse continue;
+            if (id_v != .integer or sid_v != .integer or name_v != .string) continue;
+            const id: u64 = @intCast(id_v.integer);
+            const sid: u64 = @intCast(sid_v.integer);
+            const sess = findSession(s, sid) orelse continue;
+            _ = findTask(s, id) orelse (restoreTask(s, sess, id, name_v.string) catch continue);
         } else if (std.mem.eql(u8, t.string, "state")) {
             const nt_v = obj.get("next_task_id") orelse continue;
             if (nt_v != .integer) continue;
@@ -1107,6 +1140,16 @@ fn loadLedger(s: *State) void {
             const seq: u64 = @intCast(seq_v.integer);
             const task_id: u64 = @intCast(task_v.integer);
             const sess = findSession(s, sid) orelse continue;
+            // per-task 事件视图恢复（M5 扩展）：任务对象缺省（元数据行缺失的
+            // 旧台账）时按需重建，事件按文件顺序抄入任务台账（单任务内事件
+            // 本就有序，per-task seq 按出现次数续号）。
+            const task = findTask(s, task_id) orelse (restoreTask(s, sess, task_id, "") catch null);
+            if (task) |t2| {
+                const ta = t2.ledger_arena.allocator();
+                const traw = ta.dupe(u8, ev_v.string) catch break;
+                t2.seq += 1;
+                t2.ledger.append(s.gpa, .{ .seq = t2.seq, .raw = traw }) catch break;
+            }
             const a = sess.ledger_arena.allocator();
             const raw = a.dupe(u8, ev_v.string) catch break;
             sess.ledger.append(s.gpa, .{ .seq = seq, .task_id = task_id, .raw = raw }) catch break;
@@ -1203,6 +1246,7 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
     errdefer task.ledger_arena.deinit();
     const a = task.ledger_arena.allocator();
     task.name = try a.dupe(u8, name);
+    persistTaskMeta(s, task); // 任务元数据落账：重启恢复 per-task 事件视图（M5 扩展）
 
     // socketpair：daemon 端（fds[0]）保持 CLOEXEC 不泄入后续实例；子端清
     // CLOEXEC 后随 spawn 继承给实例进程。
@@ -1572,6 +1616,33 @@ fn findTask(s: *State, task_id: u64) ?*Task {
         if (t.id == task_id) return t;
     }
     return null;
+}
+
+/// 从台账恢复一个历史任务对象（M5 扩展：per-task 事件视图跨重启）。
+/// 历史任务不占运行资源：pid/uplink_fd 置 -1、exited+drained → finalized，
+/// 不再进 taskLoop/reaperStep；name 为空串时是元数据行缺失的兜底。
+/// 恢复后任务 id 一并推高全局水位——任务 id 跨重启单调不复用。
+fn restoreTask(s: *State, session: *Session, id: u64, name: []const u8) !*Task {
+    const task = try s.gpa.create(Task);
+    errdefer s.gpa.destroy(task);
+    task.* = .{
+        .id = id,
+        .name = undefined,
+        .pid = -1,
+        .session = session,
+        .uplink_fd = -1,
+        .ledger_arena = .init(s.gpa),
+        .ledger = .empty,
+        .exited = true,
+        .drained = true,
+        .finalized = true,
+    };
+    if (id >= s.next_task_id) s.next_task_id = id + 1;
+    errdefer task.ledger_arena.deinit();
+    const a = task.ledger_arena.allocator();
+    task.name = if (name.len > 0) (try a.dupe(u8, name)) else "";
+    s.tasks.append(s.gpa, task) catch |e| return e;
+    return task;
 }
 
 /// 会话列表快照（应答结构随连接 arena，连接结束即释放）。

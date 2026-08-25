@@ -138,6 +138,30 @@ sleep 1
 $W info > "$WORK/info3.txt" 2>&1
 check "6f 重启后 tasks=4（事件交错不超计）" "4" "$(sess_tasks)"
 
+echo "== 7. 任务台账持久化：per-task 事件视图跨重启（M5 扩展） =="
+# 6f 已重启，当前 daemon 从台账恢复了 led-a/led-b/led-c/led-d 任务对象；
+# task events / task list 应跨重启回放历史任务的事件与元数据。
+check "7a 重启后 led-d 事件可回放" "ledger-hello-44" "$($W task events "$D_ID" 2>/dev/null)"
+TL7=$($W task list 2>/dev/null)
+check "7b 重启后 task list 含历史 led-a" "led-a" "$TL7"
+check "7c 重启后 task list 含历史 led-d" "led-d" "$TL7"
+check "7d 历史任务状态 done" "done" "$($W task list 2>/dev/null | awk -F'\t' -v id="$D_ID" '$1==id {print $3}')"
+ED7=$($W task list 2>/dev/null | awk -F'\t' -v id="$D_ID" '$1==id { sub(/^events=/,"",$6); print $6 }')
+if [[ "$ED7" =~ ^[0-9]+$ ]] && [ "$ED7" -ge 1 ]; then
+  ok "7e 历史任务事件数恢复（$ED7 ≥ 1）"
+else
+  bad "7e 历史任务事件数未恢复（$ED7）"
+fi
+$W task spawn led-e --cmd 'echo ledger-hello-45' > "$WORK/lede.txt" 2>&1
+E_ID=$(sed -n 's/.*task_spawned id=\([0-9]*\).*/\1/p' "$WORK/lede.txt")
+if [[ "$E_ID" =~ ^[0-9]+$ ]] && [ "$E_ID" -gt "$D_ID" ] && [ "$E_ID" -gt "$C_ID" ]; then
+  ok "7f 重启后新任务 id 不复用历史 id（$E_ID > $D_ID/$C_ID）"
+else
+  bad "7f 新任务 id 复用历史 id（新=$E_ID, C=$C_ID, D=$D_ID）"
+fi
+wait_task_done "$E_ID"
+check "7g 新任务 led-e 完成" "exited=y" "$($W task list 2>/dev/null | awk -F'\t' -v id="$E_ID" '$1==id {print $7}')"
+
 $W kill-server > /dev/null 2>&1
 echo ""
 echo "== 汇总：PASS=$PASS FAIL=$FAIL =="
