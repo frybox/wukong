@@ -35,6 +35,10 @@ pub const Request = union(enum) {
         parent_task_id: ?u64,
         /// MCP server 接入（FR-4.3）：bash -lc 执行的命令/路径，缺省 → 不接。
         mcp: ?[]const u8,
+        /// 本地脑 base_url（FR-2）：缺省 → 实例用参考决策；置值 → LLM 决策（HTTP+SSE）。
+        brain: ?[]const u8 = null,
+        /// 本地脑模型名（--brain-model 透传；缺省 → 实例默认模型）。
+        brain_model: ?[]const u8 = null,
     },
     task_list: struct { id: u64 },
     task_events: struct { id: u64, task_id: u64, since: u64 },
@@ -166,7 +170,17 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
             if (v != .string) return error.InvalidParams else v.string
         else
             null;
-        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .goal = goal, .session_id = session_id, .parent_task_id = parent_task_id, .mcp = mcp } };
+        // brain 可选（FR-2 本地脑 base_url）：缺省/非法类型 → InvalidParams
+        const brain: ?[]const u8 = if (obj.get("brain")) |v|
+            if (v != .string) return error.InvalidParams else v.string
+        else
+            null;
+        // brain_model 可选（模型名透传）：语义同 brain（缺省 → 实例默认模型）
+        const brain_model: ?[]const u8 = if (obj.get("brain_model")) |v|
+            if (v != .string) return error.InvalidParams else v.string
+        else
+            null;
+        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .goal = goal, .session_id = session_id, .parent_task_id = parent_task_id, .mcp = mcp, .brain = brain, .brain_model = brain_model } };
     }
     if (std.mem.eql(u8, type_name, "task_list")) {
         return .{ .task_list = .{ .id = try reqId(obj) } };
@@ -405,7 +419,7 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         }, SO),
         .info => |i| std.json.Stringify.valueAlloc(a, .{ .type = "info", .id = i.id }, SO),
         .kill_server => |k| std.json.Stringify.valueAlloc(a, .{ .type = "kill_server", .id = k.id }, SO),
-        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = t.session_id, .parent_task_id = t.parent_task_id, .mcp = t.mcp }, SO),
+        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = t.session_id, .parent_task_id = t.parent_task_id, .mcp = t.mcp, .brain = t.brain, .brain_model = t.brain_model }, SO),
         .task_list => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_list", .id = t.id }, SO),
         .task_events => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_events", .id = t.id, .task_id = t.task_id, .since = t.since }, SO),
         .task_kill => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_kill", .id = t.id, .task_id = t.task_id }, SO),
@@ -580,6 +594,18 @@ test "parseRequest：task_spawn/list/events/kill + 缺字段报错" {
     try testing.expectEqualStrings("mock_mcp.sh", s5.task_spawn.mcp.?);
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"mcp\":42}"));
 
+    // brain 可选（FR-2 本地脑）：缺省 → null；置值/缺 model → null/回环
+    try testing.expect(s.task_spawn.brain == null);
+    try testing.expect(s.task_spawn.brain_model == null);
+    const s6 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":12,\"name\":\"demo\",\"brain\":\"http://127.0.0.1:8080/v1\",\"brain_model\":\"qwen3-4b-instruct\"}");
+    try testing.expectEqualStrings("http://127.0.0.1:8080/v1", s6.task_spawn.brain.?);
+    try testing.expectEqualStrings("qwen3-4b-instruct", s6.task_spawn.brain_model.?);
+    const s7 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":13,\"name\":\"demo\",\"brain\":\"http://127.0.0.1:9000\"}");
+    try testing.expectEqualStrings("http://127.0.0.1:9000", s7.task_spawn.brain.?);
+    try testing.expect(s7.task_spawn.brain_model == null); // model 缺省 → null
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"brain\":42}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"brain_model\":42}"));
+
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"cmd\":42}"));
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"goal\":42}"));
 
@@ -610,6 +636,7 @@ test "requestLine/parseRequest 往返（task_*）" {
         .{ .task_spawn = .{ .id = 1, .name = "demo", .cmd = null, .goal = null, .session_id = null, .parent_task_id = null, .mcp = null } },
         .{ .task_spawn = .{ .id = 2, .name = "demo", .cmd = "echo hi", .goal = null, .session_id = 5, .parent_task_id = 9, .mcp = "mock_mcp.sh" } },
         .{ .task_spawn = .{ .id = 10, .name = "multi", .cmd = null, .goal = "echo one\necho two", .session_id = null, .parent_task_id = null, .mcp = null } },
+        .{ .task_spawn = .{ .id = 11, .name = "brain", .cmd = null, .goal = null, .session_id = null, .parent_task_id = null, .mcp = null, .brain = "http://127.0.0.1:8080/v1", .brain_model = "qwen3-4b-instruct" } },
         .{ .task_list = .{ .id = 3 } },
         .{ .task_events = .{ .id = 4, .task_id = 9, .since = 4 } },
         .{ .task_kill = .{ .id = 5, .task_id = 9 } },

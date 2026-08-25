@@ -55,6 +55,20 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(bench);
 
+    // 本地脑 mock（阶段 3 FR-2 验证底座）：真协议形态的 OpenAI 兼容 SSE server。
+    // 独立产物，wukong 本体不 import；e2e / llama-server 托管验证用（测试内嵌
+    // 时经 @import 直接 import mock_brain.zig，不依赖本产物）。
+    const mock_brain = b.addExecutable(.{
+        .name = "wukong-brain-mock",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wukong/mock_brain.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+        }),
+    });
+    b.installArtifact(mock_brain);
+
     const run_bench = b.addRunArtifact(bench);
     run_bench.step.dependOn(b.getInstallStep());
     if (b.args) |args| run_bench.addArgs(args);

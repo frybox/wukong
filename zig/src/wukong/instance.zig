@@ -24,12 +24,17 @@ const ipc = @import("instance_proto.zig");
 const platform = @import("platform.zig");
 const haomao_driver = @import("haomao_driver.zig");
 const agent_loop = @import("agent_loop.zig");
+const brain = @import("brain.zig");
 const tools = @import("tools.zig");
 const mcp = @import("mcp.zig");
 const net = Io.net;
 
 const event_interval_ms = 200; // 事件间睡眠：让 daemon 侧 running 态可观测
 const default_cmd = "echo hi"; // --cmd 缺省时的示例命令（M2.5 ③ 默认）
+/// --brain-model 缺省时的模型名（FR-2 本地脑；mock 回显证明透传）。
+const default_brain_model = "qwen3-4b-instruct";
+/// 本地脑健康检查/决策读的限时（毫秒；脑无响应 → 超时回退参考决策）。
+const brain_read_ms: i64 = 2000;
 const SO = std.json.Stringify.Options{ .emit_null_optional_fields = false };
 
 /// SIGTERM 中断标志：handler 置位（信号安全：原子 store），主流程/驱动层读取。
@@ -50,10 +55,12 @@ pub fn run(root: *const std.process.Init) u8 {
     const a = arena.allocator();
 
     const uplink_fd = parseUplinkFd(root.minimal.args, a) orelse return 2;
-    _ = parseTaskId(root.minimal.args, a); // 仅日志占位，M2.5 ② 未用
+    const task_id = parseTaskId(root.minimal.args, a); // 任务标签用（M2.5 ② 占位）
     const goal = parseGoal(root.minimal.args, a);
     const cmd = parseCmd(root.minimal.args, a);
     const mcp_spec = parseMcp(root.minimal.args, a);
+    const brain_url = parseBrain(root.minimal.args, a);
+    const brain_model = parseBrainModel(root.minimal.args, a) orelse default_brain_model;
     const plan = makePlan(a, goal, cmd) catch return 1; // 任务目标 → 规划
 
     if (builtin.os.tag != .windows) {
@@ -112,12 +119,38 @@ pub fn run(root: *const std.process.Init) u8 {
         mcp_client = setupMcpTools(&fw, a, io, spec, &reg, &g_interrupt);
     }
 
+    // 本地脑（FR-2）：--brain=<url> 置值 → 建薄客户端，健康检查通过则启用 LLM
+    // 决策（HTTP+SSE 驱动），否则发 output 告知并回退参考决策（agent_loop.decide）。
+    // 决策点（decideStep）内每次 chat 失败同样回退参考决策；SIGTERM 中断直退。
+    const task_label = if (task_id) |tid|
+        std.fmt.allocPrint(a, "task-{d}", .{tid}) catch "wukong-task"
+    else
+        "wukong-task";
+    var brain_client: ?brain.Client = null;
+    if (brain_url) |url| {
+        brain_client = brain.Client.init(io, a, url, .{ .duration = .fromMilliseconds(brain_read_ms) }) catch null;
+        if (brain_client) |*bc| {
+            bc.interrupt = &g_interrupt;
+            const healthy = bc.health(a) catch false;
+            if (healthy) {
+                _ = sendEvent(&fw, a, .{ .output = .{ .text = "本地脑已接入" } });
+            } else {
+                _ = sendEvent(&fw, a, .{ .output = .{ .text = "本地脑不可用（health 失败），回退参考决策" } });
+            }
+        } else {
+            _ = sendEvent(&fw, a, .{ .output = .{ .text = "本地脑地址无效，回退参考决策" } });
+        }
+    }
+
     var step_idx: usize = 0;
     var last_code: ?u32 = null;
     var final_code: u32 = 0;
     outer: while (true) {
         if (interrupted()) return exitInterrupted(&fw, a, 143);
-        switch (agent_loop.decide(plan, step_idx, last_code)) {
+        const outcome = decideStep(a, brain_client, brain_model, task_label, plan, step_idx, last_code);
+        if (outcome == .interrupted) return exitInterrupted(&fw, a, 143);
+        const action = outcome.action;
+        switch (action) {
             .finish => break,
             .abort => {
                 final_code = last_code orelse 1;
@@ -215,6 +248,63 @@ fn exitInterrupted(fw: *net.Stream.Writer, a: std.mem.Allocator, code: u32) u8 {
     return @intCast(@min(code, 255));
 }
 
+/// 决策点结果：下一步动作，或 SIGTERM 落在脑对话读等待中的早退信号。
+const DecideOutcome = union(enum) {
+    action: agent_loop.Action,
+    /// SIGTERM 已到（脑对话读返回 error.Interrupted / 读后判定）→ 不进参考决策兜底。
+    interrupted: void,
+};
+
+/// 决策点：--brain 已配且健康 → LLM 决策（真实 HTTP+SSE：决策状态 JSON → chat →
+/// parseDecision）；任一环失败（不可达/超时/非法决策）→ 回落参考决策
+/// agent_loop.decide（FR-2 兜底，决策协议与 mock_brain.zig 一致）。SIGTERM 直退。
+fn decideStep(
+    a: std.mem.Allocator,
+    client: ?brain.Client,
+    model: []const u8,
+    task: []const u8,
+    plan: agent_loop.Plan,
+    step_idx: usize,
+    last_code: ?u32,
+) DecideOutcome {
+    if (client) |c| {
+        const state = buildDecisionState(a, plan, step_idx, last_code, task) catch
+            return .{ .action = agent_loop.decide(plan, step_idx, last_code) };
+        defer a.free(state);
+        const messages = [_]brain.Message{
+            .{ .role = "system", .content = "你是 wukong 的本地决策脑。根据任务状态 JSON 输出下一步动作 JSON，勿加多余文本。" },
+            .{ .role = "user", .content = state },
+        };
+        const content = c.chat(a, model, &messages) catch |e| {
+            if (e == error.Interrupted) return .interrupted;
+            return .{ .action = agent_loop.decide(plan, step_idx, last_code) };
+        };
+        defer a.free(content);
+        const d = brain.parseDecision(a, content) catch
+            return .{ .action = agent_loop.decide(plan, step_idx, last_code) };
+        if (interrupted()) return .interrupted;
+        return .{ .action = d.action };
+    }
+    return .{ .action = agent_loop.decide(plan, step_idx, last_code) };
+}
+
+/// 决策状态 JSON（brain.zig ↔ mock_brain.zig 决策协议）：
+/// {"plan":[{"shell":..}|{"tool":{..}}],"step_idx":N,"last_code":X,"task":".."}。
+/// last_code 为 null（尚无已执行步骤）时省略该字段。
+fn buildDecisionState(a: std.mem.Allocator, plan: agent_loop.Plan, step_idx: usize, last_code: ?u32, task: []const u8) ![]const u8 {
+    const StepJson = struct { shell: ?[]const u8 = null, tool: ?struct { name: []const u8, args_json: []const u8 } = null };
+    const State = struct { plan: []const StepJson, step_idx: usize, last_code: ?u32, task: []const u8 };
+    var steps = std.ArrayList(StepJson).empty;
+    defer steps.deinit(a);
+    for (plan.steps) |s| switch (s) {
+        .shell => |c| try steps.append(a, .{ .shell = c }),
+        .tool => |t| try steps.append(a, .{ .tool = .{ .name = t.name, .args_json = t.args_json } }),
+    };
+    const steps_slice = try steps.toOwnedSlice(a);
+    defer a.free(steps_slice);
+    return std.json.Stringify.valueAlloc(a, State{ .plan = steps_slice, .step_idx = step_idx, .last_code = last_code, .task = task }, SO);
+}
+
 /// run_shell 工具参数 JSON：{"cmd":"<cmd>"}（Stringify 转义引号/换行等）。
 fn toolArgs(a: std.mem.Allocator, cmd: []const u8) ?[]const u8 {
     return std.json.Stringify.valueAlloc(a, .{ .cmd = cmd }, SO) catch null;
@@ -297,6 +387,30 @@ fn parseMcp(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
     return null;
 }
 
+/// 解析 `--brain=<url>`（本地脑 base_url，FR-2）；缺省 → null（参考决策）。
+fn parseBrain(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
+    var it = args.iterate();
+    _ = it.next(); // argv[0]
+    while (it.next()) |arg| {
+        const prefix = "--brain=";
+        if (std.mem.startsWith(u8, arg, prefix)) return arg[prefix.len..];
+    }
+    _ = a;
+    return null;
+}
+
+/// 解析 `--brain-model=<名>`（本地脑模型名透传）；缺省 → null（调用方用默认）。
+fn parseBrainModel(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
+    var it = args.iterate();
+    _ = it.next(); // argv[0]
+    while (it.next()) |arg| {
+        const prefix = "--brain-model=";
+        if (std.mem.startsWith(u8, arg, prefix)) return arg[prefix.len..];
+    }
+    _ = a;
+    return null;
+}
+
 /// MCP 接入：connect → 握手 → tools/list → 注册为工具（FR-4.3）。
 /// 失败非致命：发 output 事件告知后返回 null（注册表保留内置工具）。
 fn setupMcpTools(fw: *net.Stream.Writer, a: std.mem.Allocator, io: Io, spec: []const u8, reg: *tools.Registry, interrupt: *const std.atomic.Value(bool)) ?*mcp.Client {
@@ -365,4 +479,92 @@ fn makePlan(a: std.mem.Allocator, goal: ?[]const u8, cmd: ?[]const u8) !agent_lo
 test {
     _ = @import("instance_proto.zig");
     _ = @import("agent_loop.zig");
+    _ = @import("brain.zig");
+}
+
+const testing = std.testing;
+const mock = @import("mock_brain.zig");
+
+// 决策状态 JSON 序列化：shell/tool 步骤形态 + last_code 可选省略。
+test "buildDecisionState：shell/tool 步骤 + last_code 省略/保留" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p = try agent_loop.parsePlan(a, "echo one\n@get_env {\"x\":1}");
+    const s1 = try buildDecisionState(a, p, 0, null, "task-7");
+    try testing.expectEqualStrings("{\"plan\":[{\"shell\":\"echo one\"},{\"tool\":{\"name\":\"get_env\",\"args_json\":\"{\\\"x\\\":1}\"}}],\"step_idx\":0,\"task\":\"task-7\"}", s1);
+
+    const s2 = try buildDecisionState(a, p, 1, 0, "task-7");
+    try testing.expect(std.mem.indexOf(u8, s2, "\"step_idx\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, s2, "\"last_code\":0") != null);
+}
+
+// 决策点全链路：mock 真 HTTP+SSE 镜像参考决策，逐步驱动 plan。
+test "decideStep：LLM 决策驱动步骤（mock 往返，chat 计数证明真实请求）" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const server = try mock.Server.start(testing.io, a, .{});
+    defer server.stop();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.port});
+    const client = brain.Client.init(testing.io, a, url, .{ .duration = .fromMilliseconds(2000) }) catch unreachable;
+
+    const p = try agent_loop.parsePlan(a, "echo one\necho two");
+    const before = server.chat_count.load(.monotonic);
+    const o1 = decideStep(a, client, "qwen3-4b-instruct", "task-7", p, 0, null);
+    try testing.expect(o1 == .action);
+    try testing.expect(o1.action == .run_shell);
+    try testing.expectEqualStrings("echo one", o1.action.run_shell);
+
+    const o2 = decideStep(a, client, "qwen3-4b-instruct", "task-7", p, 1, 0);
+    try testing.expect(o2.action == .run_shell);
+    try testing.expectEqualStrings("echo two", o2.action.run_shell);
+
+    const o3 = decideStep(a, client, "qwen3-4b-instruct", "task-7", p, 2, 0);
+    try testing.expect(o3.action == .finish);
+
+    const o4 = decideStep(a, client, "qwen3-4b-instruct", "task-7", p, 1, 1);
+    try testing.expect(o4.action == .abort);
+
+    try testing.expect(server.chat_count.load(.monotonic) - before == 4); // 4 次真实 chat
+}
+
+// 决策点兜底：脑不可达（连接拒绝）→ 参考决策仍驱动下一步。
+test "decideStep：脑不可达 → 回落参考决策" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 起一个 mock 取到已释放端口 → 连接必拒（确定性不可达）
+    const dead = try mock.Server.start(testing.io, a, .{});
+    const dead_port = dead.port;
+    dead.stop();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{dead_port});
+    const client = brain.Client.init(testing.io, a, url, .{ .duration = .fromMilliseconds(500) }) catch unreachable;
+
+    const p = try agent_loop.parsePlan(a, "echo one\necho two");
+    const o = decideStep(a, client, "qwen3-4b-instruct", "task-7", p, 0, null);
+    try testing.expect(o == .action);
+    try testing.expect(o.action == .run_shell);
+    try testing.expectEqualStrings("echo one", o.action.run_shell); // 参考决策镜像
+}
+
+// 决策点中断：client 中断标志已置 → chat 读前返回 error.Interrupted → 直退。
+test "decideStep：SIGTERM（中断标志已置）→ .interrupted 直退（不兜底）" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const server = try mock.Server.start(testing.io, a, .{});
+    defer server.stop();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.port});
+    var client = brain.Client.init(testing.io, a, url, .{ .duration = .fromMilliseconds(2000) }) catch unreachable;
+    var flag = std.atomic.Value(bool).init(true);
+    client.interrupt = &flag;
+
+    const p = try agent_loop.parsePlan(a, "echo one");
+    const o = decideStep(a, client, "qwen3-4b-instruct", "task-7", p, 0, null);
+    try testing.expect(o == .interrupted);
 }

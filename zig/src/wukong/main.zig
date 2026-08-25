@@ -102,10 +102,13 @@ fn taskCommand(root: *const std.process.Init) u8 {
 
     if (std.mem.eql(u8, sub, "spawn")) {
         // 语法：spawn <name...> [--session <id-or-name>] [--cmd <命令...> | --goal <目标...>]
-        // [--mcp-server <spec>]。name 取到首个 --session/--cmd/--goal/--mcp-server 为止；
-        // --cmd/--goal 之后的剩余参数以空格拼接（--goal 为换行分隔步骤列表，多步经引号
-        // 包裹的单个参数传入）。--cmd 与 --goal 互斥：--cmd 单步快捷、--goal 多步 plan
-        // （M2.5 ⑩）。--mcp-server 指定 MCP server（FR-4.3，bash -lc 执行）。
+        // [--mcp-server <spec>] [--brain <url>] [--brain-model <名>]。name 取到首个
+        // --session/--cmd/--goal/--mcp-server/--brain 为止；--cmd/--goal 之后的剩余参数以
+        // 空格拼接（--goal 为换行分隔步骤列表，多步经引号包裹的单个参数传入）。--cmd 与
+        // --goal 互斥：--cmd 单步快捷、--goal 多步 plan（M2.5 ⑩）。--mcp-server 指定 MCP
+        // server（FR-4.3，bash -lc 执行）。--brain 指定本地脑 base_url（FR-2：缺省 →
+        // 参考决策；置值 → LLM 决策经真实 HTTP+SSE），--brain-model 指定模型名（缺省 →
+        // 实例默认模型，mock 回显证明透传）。
         var name_parts: std.ArrayList([]const u8) = .empty;
         defer name_parts.deinit(root.gpa);
         var cmd_parts: std.ArrayList([]const u8) = .empty;
@@ -114,6 +117,8 @@ fn taskCommand(root: *const std.process.Init) u8 {
         defer goal_parts.deinit(root.gpa);
         var session_ref: ?[]const u8 = null;
         var mcp_ref: ?[]const u8 = null;
+        var brain_ref: ?[]const u8 = null;
+        var brain_model_ref: ?[]const u8 = null;
         var in_cmd = false;
         var in_goal = false;
         while (it.next()) |p| {
@@ -150,6 +155,37 @@ fn taskCommand(root: *const std.process.Init) u8 {
             if (!in_cmd and !in_goal and std.mem.startsWith(u8, p, "--mcp-server=")) {
                 mcp_ref = p["--mcp-server=".len..];
                 if (mcp_ref.?.len == 0) {
+                    usage();
+                    return 2;
+                }
+                continue;
+            }
+            // --brain-model 需在 --brain 之前判定（前者是后者前缀）
+            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--brain-model")) {
+                brain_model_ref = it.next() orelse {
+                    usage();
+                    return 2;
+                };
+                continue;
+            }
+            if (!in_cmd and !in_goal and std.mem.startsWith(u8, p, "--brain-model=")) {
+                brain_model_ref = p["--brain-model=".len..];
+                if (brain_model_ref.?.len == 0) {
+                    usage();
+                    return 2;
+                }
+                continue;
+            }
+            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--brain")) {
+                brain_ref = it.next() orelse {
+                    usage();
+                    return 2;
+                };
+                continue;
+            }
+            if (!in_cmd and !in_goal and std.mem.startsWith(u8, p, "--brain=")) {
+                brain_ref = p["--brain=".len..];
+                if (brain_ref.?.len == 0) {
                     usage();
                     return 2;
                 }
@@ -195,7 +231,7 @@ fn taskCommand(root: *const std.process.Init) u8 {
             break :blk g;
         };
         defer if (goal) |g| root.gpa.free(g);
-        return client.run(root, .{ .task_spawn = .{ .name = name, .cmd = cmd, .goal = goal, .session = session_ref, .mcp = mcp_ref } });
+        return client.run(root, .{ .task_spawn = .{ .name = name, .cmd = cmd, .goal = goal, .session = session_ref, .mcp = mcp_ref, .brain = brain_ref, .brain_model = brain_model_ref } });
     }
     if (std.mem.eql(u8, sub, "list")) {
         return client.run(root, .task_list);
@@ -253,7 +289,7 @@ fn usage() void {
         \\  wukong              查看守护进程信息（等价 wukong info）
         \\  wukong info         守护进程 pid / socket / 版本
         \\  wukong kill-server  停止守护进程
-        \\  wukong task spawn <name> [--session <会话>] [--cmd <命令> | --goal <目标>] [--mcp-server <spec>]  派生任务到会话（--cmd 单步 / --goal 换行分隔多步 / --mcp-server 接入 MCP 工具）
+        \\  wukong task spawn <name> [--session <会话>] [--cmd <命令> | --goal <目标>] [--mcp-server <spec>] [--brain <url>] [--brain-model <名>]  派生任务到会话（--cmd 单步 / --goal 换行分隔多步 / --mcp-server 接入 MCP 工具 / --brain 本地脑 LLM 决策）
         \\  wukong task list           列出任务（id/名称/状态/会话/事件数）
         \\  wukong task tree           按嵌套父链树形列出任务（含子树记账）
         \\  wukong task events <id> [--since N]  回放任务事件

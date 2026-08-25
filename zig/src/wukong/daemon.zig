@@ -604,7 +604,7 @@ fn requestFrame(s: *State, c: *Conn, line: []const u8) bool {
                     appendErr(s, c, t.id, "session_not_found", "no such session");
                     return true;
                 };
-            const task = spawnTask(s, t.name, t.cmd, t.goal, session, t.parent_task_id, t.mcp) catch |e| {
+            const task = spawnTask(s, t.name, t.cmd, t.goal, session, t.parent_task_id, t.mcp, t.brain, t.brain_model) catch |e| {
                 appendErr(s, c, t.id, "spawn_failed", @errorName(e));
                 return true;
             };
@@ -906,9 +906,11 @@ fn reaperStep(s: *State) void {
 /// session 为目标会话（事件入其台账，WUKONG env 注入会话 id）。parent_id 为
 /// 嵌套归属（阶段 3 nested wukong）：直接父任务 id（无效 → 独立任务），spawn
 /// 成功后沿祖先链做资源记账（见下）。mcp 非空时透传 `--mcp=<spec>`（FR-4.3：
-/// 实例以 bash -lc 拉起 MCP server 并注册其工具）。返回已登记的 *Task；任何失败
+/// 实例以 bash -lc 拉起 MCP server 并注册其工具）。brain 非空时透传
+/// `--brain=<url>`、`--brain-model=<名>`（FR-2 本地脑：实例以 LLM 决策，HTTP+SSE
+/// 驱动，参考决策兜底）。返回已登记的 *Task；任何失败
 /// 路径回滚登记与 running_tasks，不留 stuck 任务阻塞 exit-empty。
-fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: *Session, parent_id: ?u64, mcp: ?[]const u8) !*Task {
+fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: *Session, parent_id: ?u64, mcp: ?[]const u8, brain: ?[]const u8, brain_model: ?[]const u8) !*Task {
     if (s.running_tasks >= max_tasks) return error.ResourceLimit;
     const task = try s.gpa.create(Task);
     errdefer s.gpa.destroy(task);
@@ -947,10 +949,14 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
     const cmd_arg: ?[]const u8 = if (cmd) |c| try std.fmt.allocPrint(a, "--cmd={s}", .{c}) else null;
     const goal_arg: ?[]const u8 = if (goal) |g| try std.fmt.allocPrint(a, "--goal={s}", .{g}) else null;
     const mcp_arg: ?[]const u8 = if (mcp) |m| try std.fmt.allocPrint(a, "--mcp={s}", .{m}) else null;
+    const brain_arg: ?[]const u8 = if (brain) |b| try std.fmt.allocPrint(a, "--brain={s}", .{b}) else null;
+    const brain_model_arg: ?[]const u8 = if (brain_model) |bm| try std.fmt.allocPrint(a, "--brain-model={s}", .{bm}) else null;
     const has_cmd: usize = if (cmd_arg != null) 1 else 0;
     const has_goal: usize = if (goal_arg != null) 1 else 0;
     const has_mcp: usize = if (mcp_arg != null) 1 else 0;
-    const argv = try a.alloc([]const u8, 4 + has_cmd + has_goal + has_mcp);
+    const has_brain: usize = if (brain_arg != null) 1 else 0;
+    const has_brain_model: usize = if (brain_model_arg != null) 1 else 0;
+    const argv = try a.alloc([]const u8, 4 + has_cmd + has_goal + has_mcp + has_brain + has_brain_model);
     argv[0] = exe;
     argv[1] = "--internal-instance";
     argv[2] = uplink_arg;
@@ -958,6 +964,8 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
     if (cmd_arg) |ca| argv[4] = ca;
     if (goal_arg) |ga| argv[4 + has_cmd] = ga;
     if (mcp_arg) |ma| argv[4 + has_cmd + has_goal] = ma;
+    if (brain_arg) |ba| argv[4 + has_cmd + has_goal + has_mcp] = ba;
+    if (brain_model_arg) |bma| argv[4 + has_cmd + has_goal + has_mcp + has_brain] = bma;
 
     // WUKONG env：通知实例（及其后代 haomao→bash，因实例不重设 env 而继承）
     // 所在 socket / daemon pid / 会话 id / 本任务 id（末位供嵌套 client 识别

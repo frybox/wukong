@@ -16,7 +16,7 @@ const net = Io.net;
 pub const Command = union(enum) {
     info,
     kill_server,
-    task_spawn: struct { name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: ?[]const u8, mcp: ?[]const u8 },
+    task_spawn: struct { name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: ?[]const u8, mcp: ?[]const u8, brain: ?[]const u8 = null, brain_model: ?[]const u8 = null },
     task_list,
     task_tree,
     task_events: struct { task_id: u64, since: u64 },
@@ -140,7 +140,7 @@ fn dispatch(
                 printOut(out, "wukong: session not found\n", .{});
                 return 2;
             };
-            break :blk .{ .task_spawn = .{ .id = 1, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = sid, .parent_task_id = if (nested) |n| n.parent_task_id else null, .mcp = t.mcp } };
+            break :blk .{ .task_spawn = .{ .id = 1, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = sid, .parent_task_id = if (nested) |n| n.parent_task_id else null, .mcp = t.mcp, .brain = t.brain, .brain_model = t.brain_model } };
         },
         .task_list => .{ .task_list = .{ .id = 1 } },
         .task_tree => .{ .task_list = .{ .id = 1 } },
