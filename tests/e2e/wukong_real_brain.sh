@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
 # wukong FR-2 真实 llama-server 推理 e2e：把真实 llama-server（CPU）托管进
 # daemon，逐决策点走真实 HTTP+SSE 推理。
-#   - model serve --real 派生 llama-server（llama-server argv：--host/--port/-m/-c），
-#     health 就绪；model status 可见运行/健康/模型路径；
+#   - llama-server 为随包组件：fixture 把真实 llama-server 装成 wukong 同目录
+#     兄弟可执行（zig/zig-out/bin/llama-server），`model serve --model <GGUF>
+#     --port <端口>`（无 --bin、无 env）由 daemon 自解析派生（llama-server
+#     argv：--host/--port/-m/-c），health 就绪；model status 可见运行/健康/模型
+#     路径；
 #   - 直接 curl 验证真实推理指纹：应答 model 字段 = 传入 GGUF 路径、非流式含
 #     choices、流式含 data: 帧与 [DONE]（真模型吐词，非 mock 固定应答）；
 #   - 任务 --brain=<真实地址> → health 已接入；5M 玩具模型不吐决策 JSON →
 #     parseDecision 失败回退参考决策，步骤真实执行、instance_exit 0；
 #   - 监督：杀 llama-server → daemon 崩溃检测自动重启（restarts 递增、新 pid、
 #     恢复 healthy）；kill-server 回收脑进程；
-#   - CLI 校验：--real 缺 model/port、--real+--crash-after、非 real 带
-#     --model/--n-ctx → usage 拒绝（exit 2）。
+#   - CLI 校验：--model 缺 --port、--model+--crash-after（mock 专属）、
+#     --model+--bin（随包不接）、mock 带 --n-ctx、已移除的 --real → usage 拒绝
+#     （exit 2）。
 # 前置：本机须有 llama-server 可执行与 GGUF 模型（无 → 打印 SKIP 退出 0，
-# 门禁保持绿色；有 → 真实推理全量断言）。
+# 门禁保持绿色；有 → 真实推理全量断言）。随包 fixture 依赖 llama-server 可
+# 自行解析依赖（本机构建链 RUNPATH 指向构建目录仍存在即成立）。
 # 用法: bash wukong_real_brain.sh [wukong] [llama-server] [model]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -27,6 +32,14 @@ if [[ -z "$LLAMASERVER" || -z "$MODEL" || ! -x "$LLAMASERVER" || ! -f "$MODEL" ]
   echo "SKIP: 本机无 llama-server 可执行或 GGUF 模型（LLAMASERVER='$LLAMASERVER' MODEL='$MODEL'）；真实推理需本地资产。"
   exit 0
 fi
+
+# 随包 fixture：把真实 llama-server 装成 wukong 同目录兄弟可执行（bundled），
+# 后续 serve 无 --bin、无 env —— 证明"llama-server 随 wukong 自带"。
+BUNDLED="$REPO/zig/zig-out/bin/llama-server"
+cp -f "$LLAMASERVER" "$BUNDLED" 2>/dev/null || { echo "SKIP: 无法安装随包 llama-server 到 $BUNDLED"; exit 0; }
+chmod +x "$BUNDLED" 2>/dev/null
+# LLAMASERVER 已消费进 fixture；serve 不再注入 env → 走随包解析
+unset WUKONG_LLAMASERVER
 
 # 隔离运行目录（不与其他 e2e 共用的缺省 daemon 冲突）
 export XDG_RUNTIME_DIR="$WORK/runtime"
@@ -75,9 +88,9 @@ $W kill-server > /dev/null 2>&1
 pkill -x llama-server 2>/dev/null
 sleep 1
 
-echo "== 1. model serve --real 托管真实 llama-server + model status =="
-$W model serve --real --bin "$LLAMASERVER" --model "$MODEL" --port $PORT > "$WORK/serve.txt" 2>&1
-check "1a model_served url=...（托管成功）" "model_served url=http://127.0.0.1:$PORT" "$(cat "$WORK/serve.txt")"
+echo "== 1. model serve --model 托管随包 llama-server + model status =="
+$W model serve --model "$MODEL" --port $PORT > "$WORK/serve.txt" 2>&1
+check "1a model_served url=...（托管成功，随包解析无 --bin）" "model_served url=http://127.0.0.1:$PORT" "$(cat "$WORK/serve.txt")"
 check "1b 就绪即健康" "healthy=y" "$(cat "$WORK/serve.txt")"
 check "1c 有托管 pid" "pid=" "$(cat "$WORK/serve.txt")"
 $W model status > "$WORK/status.txt" 2>&1
@@ -119,15 +132,17 @@ NPID=$(sed -n 's/^pid=//p' <<< "$NEW")
 if [[ "$NPID" != "$SERVED_PID" ]]; then ok "4c 重启后新 pid（$NPID ≠ $SERVED_PID）"; else bad "4c 重启后 pid 未变"; fi
 check "4d 重启后模型路径保持" "$MODEL" "$NEW"
 
-echo "== 5. CLI 校验：真实后端参数组合拒绝 =="
-$W model serve --real --bin "$LLAMASERVER" --port $PORT > "$WORK/c1.txt" 2>&1
-[[ $? -eq 2 ]] && ok "5a --real 缺 --model → usage（exit 2）" || bad "5a --real 缺 --model 未拒绝"
-$W model serve --real --bin "$LLAMASERVER" --model "$MODEL" > "$WORK/c2.txt" 2>&1
-[[ $? -eq 2 ]] && ok "5b --real 缺 --port → usage（exit 2）" || bad "5b --real 缺 --port 未拒绝"
-$W model serve --real --bin "$LLAMASERVER" --model "$MODEL" --port $PORT --crash-after 3 > "$WORK/c3.txt" 2>&1
-[[ $? -eq 2 ]] && ok "5c --real + --crash-after（mock 专属）→ usage（exit 2）" || bad "5c --real + --crash-after 未拒绝"
-$W model serve --model "$MODEL" > "$WORK/c4.txt" 2>&1
-[[ $? -eq 2 ]] && ok "5d 非 real 带 --model → usage（exit 2）" || bad "5d 非 real 带 --model 未拒绝"
+echo "== 5. CLI 校验：真实/随包参数组合拒绝 =="
+$W model serve --model "$MODEL" > "$WORK/c1.txt" 2>&1
+[[ $? -eq 2 ]] && ok "5a --model 缺 --port → usage（exit 2）" || bad "5a --model 缺 --port 未拒绝"
+$W model serve --model "$MODEL" --port $PORT --crash-after 3 > "$WORK/c2.txt" 2>&1
+[[ $? -eq 2 ]] && ok "5b --model + --crash-after（mock 专属）→ usage（exit 2）" || bad "5b --model + --crash-after 未拒绝"
+$W model serve --model "$MODEL" --bin "$LLAMASERVER" --port $PORT > "$WORK/c3.txt" 2>&1
+[[ $? -eq 2 ]] && ok "5c --model + --bin（随包不接）→ usage（exit 2）" || bad "5c --model + --bin 未拒绝"
+$W model serve --n-ctx 2048 > "$WORK/c4.txt" 2>&1
+[[ $? -eq 2 ]] && ok "5d mock 带 --n-ctx（真实专属）→ usage（exit 2）" || bad "5d mock 带 --n-ctx 未拒绝"
+$W model serve --real --model "$MODEL" --port $PORT > "$WORK/c5.txt" 2>&1
+[[ $? -eq 2 ]] && ok "5e 已移除的 --real → 未知参数 usage（exit 2）" || bad "5e --real 未拒绝"
 
 echo "== 6. 收尾：kill-server 回收 daemon 与真实脑进程 =="
 $W kill-server > /dev/null 2>&1

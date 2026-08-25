@@ -770,7 +770,7 @@ fn requestFrame(s: *State, c: *Conn, line: []const u8) bool {
         .brain_serve => |b| {
             // 托管/收养本地脑（FR-2）：阻塞等待就绪（动态端口学习 + 健康门）。
             // 失败 → 行级报错（连接保留，client 可查 brain_status）。
-            const ok = serveBrain(s, c.arena.allocator(), b.id, b.bin, b.port, b.crash_after, b.real, b.model, b.n_ctx) catch |e| {
+            const ok = serveBrain(s, c.arena.allocator(), b.id, b.bin, b.port, b.crash_after, b.model, b.n_ctx) catch |e| {
                 appendErr(s, c, b.id, "brain_serve_failed", @errorName(e));
                 return true;
             };
@@ -1362,13 +1362,29 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
 // 本地脑托管（FR-2，M1c）
 // ============================================================
 
+/// 解析真实后端的随包 llama-server 可执行：env WUKONG_LLAMASERVER（非空）优先
+/// （测试/开发覆盖），否则 wukong 可执行同目录的兄弟 llama-server；均不可得 →
+/// BrainServerMissing。返回路径归调用方（此处 s.gpa）所有。
+fn resolveBrainServer(s: *State, a: std.mem.Allocator) ![]u8 {
+    if (s.environ.get("WUKONG_LLAMASERVER")) |p| {
+        if (p.len > 0) return a.dupe(u8, p);
+    }
+    const bundled = try platform.siblingExePath(a, "llama-server");
+    if (!platform.fileExists(bundled)) {
+        a.free(bundled);
+        return error.BrainServerMissing;
+    }
+    return bundled;
+}
+
 /// 托管/收养本地脑（brain_serve）：幂等（已托管 → 等就绪返回当前状态）、
 /// 收养校验（端口文件 + 健康探测）、自拉（spawn + 就绪等待）。bin 为
 /// 连接 arena 切片（随连接结束失效），此处 dupe 进 gpa 长生命周期。
-/// real=true（真实 llama-server 后端）：bin 为 llama-server 可执行、model 为
-/// GGUF 路径（必需）、n_ctx 上下文长度（0 → daemon 缺省）、crash_after 须为
-/// null（mock 专属注入概念）。真实后端要求固定端口（无端口文件机制）。
-fn serveBrain(s: *State, a: std.mem.Allocator, id: u64, bin: ?[]const u8, port: ?u16, crash_after: ?u64, real: bool, model: ?[]const u8, n_ctx: u64) !ipc.BrainServeOk {
+/// model 非空 → 真实 llama-server 后端（随包可执行，daemon 自 wukong 同目录
+/// 解析、bin 不接）、GGUF 路径必需、n_ctx 上下文长度（0 → daemon 缺省）、
+/// crash_after 须为 null（mock 专属注入概念）、须固定端口（无端口文件机制）。
+fn serveBrain(s: *State, a: std.mem.Allocator, id: u64, bin: ?[]const u8, port: ?u16, crash_after: ?u64, model: ?[]const u8, n_ctx: u64) !ipc.BrainServeOk {
+    const real = model != null;
     // 幂等：已托管（含收养）→ 等就绪后返回当前状态（重复 serve 不改配置）。
     if (s.brain.want_running) {
         _ = waitBrainReady(s);
@@ -1402,8 +1418,9 @@ fn serveBrain(s: *State, a: std.mem.Allocator, id: u64, bin: ?[]const u8, port: 
         }
         platform.unlinkPath(s.paths.brain_port);
     } else |_| {}
-    // 自拉：dupe bin（缺省 → 兄弟 wukong-brain-mock）→ 置托管目标 → spawn。
-    const new_bin = if (bin) |b| try s.gpa.dupe(u8, b) else try platform.siblingExePath(s.gpa, "wukong-brain-mock");
+    // 自拉：mock 缺省 → 兄弟 wukong-brain-mock；真实后端 → 随包 llama-server
+    // （env WUKONG_LLAMASERVER 覆盖，否则 wukong 同目录兄弟可执行）→ 置托管目标 → spawn。
+    const new_bin = if (real) try resolveBrainServer(s, s.gpa) else if (bin) |b| try s.gpa.dupe(u8, b) else try platform.siblingExePath(s.gpa, "wukong-brain-mock");
     if (s.brain.bin) |old| s.gpa.free(old);
     s.brain.bin = new_bin;
     // 真实后端：模型路径 dupe 进 gpa 长生命周期。

@@ -431,7 +431,6 @@ fn modelCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
         var bin: ?[]const u8 = null;
         var port: ?u16 = null;
         var crash_after: ?u64 = null;
-        var real = false;
         var model: ?[]const u8 = null;
         var n_ctx: u64 = 0;
         while (it.next()) |p| {
@@ -474,8 +473,6 @@ fn modelCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
                     usage(lang);
                     return 2;
                 };
-            } else if (std.mem.eql(u8, p, "--real")) {
-                real = true;
             } else if (std.mem.eql(u8, p, "--model")) {
                 model = it.next() orelse {
                     usage(lang);
@@ -506,19 +503,20 @@ fn modelCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
                 return 2;
             }
         }
-        // 真实 llama-server 后端校验：须给 bin（llama-server 可执行）/ model（GGUF）/
-        // port（llama-server 无 --port-file，daemon 按固定端口健康探测）；
-        // crash_after 为 mock 专用崩溃注入，真实后端不接受。
-        if (real) {
-            if (bin == null or model == null or port == null or crash_after != null) {
+        // 真实 llama-server 后端（model 非空即真实）：须显式固定端口（llama-server
+        // 无 --port-file，daemon 按固定端口健康探测）；llama-server 为随包可执行
+        // （daemon 自 wukong 同目录解析，不接受 --bin）；crash_after 为 mock 专属
+        // 崩溃注入，真实后端不接受。mock 模式不接受 --model 之外的真实参数。
+        if (model != null) {
+            if (bin != null or port == null or crash_after != null) {
                 usage(lang);
                 return 2;
             }
-        } else if (model != null or n_ctx != 0) {
+        } else if (n_ctx != 0) {
             usage(lang);
             return 2;
         }
-        return client.run(root, .{ .model_serve = .{ .bin = bin, .port = port, .crash_after = crash_after, .real = real, .model = model, .n_ctx = n_ctx } }, lang);
+        return client.run(root, .{ .model_serve = .{ .bin = bin, .port = port, .crash_after = crash_after, .model = model, .n_ctx = n_ctx } }, lang);
     }
 
     usage(lang);
