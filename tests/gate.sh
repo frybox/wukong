@@ -48,6 +48,7 @@ run_suite "e2e nested"       bash "$REPO/tests/e2e/wukong_nested.sh" "$W"
 run_suite "e2e agent_loop"   bash "$REPO/tests/e2e/wukong_agent_loop.sh" "$W"
 run_suite "e2e tools_mcp"    bash "$REPO/tests/e2e/wukong_tools_mcp.sh" "$W"
 run_suite "e2e brain (FR-2)" bash "$REPO/tests/e2e/wukong_brain.sh" "$W" "$MOCK"
+run_suite "e2e haomao pty"   bash "$REPO/tests/e2e/haomao_pty.sh" "$REPO/zig/zig-out/bin/haomao"
 run_suite "crash 注入"       bash "$REPO/tests/crash/wukong_crash.sh" "$W"
 # bench 自建 ReleaseFast 前缀树（zig-out-bench，不动 Debug 产物），不接二进制路径。
 run_suite "bench (NFR-1)"    bash "$REPO/tests/bench/wukong_bench.sh"

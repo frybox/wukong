@@ -16,8 +16,10 @@
 const std = @import("std");
 const Io = std.Io;
 const posix = std.posix;
+const linux = std.os.linux;
 const builtin = @import("builtin");
 const protocol = @import("protocol.zig");
+const tty = @import("pty.zig");
 
 // ============================================================
 // 帧发射器
@@ -153,6 +155,10 @@ pub const Task = struct {
     child: ?*std.process.Child = null,
     pid: i64 = 0,
     start: Io.Timestamp = .zero,
+    /// FR-5.2 终端语义：execute 带 pty 字段时由 main 在建任务前打开；
+    /// null → 默认 pipe。master 所有权归 run()（defer 关闭），
+    /// 主线程 stdin/resize 帧并发写 master。
+    pty: ?tty.Pty = null,
 };
 
 /// 把解析结果深拷贝进任务自己的 arena——行级 arena 随分发返回即回收，
@@ -178,17 +184,36 @@ pub fn copyReq(a: std.mem.Allocator, r: protocol.Execute) std.mem.Allocator.Erro
 /// worker 线程主体。同步调用（测试）同样成立：函数即任务。
 pub fn run(t: *Task) void {
     defer t.arena.deinit(); // argv/env/stdin_data 的唯一回收点
+    // pty 模式：master 由本函数统一收尾关闭（drainMaster 只读不关），
+    // 保证主线程 stdin/resize 帧在整个任务存活期写的是有效 fd
+    defer if (t.pty) |*p| {
+        _ = linux.close(p.master);
+        _ = linux.close(p.slave);
+    };
 
     // ---- env：增量合并（§5：不清空继承环境） ----
     var env_map: ?std.process.Environ.Map = null;
     defer if (env_map) |*m| m.deinit();
     var opts: std.process.SpawnOptions = .{
         .argv = t.req.argv,
-        .stdin = if (t.req.stdin_data != null) .pipe else .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
+        .stdin = undefined,
+        .stdout = undefined,
+        .stderr = undefined,
         .cwd = if (t.req.cwd) |c| .{ .path = c } else .inherit,
     };
+    if (t.pty) |*p| {
+        // pty 数据面：slave 作子进程 0/1/2（isatty=true，TIOCGWINSZ 可读），
+        // master 桥接 stdin/output/resize（§5 FR-5.2）。无会话首进程/
+        // 前台进程组语义（std.process.SpawnOptions 无 ctty），M1 接受。
+        const slv: Io.File = .{ .handle = p.slave, .flags = .{ .nonblocking = false } };
+        opts.stdin = .{ .file = slv };
+        opts.stdout = .{ .file = slv };
+        opts.stderr = .{ .file = slv };
+    } else {
+        opts.stdin = if (t.req.stdin_data != null) .pipe else .ignore;
+        opts.stdout = .pipe;
+        opts.stderr = .pipe;
+    }
     if (t.req.env.len > 0) {
         env_map = std.process.Environ.Map.init(t.gpa);
         const base = t.env_base;
@@ -220,14 +245,26 @@ pub fn run(t: *Task) void {
     t.pid = if (child.id) |id| @intCast(id) else 0;
     registerActive(t.pid);
 
+    // pty 模式：父进程释放 slave 副本——子进程退出（slave 全关）时
+    // master 读返回 EIO，drainMaster 自退；master 继续留给主线程 stdin/resize
+    if (t.pty) |*p| {
+        _ = linux.close(p.slave);
+        p.slave = -1;
+    }
+
     {
         const line = protocol.started(t.gpa, t.req.id, @intCast(@max(0, t.pid))) catch null;
         if (line) |l| t.emitter.emitOwned(t.gpa, l);
     }
 
-    // ---- stdin 一次性注入（§5：写完即关） ----
+    // ---- stdin 一次性注入（§5：写完即关）----
     if (t.req.stdin_data) |data| {
-        if (child.stdin) |f| {
+        if (t.pty) |*p| {
+            var wbuf: [4096]u8 = undefined;
+            var fw: Io.File.Writer = .init(.{ .handle = p.master, .flags = .{ .nonblocking = false } }, t.io, &wbuf);
+            fw.interface.writeAll(data) catch {}; // 子进程早退：写失败忽略
+            fw.interface.flush() catch {};
+        } else if (child.stdin) |f| {
             child.stdin = null; // 取走置空：wait() 收尾不再重复 close
             var wbuf: [4096]u8 = undefined;
             var fw: Io.File.Writer = .init(f, t.io, &wbuf);
@@ -237,28 +274,39 @@ pub fn run(t: *Task) void {
         }
     }
 
-    // ---- 双管道：取走读端，drain 线程接管 ----
-    const out_file = child.stdout orelse return abort(t, &child, "no stdout pipe");
-    child.stdout = null;
-    const err_file = child.stderr orelse {
-        out_file.close(t.io);
-        return abort(t, &child, "no stderr pipe");
-    };
-    child.stderr = null;
+    // ---- 输出通道：pty 单 master 流（stdout+stderr 合一，stream 记 stdout）；
+    //      pipe 双管道（§4 流式语义） ----
+    var out_th: ?std.Thread = null;
+    var err_th: ?std.Thread = null;
+    if (t.pty) |*p| {
+        out_th = std.Thread.spawn(.{}, drainMaster, .{
+            t, "stdout", Io.File{ .handle = p.master, .flags = .{ .nonblocking = false } },
+        }) catch {
+            return abort(t, &child, "thread spawn failed");
+        };
+    } else {
+        const out_file = child.stdout orelse return abort(t, &child, "no stdout pipe");
+        child.stdout = null;
+        const err_file = child.stderr orelse {
+            out_file.close(t.io);
+            return abort(t, &child, "no stderr pipe");
+        };
+        child.stderr = null;
 
-    const out_th = std.Thread.spawn(.{}, drain, .{ t, "stdout", out_file }) catch {
-        out_file.close(t.io);
-        err_file.close(t.io);
-        return abort(t, &child, "thread spawn failed");
-    };
-    const err_th = std.Thread.spawn(.{}, drain, .{ t, "stderr", err_file }) catch {
-        err_file.close(t.io); // out_th 持有 out_file，等它 EOF 自退
-        out_th.join();
-        return abort(t, &child, "thread spawn failed");
-    };
+        out_th = std.Thread.spawn(.{}, drain, .{ t, "stdout", out_file }) catch {
+            out_file.close(t.io);
+            err_file.close(t.io);
+            return abort(t, &child, "thread spawn failed");
+        };
+        err_th = std.Thread.spawn(.{}, drain, .{ t, "stderr", err_file }) catch {
+            err_file.close(t.io); // out_th 持有 out_file，等它 EOF 自退
+            out_th.?.join();
+            return abort(t, &child, "thread spawn failed");
+        };
+    }
     const wd_th = std.Thread.spawn(.{}, watchdog, .{t}) catch {
-        err_th.join();
-        out_th.join();
+        if (err_th) |th| th.join();
+        if (out_th) |th| th.join();
         return abort(t, &child, "thread spawn failed");
     };
 
@@ -268,8 +316,8 @@ pub fn run(t: *Task) void {
 
     // 输出必须先于 exited 排干（EOF 由子进程死亡触发，此处 join 立即返回）
     wd_th.join();
-    out_th.join();
-    err_th.join();
+    if (out_th) |th| th.join();
+    if (err_th) |th| th.join();
 
     clearActive();
 
@@ -304,8 +352,7 @@ fn abort(t: *Task, child: *std.process.Child, why: []const u8) void {
 /// 非法 UTF-8 块由协议层整块 base64（§6）。
 /// readStreaming 直读：读到多少发多少（readSliceShort 会攒满 64 KiB 才返回，
 /// 破坏 §4 流式语义——长时间存活的子进程将迟迟收不到 output 帧）。
-fn drain(t: *Task, stream: []const u8, file: Io.File) void {
-    defer file.close(t.io);
+fn drainLoop(t: *Task, stream: []const u8, file: Io.File) void {
     var chunk: [protocol.max_chunk_bytes]u8 = undefined;
     while (true) {
         const n = file.readStreaming(t.io, &.{&chunk}) catch return; // EOF/读错误：放弃剩余
@@ -314,6 +361,18 @@ fn drain(t: *Task, stream: []const u8, file: Io.File) void {
             t.emitter.emitOwned(t.gpa, line);
         } else |_| {} // OOM：丢块保命
     }
+}
+
+/// pipe 读端 drain：读端归本线程所有，EOF 即 close。
+fn drain(t: *Task, stream: []const u8, file: Io.File) void {
+    defer file.close(t.io);
+    drainLoop(t, stream, file);
+}
+
+/// pty master drain：与 drain 同语义，但不关 master——所有权归 run()
+/// 的 defer（主线程 stdin/resize 帧并发写 master，不能抢着关）。
+fn drainMaster(t: *Task, stream: []const u8, file: Io.File) void {
+    drainLoop(t, stream, file);
 }
 
 /// 10ms 轮询：驱动方信号精确转发（不升级）+ timeout/driver_gone 升级击杀。
@@ -507,6 +566,65 @@ test "run：stdin_data 注入——cat 读到内容后 EOF" {
     const fs = try parseFrames(a, try h.aw.toOwnedSlice());
     try testing.expectEqualStrings("injected\n", fs[1].object.get("data").?.string);
     try testing.expectEqual(@as(i64, 0), fs[2].object.get("term").?.object.get("code").?.integer);
+}
+
+test "run：pty 模式——slave 作 0/1/2（isatty 成立），stdin_data 经 master 注入（FR-5.2）" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var h: Harness = undefined;
+    h.setup(a, testing.io, .{
+        .id = 9,
+        .argv = &.{ "sh", "-c", "test -t 0 && test -t 1 && test -t 2 && echo tty && read line && echo got:$line" },
+        .stdin_data = "hi-pty\n",
+        .pty = .{ .cols = 80, .rows = 24 },
+    });
+    h.task.pty = tty.open(.{ .cols = 80, .rows = 24 }) catch return error.SkipZigTest;
+    executor_run(&h);
+
+    const fs = try parseFrames(a, try h.aw.toOwnedSlice());
+    var tty_seen = false;
+    var got_seen = false;
+    for (fs) |f| {
+        if (!std.mem.eql(u8, frameType(f), "output")) continue;
+        const d = f.object.get("data").?.string;
+        // pty 输出 post-processing（ONLCR/echo）会把 \n 变 \r\n，用包含断言
+        if (std.mem.indexOf(u8, d, "tty") != null) tty_seen = true;
+        if (std.mem.indexOf(u8, d, "got:hi-pty") != null) got_seen = true;
+    }
+    try testing.expect(tty_seen); // 0/1/2 都是终端
+    try testing.expect(got_seen); // stdin 经 master 到达子进程
+    const last = fs[fs.len - 1];
+    try testing.expectEqualStrings("exited", frameType(last));
+    try testing.expectEqual(@as(i64, 0), last.object.get("term").?.object.get("code").?.integer);
+}
+
+test "run：pty 初始尺寸——子进程 stty size 读到打开时尺寸（FR-5.2）" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var h: Harness = undefined;
+    h.setup(a, testing.io, .{
+        .id = 10,
+        .argv = &.{ "sh", "-c", "stty size" },
+        .pty = .{ .cols = 200, .rows = 50 },
+    });
+    h.task.pty = tty.open(.{ .cols = 200, .rows = 50 }) catch return error.SkipZigTest;
+    executor_run(&h);
+
+    const fs = try parseFrames(a, try h.aw.toOwnedSlice());
+    var size_seen = false;
+    for (fs) |f| {
+        if (!std.mem.eql(u8, frameType(f), "output")) continue;
+        if (std.mem.indexOf(u8, f.object.get("data").?.string, "50 200") != null) size_seen = true;
+    }
+    try testing.expect(size_seen); // stty size 输出 "rows cols"
+    const last = fs[fs.len - 1];
+    try testing.expectEqual(@as(i64, 0), last.object.get("term").?.object.get("code").?.integer);
 }
 
 test "run：env 增量合并——覆盖请求键、保留基底键" {

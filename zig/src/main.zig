@@ -11,6 +11,7 @@ const posix = std.posix;
 const builtin = @import("builtin");
 const protocol = @import("protocol.zig");
 const executor = @import("executor.zig");
+const tty = @import("pty.zig");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -188,6 +189,46 @@ fn dispatch(s: *Server, buf: []const u8) ?u8 {
             act.ctrl.requested_sig.store(g.sig.posixNumber(), .release);
             return null;
         },
+        .stdin => |sm| {
+            if (!s.handshaked) return preHandshake(s);
+            reapIfDone(s);
+            const act = s.active orelse {
+                s.emitter.errorf(s.gpa, sm.id, "out_of_order", "no active task");
+                return null;
+            };
+            if (act.task.req.id != sm.id) {
+                s.emitter.errorf(s.gpa, sm.id, "out_of_order", "id does not match active task");
+                return null;
+            }
+            const p = act.task.pty orelse {
+                s.emitter.errorf(s.gpa, sm.id, "unsupported_feature", "stdin streaming requires pty");
+                return null;
+            };
+            // 流式写 master：子进程退出后写失败（EIO/EBADF）——忽略，尽力而为
+            var wbuf: [4096]u8 = undefined;
+            var fw: Io.File.Writer = .init(.{ .handle = p.master, .flags = .{ .nonblocking = false } }, s.io, &wbuf);
+            fw.interface.writeAll(sm.data) catch {};
+            fw.interface.flush() catch {};
+            return null;
+        },
+        .resize => |rz| {
+            if (!s.handshaked) return preHandshake(s);
+            reapIfDone(s);
+            const act = s.active orelse {
+                s.emitter.errorf(s.gpa, rz.id, "out_of_order", "no active task");
+                return null;
+            };
+            if (act.task.req.id != rz.id) {
+                s.emitter.errorf(s.gpa, rz.id, "out_of_order", "id does not match active task");
+                return null;
+            }
+            var p = act.task.pty orelse {
+                s.emitter.errorf(s.gpa, rz.id, "unsupported_feature", "resize requires pty");
+                return null;
+            };
+            p.setSize(.{ .cols = rz.cols, .rows = rz.rows }) catch {};
+            return null;
+        },
         .shutdown => |sd| {
             if (!s.handshaked) return preHandshake(s);
             reapIfDone(s);
@@ -223,6 +264,7 @@ fn startTask(s: *Server, e: protocol.Execute) ?u8 {
         .ctrl = ctrl,
         .req = undefined,
         .env_base = s.root.environ_map,
+        .pty = null,
     };
     task.arena = std.heap.ArenaAllocator.init(s.gpa);
     task.req = executor.copyReq(task.arena.allocator(), e) catch {
@@ -231,6 +273,17 @@ fn startTask(s: *Server, e: protocol.Execute) ?u8 {
         s.gpa.destroy(ctrl);
         return s.internalErr();
     };
+    // FR-5.2：execute 带 pty 字段 → 主线程建 PTY。打开失败（无 /dev/ptmx、
+    // 平台不支持等）→ 请求级 error，任务不启动；非 pty 保持默认 pipe。
+    if (e.pty) |size| {
+        task.pty = tty.open(.{ .cols = size.cols, .rows = size.rows }) catch |err| {
+            s.emitter.errorf(s.gpa, e.id, "pty_open_failed", @errorName(err));
+            task.arena.deinit();
+            s.gpa.destroy(task);
+            s.gpa.destroy(ctrl);
+            return null;
+        };
+    }
     const th = std.Thread.spawn(.{}, executor.run, .{task}) catch {
         task.arena.deinit(); // worker 未启动，arena 归此处回收
         s.gpa.destroy(task);

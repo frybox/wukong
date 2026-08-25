@@ -41,7 +41,9 @@ haomao 的唯一对外协议：驱动方（wukong、任意 supervisor、脚本�
 | `hello` | `protocol_version` | 首帧 |
 | `ping` | `id` | ready 后任意空闲时刻 |
 | `execute` | 见 §5 | ready 后（严格串行，见 §7） |
-| `signal` | `id`, `sig`, `scope?` | **活动任务期间唯一合法帧** |
+| `signal` | `id`, `sig`, `scope?` | 活动任务期间（见 §7） |
+| `stdin` | `id`, `data` | 活动 pty 任务期间（流式输入，见 §5.1） |
+| `resize` | `id`, `cols`, `rows` | 活动 pty 任务期间（改终端尺寸，见 §5.1） |
 | `shutdown` | `id` | 空闲时刻 |
 
 事件（haomao → 驱动方）：
@@ -60,7 +62,7 @@ haomao 的唯一对外协议：驱动方（wukong、任意 supervisor、脚本�
 公共约定：
 
 - `id`：请求序号，u64，由驱动方分配；关联事件原样带回。M1 串行模型下仅作对账，未来多路复用时升级为关联键（additive）。
-- 未知字段**一律忽略**（前向兼容）；已知但当前版本不支持的保留字段（如 `pty`、`limits`）非空时 → `error(unsupported_feature)`，任务不启动。
+- 未知字段**一律忽略**（前向兼容）；已知但当前版本不支持的保留字段（`limits`）非空时 → `error(unsupported_feature)`，任务不启动。
 - 未知 `type` → `error(unknown_method)`，不致命，协议继续。
 
 ## 5. execute 请求
@@ -82,8 +84,21 @@ haomao 的唯一对外协议：驱动方（wukong、任意 supervisor、脚本�
 | `stdin_encoding` | `"utf8"`（默认）/`"base64"` | `stdin_data` 的编码；二进制安全 |
 | `timeout_ms` | u32? | 软超时：到期 haomao 对树升级击杀（TERM → `grace_ms` → KILL），`kill_reason:"timeout"` |
 | `grace_ms` | u32?（默认 2000） | 升级击杀的 TERM 宽限 |
-| `pty` | 保留 | M2（FR-5.2）；非 null → `unsupported_feature` |
+| `pty` | object? | 终端语义（FR-5.2）：`{"cols":u16?,"rows":u16?}`，缺省 80×24。非 null 时子进程的 0/1/2 接到伪终端 slave（isatty 成立、`stty size` 读到打开时尺寸），haomao 经 master 流式转发输出（`output`），驱动方可用 `stdin` 帧写输入、`resize` 帧改尺寸（见 §5.1）；不设会话首领/控制终端，SIGWINCH 由驱动方显式 `resize` 表达。缺省 = 管道模式（非 tty） |
 | `limits` | 保留 | 资源限额（FR-6.3 / FR-7.2）；同上 |
+
+### 5.1 流式 stdin 与 resize（pty 任务）
+
+`pty` 任务的活动期间（`started`…`exited`），驱动方可以发：
+
+```json
+→ {"type":"stdin","id":7,"data":"hello\n"}
+→ {"type":"resize","id":7,"cols":132,"rows":43}
+```
+
+- `stdin.data`：UTF-8 明文，经 master 写入子进程 stdin；不携带 EOF 语义（EOF 由任务终结表达）。写入 best-effort：任务已终结后写入被静默丢弃。
+- `resize`：经 TIOCSWINSZ 改 master 窗口尺寸；子进程于下次读取时经 SIGWINCH / `stty size` 观察到。对非 pty 任务，`stdin` / `resize` → `error(unsupported_feature)`。
+- `data` 单帧 ≤ 1 MiB（同 §2 行长上限）；无独立 `stdin_encoding`，当前仅 UTF-8（二进制经 base64 待 additive）。
 
 ## 6. 输出编码与二进制安全
 
@@ -93,7 +108,7 @@ haomao 的唯一对外协议：驱动方（wukong、任意 supervisor、脚本�
 
 ## 7. 顺序模型（M1：严格串行）
 
-- 同一 haomao 实例同一时刻**至多一个**活动 `execute`：`started`…`exited` 完结前，非 `signal` 请求 → `error(out_of_order)`。
+- 同一 haomao 实例同一时刻**至多一个**活动 `execute`：`started`…`exited` 完结前，非 `signal` / `stdin` / `resize` 请求 → `error(out_of_order)`。
 - 请求按行顺序处理；驱动方可以预写多行（如 execute + shutdown 连写），haomao 按序消化。
 - 多任务并发 = 驱动方拉起 N 个 haomao 实例（产品方向 6.4 拓扑规则）。多路复用（单实例并发任务）留待 v1+ 以 additive 方式评估，不承诺。
 
@@ -147,7 +162,8 @@ haomao 的唯一对外协议：驱动方（wukong、任意 supervisor、脚本�
 | `out_of_order` | 请求级 | 继续服务（握手前收到 → 退出码 2） |
 | `unknown_method` | 请求级 | 继续服务 |
 | `invalid_params` | 请求级 | 继续服务（缺 argv、空 argv、坏编码…） |
-| `unsupported_feature` | 请求级 | 继续服务（pty / limits 非 null） |
+| `unsupported_feature` | 请求级 | 继续服务（`limits` 非 null，或非 pty 任务收 `stdin`/`resize`） |
+| `pty_open_failed` | 请求级 | 继续服务（pty 请求但伪终端打开失败；`exited` 不发） |
 | `spawn_failed` | 请求级 | 继续服务（找不到可执行文件等；`exited` 不发） |
 | `internal` | 协议级 | 退出码 3 |
 
@@ -172,9 +188,11 @@ haomao 自身退出码：`0` 干净（shutdown / stdin EOF 排干）；`2` 协�
 8. 驱动方消失：启动任务后关闭 stdin → 树被升级击杀 → haomao 退出 0，无 orphan。
 9. 二进制输出：子进程输出 \xff\xfe 字节 → 对应块 encoding:base64，重组后逐字节一致。
 10. 大输出：>64 KiB 输出分多块，重组完整。
-11. 非法 JSON 行 / 未知 type / 缺 argv / pty 非 null → 对应 error code，协议不中断（协议级除外）。
+11. 非法 JSON 行 / 未知 type / 缺 argv / `limits` 非 null → 对应 error code，协议不中断（协议级除外）。
 12. stdin_data 注入：子进程 cat 读到注入内容后 EOF。
 13. signal 转发：活动任务 signal(TERM) → signaled 回执 + term(signaled,SIGTERM) + kill_reason:driver。
+14. pty 任务：pty {200,50} → 子进程 isatty(0/1/2) 全真、`stty size` 读到 "50 200"；`stdin` 帧注入回显；`resize` {132,43} → `stty size` 读到 "43 132"。
+15. pty 时序错误：非 pty 任务收 `stdin`/`resize` → `unsupported_feature`；pty 任务 `id` 不匹配 / 无活动任务 → `out_of_order`。
 
 ## 12. 演进政策
 

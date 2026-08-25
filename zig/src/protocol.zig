@@ -81,6 +81,12 @@ pub const Sig = enum {
 
 pub const EnvPair = struct { key: []const u8, value: []const u8 };
 
+/// execute 帧的 pty 对象（FR-5.2）：请求终端语义任务。cols/rows 缺省 80×24。
+pub const PtyOpts = struct {
+    cols: u16 = 80,
+    rows: u16 = 24,
+};
+
 pub const Execute = struct {
     id: u64,
     argv: []const []const u8,
@@ -90,6 +96,9 @@ pub const Execute = struct {
     stdin_data: ?[]const u8 = null,
     timeout_ms: ?u32 = null,
     grace_ms: u32 = default_grace_ms,
+    /// 终端语义 opt-in：非 null → 建 pty（slave 作子进程 0/1/2，master 桥接
+    /// stdin/resize/output 帧）；null → 默认 pipe（回归面，§5）。
+    pty: ?PtyOpts = null,
 };
 
 pub const Request = union(enum) {
@@ -97,6 +106,10 @@ pub const Request = union(enum) {
     ping: struct { id: u64 },
     execute: Execute,
     signal: struct { id: u64, sig: Sig },
+    /// 流式 stdin 帧（FR-5.2）：仅 pty 任务合法——写 master 输入队列。
+    stdin: struct { id: u64, data: []const u8 },
+    /// resize 帧（FR-5.2）：仅 pty 任务合法——TIOCSWINSZ 到 master。
+    resize: struct { id: u64, cols: u16, rows: u16 },
     shutdown: struct { id: u64 },
 };
 
@@ -187,6 +200,18 @@ pub fn parse(a: std.mem.Allocator, line: []const u8) Error!Request {
     if (std.mem.eql(u8, type_name, "execute")) {
         return .{ .execute = try parseExecute(a, obj) };
     }
+    if (std.mem.eql(u8, type_name, "stdin")) {
+        const data_v = obj.get("data") orelse return error.InvalidParams;
+        if (data_v != .string) return error.InvalidParams;
+        return .{ .stdin = .{ .id = try reqId(obj), .data = data_v.string } };
+    }
+    if (std.mem.eql(u8, type_name, "resize")) {
+        return .{ .resize = .{
+            .id = try reqId(obj),
+            .cols = try intField(obj.get("cols") orelse return error.InvalidParams, u16),
+            .rows = try intField(obj.get("rows") orelse return error.InvalidParams, u16),
+        } };
+    }
     return error.UnknownMethod;
 }
 
@@ -254,11 +279,17 @@ fn parseExecute(a: std.mem.Allocator, obj: std.json.ObjectMap) Error!Execute {
         if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32)) return error.InvalidParams;
         req.grace_ms = @intCast(v.integer);
     }
+    // pty opt-in（FR-5.2）：{cols, rows} 对象；缺省 80×24。
+    if (obj.get("pty")) |v| {
+        if (v != .object) return error.InvalidParams;
+        var opts: PtyOpts = .{};
+        if (v.object.get("cols")) |c| opts.cols = try intField(c, u16);
+        if (v.object.get("rows")) |r| opts.rows = try intField(r, u16);
+        req.pty = opts;
+    }
     // 保留字段：非 null → unsupported_feature，任务不启动（§4）
-    for ([_][]const u8{ "pty", "limits" }) |reserved| {
-        if (obj.get(reserved)) |v| {
-            if (v != .null) return error.UnsupportedFeature;
-        }
+    if (obj.get("limits")) |v| {
+        if (v != .null) return error.UnsupportedFeature;
     }
     return req;
 }
@@ -300,6 +331,7 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
             if (e.stdin_data) |data| try obj.put(a, "stdin_data", .{ .string = data });
             if (e.timeout_ms) |t| try obj.put(a, "timeout_ms", .{ .integer = t });
             try obj.put(a, "grace_ms", .{ .integer = e.grace_ms });
+            if (e.pty) |p| try obj.put(a, "pty", .{ .object = try ptyObj(a, p) });
             // 包成 Value 走 jsonStringify（直接传裸 ObjectMap 会让 Stringify
             // 序列化 HashMap 内部结构，见 Value.jsonStringify 的 .object 分支）
             break :blk std.json.Stringify.valueAlloc(a, std.json.Value{ .object = obj }, SO);
@@ -310,8 +342,27 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
             .id = s.id,
             .sig = @tagName(s.sig),
         }, SO),
+        .stdin => |st| std.json.Stringify.valueAlloc(a, .{
+            .type = "stdin",
+            .id = st.id,
+            .data = st.data,
+        }, SO),
+        .resize => |rz| std.json.Stringify.valueAlloc(a, .{
+            .type = "resize",
+            .id = rz.id,
+            .cols = rz.cols,
+            .rows = rz.rows,
+        }, SO),
         .shutdown => |s| std.json.Stringify.valueAlloc(a, .{ .type = "shutdown", .id = s.id }, SO),
     };
+}
+
+/// pty 对象序列化（execute.requestLine 辅助）。
+fn ptyObj(a: std.mem.Allocator, p: PtyOpts) std.mem.Allocator.Error!std.json.ObjectMap {
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(a, "cols", .{ .integer = p.cols });
+    try obj.put(a, "rows", .{ .integer = p.rows });
+    return obj;
 }
 
 pub fn parseResponse(a: std.mem.Allocator, line: []const u8) Error!Response {
@@ -581,6 +632,44 @@ test "parse：execute 默认值" {
     try testing.expect(r.execute.stdin_data == null);
     try testing.expect(r.execute.timeout_ms == null);
     try testing.expectEqual(default_grace_ms, r.execute.grace_ms);
+    try testing.expect(r.execute.pty == null); // 缺省非 pty（pipe 回归面）
+}
+
+test "parse：execute pty 对象（全字段 + 缺省 + 非法）" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const r = try parseOk(a, "{\"type\":\"execute\",\"id\":1,\"argv\":[\"ls\"],\"pty\":{\"cols\":132,\"rows\":43}}");
+    const p = r.execute.pty.?;
+    try testing.expectEqual(@as(u16, 132), p.cols);
+    try testing.expectEqual(@as(u16, 43), p.rows);
+
+    const r2 = try parseOk(a, "{\"type\":\"execute\",\"id\":1,\"argv\":[\"ls\"],\"pty\":{}}");
+    try testing.expectEqual(@as(u16, 80), r2.execute.pty.?.cols);
+    try testing.expectEqual(@as(u16, 24), r2.execute.pty.?.rows);
+
+    try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"execute\",\"id\":1,\"argv\":[\"ls\"],\"pty\":[1]}"));
+    try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"execute\",\"id\":1,\"argv\":[\"ls\"],\"pty\":{\"cols\":-1}}"));
+}
+
+test "parse：stdin / resize 帧" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const st = try parseOk(a, "{\"type\":\"stdin\",\"id\":5,\"data\":\"hello\"}");
+    try testing.expect(st == .stdin);
+    try testing.expectEqual(@as(u64, 5), st.stdin.id);
+    try testing.expectEqualStrings("hello", st.stdin.data);
+
+    const rz = try parseOk(a, "{\"type\":\"resize\",\"id\":5,\"cols\":200,\"rows\":50}");
+    try testing.expect(rz == .resize);
+    try testing.expectEqual(@as(u16, 200), rz.resize.cols);
+    try testing.expectEqual(@as(u16, 50), rz.resize.rows);
+
+    try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"stdin\",\"id\":5}")); // 缺 data
+    try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"resize\",\"id\":5,\"cols\":200}")); // 缺 rows
 }
 
 test "parse：signal 合法/非法" {
@@ -604,7 +693,7 @@ test "parse：错误分类" {
     try testing.expectError(error.UnknownMethod, parseOk(a, "{\"type\":\"teleport\"}"));
     try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"execute\",\"id\":1}")); // 缺 argv
     try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"execute\",\"id\":1,\"argv\":[]}")); // 空 argv
-    try testing.expectError(error.UnsupportedFeature, parseOk(a, "{\"type\":\"execute\",\"id\":1,\"argv\":[\"ls\"],\"pty\":{}}"));
+    try testing.expectError(error.UnsupportedFeature, parseOk(a, "{\"type\":\"execute\",\"id\":1,\"argv\":[\"ls\"],\"limits\":{}}"));
     try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"execute\",\"id\":1,\"argv\":[\"ls\"],\"stdin_data\":\"!!!\",\"stdin_encoding\":\"base64\"}"));
     try testing.expectError(error.InvalidParams, parseOk(a, "{\"type\":\"ping\"}")); // 缺 id
 }
@@ -708,6 +797,29 @@ test "requestLine：execute 全字段 → parse 往返" {
     try testing.expectEqualStrings("hi", e.stdin_data.?);
     try testing.expectEqual(@as(u32, 3000), e.timeout_ms.?);
     try testing.expectEqual(@as(u32, 500), e.grace_ms);
+}
+
+test "requestLine：execute pty 往返 + stdin/resize 序列化" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const argv = [_][]const u8{ "/bin/bash", "-lc", "top" };
+    const line = try requestLine(a, .{ .execute = .{
+        .id = 7,
+        .argv = &argv,
+        .pty = .{ .cols = 132, .rows = 43 },
+    } });
+    const back = try parse(a, line);
+    const p = back.execute.pty.?;
+    try testing.expectEqual(@as(u16, 132), p.cols);
+    try testing.expectEqual(@as(u16, 43), p.rows);
+
+    const st = try requestLine(a, .{ .stdin = .{ .id = 7, .data = "hi" } });
+    try testing.expectEqualStrings("{\"type\":\"stdin\",\"id\":7,\"data\":\"hi\"}", st);
+
+    const rz = try requestLine(a, .{ .resize = .{ .id = 7, .cols = 200, .rows = 50 } });
+    try testing.expectEqualStrings("{\"type\":\"resize\",\"id\":7,\"cols\":200,\"rows\":50}", rz);
 }
 
 test "requestLine：execute argv 含特殊字符转义往返" {
