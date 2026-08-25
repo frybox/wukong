@@ -140,10 +140,8 @@ const Session = struct {
     ledger: std.ArrayList(SessionEvent),
     /// 下一条会话事件 seq（从 1 递增；events 计数 = next_seq - 1）。
     next_seq: u64 = 1,
-    /// 本会话累计派生任务数（spawnTask 登记后 +1）。
+    /// 本会话累计派生任务数（spawnTask 登记后 +1；权威值随会话元数据行持久化，M5）。
     task_count: u64 = 0,
-    /// 台账恢复用：最后一个事件所属任务 id（loadLedger 统计去重任务数用）。
-    last_task_id: u64 = 0,
 
     const SessionEvent = struct {
         seq: u64,
@@ -996,11 +994,14 @@ fn appendLedger(s: *State, t: *Task, line: []const u8) void {
 
 const ledger_max_bytes: usize = 256 * 1024 * 1024; // 恢复上限（防御失控增长）
 
-/// 会话元数据行：{"type":"session","id":N,"name":"..."}
+/// 会话元数据行：{"type":"session","id":N,"name":"...","tasks":N}
+/// tasks = 会话累计派生任务数（spawnTask 每次登记后重写本行；重启恢复用权威计数，
+/// 不依赖事件流推断——并发任务事件交错时按事件去重会超计）。
 const LedgerMeta = struct {
     type: []const u8,
     id: u64,
     name: []const u8,
+    tasks: u64,
 };
 
 /// 会话事件行：{"type":"event","session":S,"seq":N,"task":T,"event":<原始事件 JSON>}
@@ -1032,7 +1033,7 @@ fn persistSessionMeta(s: *State, sess: *Session) void {
     if (s.ledger_fd < 0) return;
     const line = std.json.Stringify.valueAlloc(
         s.gpa,
-        LedgerMeta{ .type = "session", .id = sess.id, .name = sess.name },
+        LedgerMeta{ .type = "session", .id = sess.id, .name = sess.name, .tasks = sess.task_count },
         .{},
     ) catch return;
     defer s.gpa.free(line);
@@ -1081,8 +1082,15 @@ fn loadLedger(s: *State) void {
             const name_v = obj.get("name") orelse continue;
             if (id_v != .integer or name_v != .string) continue;
             const id: u64 = @intCast(id_v.integer);
-            if (findSession(s, id) == null) {
-                _ = createSessionAlloc(s, id, name_v.string) catch continue;
+            // tasks 可选（旧格式无）：权威计数随会话元数据行持久化，取最大
+            // （行按时间追加、计数单调不减）；不为空时按 events 推断超计。
+            const tasks: u64 = if (obj.get("tasks")) |tv|
+                (if (tv == .integer) @intCast(tv.integer) else 0)
+            else
+                0;
+            const sess = findSession(s, id) orelse (createSessionAlloc(s, id, name_v.string) catch null);
+            if (sess) |s2| {
+                if (tasks > s2.task_count) s2.task_count = tasks;
             }
         } else if (std.mem.eql(u8, t.string, "state")) {
             const nt_v = obj.get("next_task_id") orelse continue;
@@ -1103,11 +1111,6 @@ fn loadLedger(s: *State) void {
             const raw = a.dupe(u8, ev_v.string) catch break;
             sess.ledger.append(s.gpa, .{ .seq = seq, .task_id = task_id, .raw = raw }) catch break;
             if (seq >= sess.next_seq) sess.next_seq = seq + 1;
-            // 任务数恢复：按事件序列中去重任务 id 近似（跨重启 id 复用，仅计数）。
-            if (task_id > 0 and task_id != sess.last_task_id) {
-                sess.task_count += 1;
-                sess.last_task_id = task_id;
-            }
         }
     }
 }
@@ -1279,6 +1282,7 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
     };
     s.running_tasks += 1;
     session.task_count += 1;
+    persistSessionMeta(s, session); // 权威任务数随会话元数据行落账（M5）
 
     // 嵌套归属与祖先链记账（阶段 3 nested wukong）：父任务存在才落账（无效 id
     // → 独立任务）。直接父 children+1；父及其祖先 descendants+1、subtree_running+1。

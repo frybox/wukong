@@ -116,6 +116,28 @@ check "5d 跨重启累计回放含新任务事件" "ledger-hello-43" "$(cat "$WO
 SL3=$($W session list 2>/dev/null)
 check "5e 二次重启后任务数恢复（tasks=2，任务 id 跨重启不复用）" "tasks=2" "$SL3"
 
+echo "== 6. 并发任务同会话：重启后 tasks= 精确（防事件交错超计） =="
+$W task spawn led-c --cmd 'sleep 2' > "$WORK/ledc.txt" 2>&1 &
+P1=$!
+$W task spawn led-d --cmd 'echo ledger-hello-44' > "$WORK/ledd.txt" 2>&1 &
+P2=$!
+wait $P1 $P2
+C_ID=$(sed -n 's/.*task_spawned id=\([0-9]*\).*/\1/p' "$WORK/ledc.txt")
+D_ID=$(sed -n 's/.*task_spawned id=\([0-9]*\).*/\1/p' "$WORK/ledd.txt")
+check "6a 并发任务 led-c 已派生" "task_spawned id=" "$(cat "$WORK/ledc.txt")"
+check "6b 并发任务 led-d 已派生" "task_spawned id=" "$(cat "$WORK/ledd.txt")"
+wait_task_done "$C_ID"
+check "6c led-c 完成" "exited=y" "$($W task list 2>/dev/null | awk -F'\t' -v id="$C_ID" '$1==id {print $7}')"
+wait_task_done "$D_ID"
+check "6d led-d 完成" "exited=y" "$($W task list 2>/dev/null | awk -F'\t' -v id="$D_ID" '$1==id {print $7}')"
+# 会话此前已累计 2 个任务（led-a/led-b），并发再派 2 个后权威计数应为 4，
+# 且重启后仍为 4——若按事件交错去重超计，会大于 4。
+check "6e 并发两任务后 tasks=4" "4" "$(sess_tasks)"
+$W kill-server > /dev/null 2>&1
+sleep 1
+$W info > "$WORK/info3.txt" 2>&1
+check "6f 重启后 tasks=4（事件交错不超计）" "4" "$(sess_tasks)"
+
 $W kill-server > /dev/null 2>&1
 echo ""
 echo "== 汇总：PASS=$PASS FAIL=$FAIL =="
