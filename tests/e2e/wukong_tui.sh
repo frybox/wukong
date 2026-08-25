@@ -5,7 +5,7 @@
 #   - TUI 在 pty 下启动：进入 alt screen，标题/状态栏渲染，markdown 缓冲流；
 #   - 消费 attach 流：会话回放事件（#seq 行）在最终帧可见；
 #   - q 分离退出：exit 0；
-#   - 无 tty 启动（CI/重定向）→ 报"requires a controlling terminal"、exit 3；
+#   - 无 tty 启动（CI/重定向）→ 报"需要控制终端"（默认 zh，FR-2.5）、exit 3；
 #   - 启动两次捕获 {SCRATCH}/tui_launch.log 断言一致（确定性回放）。
 #
 # 确定性设计：两次启动必须看到同一份已落账的事件集。任务"echo 三行 + sleep 8"
@@ -81,7 +81,7 @@ fi
 # ---- 4. 无 tty：CI/重定向场景应报错 exit 3 而非挂死 ----
 RC3=$("$W" tui tui_test < /dev/null > "$WORK/notty.log" 2>&1; echo $?)
 check "无 tty exit 3" "3" "$RC3"
-check "无 tty 报错"   "requires a controlling terminal" "$(cat "$WORK/notty.log")"
+check "无 tty 报错"   "需要控制终端" "$(cat "$WORK/notty.log")"
 
 echo "== TUI e2e 汇总：PASS=$PASS FAIL=$FAIL =="
 exit $(( FAIL > 0 ? 1 : 0 ))

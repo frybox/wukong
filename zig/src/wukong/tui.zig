@@ -20,6 +20,7 @@ const ipc = @import("ipc.zig");
 const instance_proto = @import("instance_proto.zig");
 const vaxis = @import("vaxis");
 const markdown = @import("tui/markdown.zig");
+const i18n = @import("i18n.zig");
 
 /// Loop 事件：vaxis 标准字段 + 自定义 daemon 事件（Loop 用 @hasField 探测）。
 const TuiEvent = union(enum) {
@@ -122,6 +123,7 @@ const App = struct {
     vx: *vaxis.Vaxis,
     ttyw: *std.Io.Writer,
     session_id: u64,
+    lang: i18n.Lang,
 
     // 事件缓冲：全部事件的展示行拼接成的 markdown 文档，逐帧全量重解析。
     buf: std.ArrayList(u8) = .empty,
@@ -169,7 +171,7 @@ const App = struct {
         // 顶栏：标题
         {
             const bar = win.child(.{ .y_off = 0, .height = 1 });
-            const title = std.fmt.allocPrint(falloc, " wukong TUI · session={d} · attach 事件流 ", .{self.session_id}) catch " wukong TUI ";
+            const title = allocPrintL(falloc, self.lang, "tui.title", .{self.session_id}) catch " wukong TUI ";
             _ = bar.print(&.{.{ .text = title, .style = status_style }}, .{});
         }
 
@@ -189,7 +191,7 @@ const App = struct {
         {
             const bar = win.child(.{ .y_off = if (H >= 3) H - 2 else 1, .height = 1 });
             const state = if (self.disconnected) "CLOSED" else if (self.paused) "PAUSED" else if (self.in_replay) "REPLAY" else "LIVE";
-            const scroll_state = if (self.follow) "follow" else "scroll";
+            const scroll_state = if (self.follow) i18n.t(self.lang, "tui.follow") else i18n.t(self.lang, "tui.scroll");
             const text = std.fmt.allocPrint(
                 falloc,
                 " [{s}] events={d} seq={d} keys={d} renders={d} {s} size={d}x{d}",
@@ -202,7 +204,7 @@ const App = struct {
         {
             const bar = win.child(.{ .y_off = if (H >= 2) H - 1 else 0, .height = 1 });
             _ = bar.print(&.{.{
-                .text = " q quit · space pause · j/k ↑/↓ scroll · G follow · g top ",
+                .text = i18n.t(self.lang, "tui.help"),
                 .style = .{ .dim = true },
             }}, .{});
         }
@@ -264,22 +266,21 @@ pub fn run(
     out: *Io.File.Writer,
     env_map: *std.process.Environ.Map,
     session_id: u64,
+    lang: i18n.Lang,
 ) u8 {
     const io = fr.io;
 
     // Tty.init 失败 = 无控制终端（CI/重定向）→ 走普通 stdout 报错返回。
     var tty_write_buf: [64 * 1024]u8 = undefined;
     var tty = vaxis.Tty.init(io, &tty_write_buf) catch {
-        out.interface.print("wukong tui: requires a controlling terminal\n", .{}) catch {};
-        out.interface.flush() catch {};
+        printErr(out, lang, "err.tui_no_tty", .{});
         return 3;
     };
     defer tty.deinit();
     const ttyw = tty.writer();
 
     var vx = vaxis.init(io, gpa, env_map, .{}) catch {
-        out.interface.print("wukong tui: vaxis init failed\n", .{}) catch {};
-        out.interface.flush() catch {};
+        printErr(out, lang, "err.tui_vaxis_init", .{});
         return 3;
     };
     defer vx.deinit(gpa, ttyw);
@@ -287,8 +288,7 @@ pub fn run(
     var loop = vaxis.Loop(TuiEvent).init(io, &tty, &vx);
     var reader = Reader{ .io = io, .fr = fr, .gpa = gpa, .loop = &loop };
     var reader_future = Io.concurrent(io, Reader.run, .{&reader}) catch {
-        out.interface.print("wukong tui: cannot spawn reader\n", .{}) catch {};
-        out.interface.flush() catch {};
+        printErr(out, lang, "err.tui_reader_spawn", .{});
         return 3;
     };
 
@@ -296,8 +296,7 @@ pub fn run(
     loop.start() catch {
         reader.stopped.store(true, .release);
         _ = reader_future.await(io);
-        out.interface.print("wukong tui: cannot start terminal loop\n", .{}) catch {};
-        out.interface.flush() catch {};
+        printErr(out, lang, "err.tui_loop_start", .{});
         return 3;
     };
     defer loop.stop();
@@ -309,7 +308,7 @@ pub fn run(
 
     vx.enterAltScreen(ttyw) catch {};
 
-    var app = App{ .io = io, .gpa = gpa, .vx = &vx, .ttyw = ttyw, .session_id = session_id };
+    var app = App{ .io = io, .gpa = gpa, .vx = &vx, .ttyw = ttyw, .session_id = session_id, .lang = lang };
     defer app.buf.deinit(gpa);
 
     app.render() catch {};
@@ -403,14 +402,29 @@ pub fn run(
     app.render() catch {};
 
     if (err_msg) |m| {
-        out.interface.print("wukong tui: server error: {s}\n", .{m}) catch {};
-        out.interface.flush() catch {};
+        printErr(out, lang, "err.tui_server_error", .{m});
         gpa.free(m);
     } else if (code == 1) {
-        out.interface.print("wukong tui: daemon closed while attached\n", .{}) catch {};
-        out.interface.flush() catch {};
+        printErr(out, lang, "err.tui_daemon_closed", .{});
     }
     return code;
+}
+
+/// 按语言打印 TUI 错误文案（stdout；print 需 comptime fmt → 依语言分支）。
+fn printErr(out: *Io.File.Writer, lang: i18n.Lang, comptime key: []const u8, args: anytype) void {
+    switch (lang) {
+        .zh => out.interface.print(i18n.zh(key), args) catch {},
+        .en => out.interface.print(i18n.en(key), args) catch {},
+    }
+    out.interface.flush() catch {};
+}
+
+/// 按语言 allocPrint（allocPrint 需 comptime fmt → 依语言分支取目录文案）。
+fn allocPrintL(alloc: std.mem.Allocator, lang: i18n.Lang, comptime key: []const u8, args: anytype) ![]u8 {
+    return switch (lang) {
+        .zh => std.fmt.allocPrint(alloc, i18n.zh(key), args),
+        .en => std.fmt.allocPrint(alloc, i18n.en(key), args),
+    };
 }
 
 // ============================================================
@@ -426,6 +440,7 @@ test "appendEvent：拼接事件头与文本" {
         .vx = undefined,
         .ttyw = undefined,
         .session_id = 1,
+        .lang = .zh,
     };
     defer app.buf.deinit(testing.allocator);
 
@@ -443,6 +458,7 @@ test "appendEvent：事件头非 ATX 标题（# 后无空白 → 段落）" {
         .vx = undefined,
         .ttyw = undefined,
         .session_id = 1,
+        .lang = .zh,
     };
     defer app.buf.deinit(testing.allocator);
     app.appendEvent(12, "tool_call run_shell {}");

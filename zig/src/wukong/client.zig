@@ -12,6 +12,7 @@ const ipc = @import("ipc.zig");
 const instance_proto = @import("instance_proto.zig");
 const platform = @import("platform.zig");
 const net = Io.net;
+const i18n = @import("i18n.zig");
 // TUI（FR-3）：attach 流经 vaxis 全屏渲染的入口（client.zig 只做命令接线，
 // 渲染/交互逻辑在 tui.zig 内，纯逻辑部分另测于 tui/markdown.zig 等）。
 const tui = @import("tui.zig");
@@ -38,7 +39,7 @@ pub const Command = union(enum) {
 const spawn_wait_ms: u64 = 5_000; // 拉起后等 daemon 就绪的上限
 const poll_interval_ms: u64 = 50; // 轮询连接间隔
 
-pub fn run(root: *const std.process.Init, cmd: Command) u8 {
+pub fn run(root: *const std.process.Init, cmd: Command, lang: i18n.Lang) u8 {
     const io = root.io;
     const gpa = root.gpa;
 
@@ -53,13 +54,13 @@ pub fn run(root: *const std.process.Init, cmd: Command) u8 {
     }
 
     const paths = platform.computePaths(gpa, root.environ_map) catch {
-        std.debug.print("wukong: cannot compute runtime paths\n", .{});
+        eprint(lang, "err.compute_paths");
         return 3;
     };
     defer paths.deinit(gpa);
 
     const stream = ensureDaemon(io, gpa, paths) orelse {
-        std.debug.print("wukong: cannot reach daemon at {s}\n", .{paths.socket});
+        eprintf(lang, "err.daemon_unreachable", .{paths.socket});
         return 1;
     };
     defer stream.close(io);
@@ -76,7 +77,7 @@ pub fn run(root: *const std.process.Init, cmd: Command) u8 {
     var out: Io.File.Writer = .init(.stdout(), io, &out_buf);
 
     // 握手：首帧必须 hello，版本必须一致
-    switch (hello(&fr, &fw, gpa, &out)) {
+    switch (hello(&fr, &fw, gpa, &out, lang)) {
         .ok => {},
         .daemon_gone => return 1,
         .protocol => return 2,
@@ -86,12 +87,12 @@ pub fn run(root: *const std.process.Init, cmd: Command) u8 {
     // WUKONG env 嵌套识别（§13.3）：被实例拉起（任务命令里跑 wukong）时，
     // daemon 注入 "<socket>,<daemon pid>,<session id>"，据此默认归属该会话。
     const nested = nestedSession(root.environ_map, paths.socket);
-    return dispatch(cmd, &fr, &fw, gpa, &out, nested, root.environ_map);
+    return dispatch(cmd, &fr, &fw, gpa, &out, nested, root.environ_map, lang);
 }
 
 const StepResult = enum { ok, daemon_gone, protocol, internal };
 
-fn hello(fr: *net.Stream.Reader, fw: *net.Stream.Writer, gpa: std.mem.Allocator, out: *Io.File.Writer) StepResult {
+fn hello(fr: *net.Stream.Reader, fw: *net.Stream.Writer, gpa: std.mem.Allocator, out: *Io.File.Writer, lang: i18n.Lang) StepResult {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -104,7 +105,7 @@ fn hello(fr: *net.Stream.Reader, fw: *net.Stream.Writer, gpa: std.mem.Allocator,
     switch (resp) {
         .hello_ok => |h| {
             if (h.protocol_version != ipc.protocol_version) {
-                printOut(out, "wukong: protocol version mismatch (server={d}, client={d})\n", .{
+                printMsg(out, lang, "err.protocol_mismatch", .{
                     h.protocol_version,
                     ipc.protocol_version,
                 });
@@ -113,7 +114,7 @@ fn hello(fr: *net.Stream.Reader, fw: *net.Stream.Writer, gpa: std.mem.Allocator,
             return .ok;
         },
         .@"error" => |e| {
-            printOut(out, "wukong: handshake rejected: {s}: {s}\n", .{ e.code, e.message });
+            printMsg(out, lang, "err.handshake_rejected", .{ e.code, e.message });
             return .protocol;
         },
         else => return .protocol, // 非 hello_ok
@@ -135,6 +136,7 @@ fn dispatch(
     out: *Io.File.Writer,
     nested: ?NestedCtx,
     env_map: *std.process.Environ.Map,
+    lang: i18n.Lang,
 ) u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -146,8 +148,8 @@ fn dispatch(
         .info => .{ .info = .{ .id = 1 } },
         .kill_server => .{ .kill_server = .{ .id = 1 } },
         .task_spawn => |t| blk: {
-            const sid = resolveSessionRef(a, fr, fw, out, t.session, nested) orelse {
-                printOut(out, "wukong: session not found\n", .{});
+            const sid = resolveSessionRef(a, fr, fw, out, t.session, nested, lang) orelse {
+                printMsg(out, lang, "err.session_not_found", .{});
                 return 2;
             };
             break :blk .{ .task_spawn = .{ .id = 1, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = sid, .parent_task_id = if (nested) |n| n.parent_task_id else null, .mcp = t.mcp, .brain = t.brain, .brain_model = t.brain_model } };
@@ -159,16 +161,16 @@ fn dispatch(
         .session_list => .{ .session_list = .{ .id = 1 } },
         .session_create => |name| .{ .session_create = .{ .id = 1, .name = name } },
         .attach => |t| blk: {
-            const sid = resolveSessionRef(a, fr, fw, out, t.session, nested) orelse {
-                printOut(out, "wukong: session not found\n", .{});
+            const sid = resolveSessionRef(a, fr, fw, out, t.session, nested, lang) orelse {
+                printMsg(out, lang, "err.session_not_found", .{});
                 return 2;
             };
             break :blk .{ .attach = .{ .id = 1, .session_id = sid, .since = t.since } };
         },
         .tui => |t| blk: {
             // TUI 复用 attach 帧：attach_ok 后由 .attach_ok 分支路由到 tui.run。
-            const sid = resolveSessionRef(a, fr, fw, out, t.session, nested) orelse {
-                printOut(out, "wukong: session not found\n", .{});
+            const sid = resolveSessionRef(a, fr, fw, out, t.session, nested, lang) orelse {
+                printMsg(out, lang, "err.session_not_found", .{});
                 return 2;
             };
             break :blk .{ .attach = .{ .id = 1, .session_id = sid, .since = t.since } };
@@ -255,9 +257,9 @@ fn dispatch(
             // detach（stdin q/d/detach/exit 或 EOF）或 daemon 关闭。TUI
             // 命令走 vaxis 全屏渲染，普通 attach 走纯文本流。
             if (cmd == .tui) {
-                return tui.run(fr, fw, gpa, out, env_map, r.session_id);
+                return tui.run(fr, fw, gpa, out, env_map, r.session_id, lang);
             }
-            return attachStream(fr, fw, gpa, out, r.session_id);
+            return attachStream(fr, fw, gpa, out, r.session_id, lang);
         },
         .brain_serve_ok => |r| {
             printOut(out, "model_served url={s}\n", .{r.url});
@@ -297,11 +299,11 @@ fn dispatch(
             return 0;
         },
         .@"error" => |e| {
-            printOut(out, "wukong: server error: {s}: {s}\n", .{ e.code, e.message });
+            printMsg(out, lang, "err.server_error", .{ e.code, e.message });
             return 2;
         },
         else => {
-            printOut(out, "wukong: unexpected response\n", .{});
+            printMsg(out, lang, "err.unexpected_response", .{});
             return 2;
         },
     }
@@ -345,6 +347,7 @@ fn attachStream(
     gpa: std.mem.Allocator,
     out: *Io.File.Writer,
     session_id: u64,
+    lang: i18n.Lang,
 ) u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -355,7 +358,7 @@ fn attachStream(
     // 回放段：阻塞逐帧读回放事件，直到 replay_done。
     while (true) {
         const resp = readResp(fr, a) orelse {
-            printOut(out, "wukong: daemon closed during replay\n", .{});
+            printMsg(out, lang, "err.daemon_closed_replay", .{});
             return 1;
         };
         switch (resp) {
@@ -372,11 +375,11 @@ fn attachStream(
                 return 0;
             },
             .@"error" => |e| {
-                printOut(out, "wukong: server error: {s}: {s}\n", .{ e.code, e.message });
+                printMsg(out, lang, "err.server_error", .{ e.code, e.message });
                 return 2;
             },
             else => {
-                printOut(out, "wukong: unexpected response during replay\n", .{});
+                printMsg(out, lang, "err.unexpected_during_replay", .{});
                 return 2;
             },
         }
@@ -396,7 +399,7 @@ fn attachStream(
         var want_stdin = false;
         if (!want_sock) {
             const rc = posix.poll(&pfd, -1) catch {
-                printOut(out, "wukong: attach poll failed\n", .{});
+                printMsg(out, lang, "err.poll_failed", .{});
                 return 3;
             };
             if (rc == 0) continue;
@@ -407,7 +410,7 @@ fn attachStream(
         }
         if (want_sock) {
             const resp = readResp(fr, a) orelse {
-                printOut(out, "wukong: daemon closed while attached\n", .{});
+                printMsg(out, lang, "err.daemon_closed_attached", .{});
                 return 1;
             };
             switch (resp) {
@@ -420,11 +423,11 @@ fn attachStream(
                     return 0;
                 },
                 .@"error" => |e| {
-                    printOut(out, "wukong: server error: {s}: {s}\n", .{ e.code, e.message });
+                    printMsg(out, lang, "err.server_error", .{ e.code, e.message });
                     return 2;
                 },
                 else => {
-                    printOut(out, "wukong: unexpected response while attached\n", .{});
+                    printMsg(out, lang, "err.unexpected_attached", .{});
                     return 2;
                 },
             }
@@ -435,14 +438,14 @@ fn attachStream(
             const n = posix.read(posix.STDIN_FILENO, &buf) catch return 3;
             if (n == 0) {
                 if (!sendDetach(fw, a)) return 1;
-                return waitDetach(fr, a, out, session_id);
+                return waitDetach(fr, a, out, session_id, lang);
             }
             const line = std.mem.trim(u8, buf[0..n], " \t\r\n");
             if (std.mem.eql(u8, line, "q") or std.mem.eql(u8, line, "d") or
                 std.mem.eql(u8, line, "detach") or std.mem.eql(u8, line, "exit"))
             {
                 if (!sendDetach(fw, a)) return 1;
-                return waitDetach(fr, a, out, session_id);
+                return waitDetach(fr, a, out, session_id, lang);
             }
         }
     }
@@ -453,12 +456,12 @@ fn sendDetach(fw: *net.Stream.Writer, a: std.mem.Allocator) bool {
     return sendLine(fw, line);
 }
 
-fn waitDetach(fr: *net.Stream.Reader, a: std.mem.Allocator, out: *Io.File.Writer, session_id: u64) u8 {
+fn waitDetach(fr: *net.Stream.Reader, a: std.mem.Allocator, out: *Io.File.Writer, session_id: u64, lang: i18n.Lang) u8 {
     // detach 已发但 daemon 可能尚有在途事件帧（回放/实时尾随）先于 detach_ok
     // 送达——排干丢弃，直到收到 detach_ok（或错误/连接关闭）。
     while (true) {
         const resp = readResp(fr, a) orelse {
-            printOut(out, "wukong: daemon closed before detach_ok\n", .{});
+            printMsg(out, lang, "err.daemon_closed_detach", .{});
             return 1;
         };
         switch (resp) {
@@ -470,12 +473,12 @@ fn waitDetach(fr: *net.Stream.Reader, a: std.mem.Allocator, out: *Io.File.Writer
                 return 0;
             },
             .@"error" => |e| {
-                printOut(out, "wukong: server error: {s}: {s}\n", .{ e.code, e.message });
+                printMsg(out, lang, "err.server_error", .{ e.code, e.message });
                 return 2;
             },
             else => {
                 _ = session_id;
-                printOut(out, "wukong: unexpected response on detach\n", .{});
+                printMsg(out, lang, "err.unexpected_detach", .{});
                 return 2;
             },
         }
@@ -492,6 +495,7 @@ fn resolveSessionRef(
     out: *Io.File.Writer,
     ref: ?[]const u8,
     nested: ?NestedCtx,
+    lang: i18n.Lang,
 ) ?u64 {
     if (ref) |r| {
         if (std.fmt.parseInt(u64, r, 10)) |id| {
@@ -508,7 +512,7 @@ fn resolveSessionRef(
                     return null;
                 },
                 .@"error" => |e| {
-                    printOut(out, "wukong: server error: {s}: {s}\n", .{ e.code, e.message });
+                    printMsg(out, lang, "err.server_error", .{ e.code, e.message });
                     return null;
                 },
                 else => return null,
@@ -556,6 +560,31 @@ fn sendLine(fw: *net.Stream.Writer, line: []const u8) bool {
 fn printOut(out: *Io.File.Writer, comptime fmt: []const u8, args: anytype) void {
     out.interface.print(fmt, args) catch {};
     out.interface.flush() catch {};
+}
+
+/// 按语言打印用户可见文案（stdout）。机器可读输出行不走此路径。
+/// printOut 需 comptime fmt → 依语言分支取目录中文案（comptime 可求值）。
+fn printMsg(out: *Io.File.Writer, lang: i18n.Lang, comptime key: []const u8, args: anytype) void {
+    switch (lang) {
+        .zh => printOut(out, i18n.zh(key), args),
+        .en => printOut(out, i18n.en(key), args),
+    }
+}
+
+/// 按语言打印用户可见文案（stderr，无格式实参）。
+fn eprint(lang: i18n.Lang, comptime key: []const u8) void {
+    switch (lang) {
+        .zh => std.debug.print(i18n.zh(key), .{}),
+        .en => std.debug.print(i18n.en(key), .{}),
+    }
+}
+
+/// 按语言打印用户可见文案（stderr，带格式实参）。
+fn eprintf(lang: i18n.Lang, comptime key: []const u8, args: anytype) void {
+    switch (lang) {
+        .zh => std.debug.print(i18n.zh(key), args),
+        .en => std.debug.print(i18n.en(key), args),
+    }
 }
 
 // ============================================================
