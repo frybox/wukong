@@ -12,6 +12,9 @@ const ipc = @import("ipc.zig");
 const instance_proto = @import("instance_proto.zig");
 const platform = @import("platform.zig");
 const net = Io.net;
+// TUI（FR-3）：attach 流经 vaxis 全屏渲染的入口（client.zig 只做命令接线，
+// 渲染/交互逻辑在 tui.zig 内，纯逻辑部分另测于 tui/markdown.zig 等）。
+const tui = @import("tui.zig");
 
 pub const Command = union(enum) {
     info,
@@ -24,6 +27,8 @@ pub const Command = union(enum) {
     session_list,
     session_create: []const u8, // name
     attach: struct { session: ?[]const u8, since: u64 },
+    // TUI（FR-3）：与 attach 同协议（attach 帧 + 事件流），展示走 vaxis 全屏。
+    tui: struct { session: ?[]const u8, since: u64 },
     model_serve: struct { bin: ?[]const u8, port: ?u16, crash_after: ?u64 },
     model_status,
     model_list,
@@ -81,7 +86,7 @@ pub fn run(root: *const std.process.Init, cmd: Command) u8 {
     // WUKONG env 嵌套识别（§13.3）：被实例拉起（任务命令里跑 wukong）时，
     // daemon 注入 "<socket>,<daemon pid>,<session id>"，据此默认归属该会话。
     const nested = nestedSession(root.environ_map, paths.socket);
-    return dispatch(cmd, &fr, &fw, gpa, &out, nested);
+    return dispatch(cmd, &fr, &fw, gpa, &out, nested, root.environ_map);
 }
 
 const StepResult = enum { ok, daemon_gone, protocol, internal };
@@ -129,6 +134,7 @@ fn dispatch(
     gpa: std.mem.Allocator,
     out: *Io.File.Writer,
     nested: ?NestedCtx,
+    env_map: *std.process.Environ.Map,
 ) u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -153,6 +159,14 @@ fn dispatch(
         .session_list => .{ .session_list = .{ .id = 1 } },
         .session_create => |name| .{ .session_create = .{ .id = 1, .name = name } },
         .attach => |t| blk: {
+            const sid = resolveSessionRef(a, fr, fw, out, t.session, nested) orelse {
+                printOut(out, "wukong: session not found\n", .{});
+                return 2;
+            };
+            break :blk .{ .attach = .{ .id = 1, .session_id = sid, .since = t.since } };
+        },
+        .tui => |t| blk: {
+            // TUI 复用 attach 帧：attach_ok 后由 .attach_ok 分支路由到 tui.run。
             const sid = resolveSessionRef(a, fr, fw, out, t.session, nested) orelse {
                 printOut(out, "wukong: session not found\n", .{});
                 return 2;
@@ -238,7 +252,11 @@ fn dispatch(
         },
         .attach_ok => |r| {
             // attach 成功：进入事件流（回放 + 实时由 daemon 推送），直到
-            // detach（stdin q/d/detach/exit 或 EOF）或 daemon 关闭。
+            // detach（stdin q/d/detach/exit 或 EOF）或 daemon 关闭。TUI
+            // 命令走 vaxis 全屏渲染，普通 attach 走纯文本流。
+            if (cmd == .tui) {
+                return tui.run(fr, fw, gpa, out, env_map, r.session_id);
+            }
             return attachStream(fr, fw, gpa, out, r.session_id);
         },
         .brain_serve_ok => |r| {

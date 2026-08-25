@@ -24,17 +24,34 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // TUI（FR-3）：libvaxis 0.6.0（差分渲染/键盘/alt screen），与 spike 同版本
+    const vaxis_dep = b.dependency("vaxis", .{
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const wukong_mod = b.createModule(.{
+        .root_source_file = b.path("src/wukong/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "haomao_protocol", .module = protocol_mod },
+            // TUI 渲染（markdown.zig/highlight.zig/tui.zig 经导入名访问）
+            .{ .name = "vaxis", .module = vaxis_dep.module("vaxis") },
+        },
+    });
+    // vaxis 需要 libc（终端 API）；md4c：CommonMark SAX 解析器（vendor C 源）
+    wukong_mod.link_libc = true;
+    wukong_mod.addCSourceFiles(.{
+        .files = &.{ "c-src/md4c/md4c.c", "c-src/md4c/entity.c" },
+        .flags = &.{ "-std=c99" },
+    });
+    wukong_mod.addIncludePath(b.path("c-src/md4c"));
+
     const wukong = b.addExecutable(.{
         .name = "wukong",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/wukong/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-            .imports = &.{
-                .{ .name = "haomao_protocol", .module = protocol_mod },
-            },
-        }),
+        .root_module = wukong_mod,
     });
     b.installArtifact(wukong);
 

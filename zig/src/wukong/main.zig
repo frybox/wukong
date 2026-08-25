@@ -29,7 +29,8 @@ fn dispatch(root: *const std.process.Init) u8 {
     if (std.mem.eql(u8, a, "task")) return taskCommand(root);
     if (std.mem.eql(u8, a, "session")) return sessionCommand(root);
     if (std.mem.eql(u8, a, "model")) return modelCommand(root);
-    if (std.mem.eql(u8, a, "attach")) return attachCommand(root);
+    if (std.mem.eql(u8, a, "attach")) return attachCommand(root, false);
+    if (std.mem.eql(u8, a, "tui")) return attachCommand(root, true);
 
     usage();
     return 2;
@@ -61,9 +62,10 @@ fn sessionCommand(root: *const std.process.Init) u8 {
     return 2;
 }
 
-/// `wukong attach <id-or-name> [--since N]`：进入会话事件流（回放 + 实时）。
-/// 会话参数可省略 → 嵌套会话（任务命令内被拉起）或默认会话。
-fn attachCommand(root: *const std.process.Init) u8 {
+/// `wukong attach|tui [会话] [--since N]`：进入会话事件流（回放 + 实时）。
+/// attach = 纯文本流（stdin q/d/detach/exit 或 EOF 分离）；tui = vaxis 全屏
+/// markdown/高亮渲染（q 分离）。会话参数可省略 → 嵌套会话或默认会话。
+fn attachCommand(root: *const std.process.Init, tui_mode: bool) u8 {
     var it = root.minimal.args.iterate();
     _ = it.next(); // argv[0]
     _ = it.next(); // "attach"
@@ -87,6 +89,9 @@ fn attachCommand(root: *const std.process.Init) u8 {
     if (it.next() != null) {
         usage();
         return 2;
+    }
+    if (tui_mode) {
+        return client.run(root, .{ .tui = .{ .session = session_ref, .since = since } });
     }
     return client.run(root, .{ .attach = .{ .session = session_ref, .since = since } });
 }
@@ -392,6 +397,7 @@ fn usage() void {
         \\  wukong model list          列出内置模型目录（名称/家族/参数量/上下文/约略体积）
         \\  wukong model recommend     分级配脑：按本机内存/显存档位推荐模型与量化
         \\  wukong attach [会话] [--since N]  进入会话事件流（q/d/detach/exit 或 EOF 分离）
+        \\  wukong tui [会话] [--since N]  进入会话事件流（vaxis 全屏 markdown/高亮渲染；q 分离）
         \\
     , .{});
 }
@@ -412,4 +418,7 @@ test {
     _ = @import("instance.zig");
     // model.zig 分级配脑纯函数测试（daemon 顶层引用，显式接入双保险）。
     _ = @import("model.zig");
+    // tui.zig 事件→缓冲单测 + 其引用的 markdown.zig/highlight.zig 测试
+    // （惰性分析须显式 import 才会执行子模块测试块）。
+    _ = @import("tui.zig");
 }
