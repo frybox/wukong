@@ -25,21 +25,24 @@ pub const Ucred = extern struct {
     gid: u32,
 };
 
-/// 运行期路径三元组（§13.2：socket $XDG_RUNTIME_DIR/wukong.sock，
-/// 回退 /tmp/wukong-<uid>/wukong.sock，目录 0700；锁文件挂同目录）。
+/// 运行期路径（§13.2：socket $XDG_RUNTIME_DIR/wukong.sock，回退
+/// /tmp/wukong-<uid>/wukong.sock，目录 0700；锁文件挂同目录；本地脑端口
+/// 文件 <dir>/brain.port 供托管校验/收养与动态端口学习，FR-2）。
 pub const Paths = struct {
     dir: []u8,
     socket: []u8,
     lock: []u8,
+    brain_port: []u8,
 
     pub fn deinit(self: Paths, a: std.mem.Allocator) void {
         a.free(self.dir);
         a.free(self.socket);
         a.free(self.lock);
+        a.free(self.brain_port);
     }
 };
 
-/// 计算路径三元组。XDG_RUNTIME_DIR 缺失/为空 → /tmp/wukong-<euid>。
+/// 计算路径集合。XDG_RUNTIME_DIR 缺失/为空 → /tmp/wukong-<euid>。
 pub fn computePaths(a: std.mem.Allocator, env: *std.process.Environ.Map) !Paths {
     if (builtin.os.tag != .linux) return error.NotSupported;
 
@@ -58,7 +61,9 @@ pub fn computePaths(a: std.mem.Allocator, env: *std.process.Environ.Map) !Paths 
     const socket = try std.fs.path.join(a, &.{ dir, "wukong.sock" });
     errdefer a.free(socket);
     const lock = try std.fs.path.join(a, &.{ dir, "wukong.sock.lock" });
-    return .{ .dir = dir, .socket = socket, .lock = lock };
+    errdefer a.free(lock);
+    const brain_port = try std.fs.path.join(a, &.{ dir, "brain.port" });
+    return .{ .dir = dir, .socket = socket, .lock = lock, .brain_port = brain_port };
 }
 
 /// 确保运行目录存在（0700）。已存在（EXIST）视为成功。
@@ -79,6 +84,40 @@ pub fn unlinkPath(path: []const u8) void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const z = withZ(&buf, path) orelse return;
     _ = std.os.linux.unlink(z);
+}
+
+/// 文件是否存在（access F_OK）。本地脑端口文件校验锁定用（FR-2）。
+pub fn fileExists(path: []const u8) bool {
+    if (builtin.os.tag != .linux) return false;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const z = withZ(&buf, path) orelse return false;
+    const rc = std.os.linux.access(z, 0);
+    return std.os.linux.errno(rc) == .SUCCESS;
+}
+
+/// 读取端口文件 → 端口号（本地脑动态端口学习/收养校验：<dir>/brain.port，
+/// FR-2）。内容为十进制端口 + 可选空白；缺失/非法/0 → InvalidArgument。
+pub fn readPortFile(path: []const u8) anyerror!u16 {
+    if (builtin.os.tag != .linux) return error.NotSupported;
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const z = withZ(&pb, path) orelse return error.NameTooLong;
+    const raw = std.os.linux.openat(std.os.linux.AT.FDCWD, z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    const fd: i32 = switch (std.os.linux.errno(raw)) {
+        .SUCCESS => @intCast(raw),
+        else => |e| return errnoErr(e),
+    };
+    defer closeFd(fd);
+    var buf: [32]u8 = undefined;
+    const n = std.os.linux.read(fd, &buf, buf.len);
+    switch (std.os.linux.errno(n)) {
+        .SUCCESS => {},
+        else => |e| return errnoErr(e),
+    }
+    const text = std.mem.trim(u8, buf[0..n], " \t\r\n");
+    if (text.len == 0) return error.InvalidArgument;
+    const port = std.fmt.parseInt(u16, text, 10) catch return error.InvalidArgument;
+    if (port == 0) return error.InvalidArgument;
+    return port;
 }
 
 /// 本进程可执行文件绝对路径（/proc/self/exe）。

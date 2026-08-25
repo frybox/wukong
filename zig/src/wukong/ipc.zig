@@ -47,6 +47,21 @@ pub const Request = union(enum) {
     session_create: struct { id: u64, name: []const u8 },
     attach: struct { id: u64, session_id: u64, since: u64 },
     detach: struct { id: u64 },
+    /// 本地脑托管（FR-2）：spawn / 收养校验 / 动态端口学习（daemon 侧监管）。
+    /// bin 缺省 → wukong-brain-mock（兄弟可执行）；port 缺省 → 动态端口学习；
+    /// crash_after 仅 mock 透传（崩溃重启验证）。
+    brain_serve: struct {
+        id: u64,
+        bin: ?[]const u8 = null,
+        port: ?u16 = null,
+        crash_after: ?u64 = null,
+    },
+    /// 本地脑状态查询（FR-2）：want_running / url / pid / healthy / restarts。
+    brain_status: struct { id: u64 },
+    /// 模型目录查询（FR-2.2 分级配脑）：daemon 返回内置模型表。
+    model_list: struct { id: u64 },
+    /// 分级配脑推荐（FR-2.2）：daemon 探测硬件档位 → 推荐模型/量化。
+    model_recommend: struct { id: u64 },
 };
 
 /// 任务摘要（task_list_ok 元素；state 为 "running"/"done" 派生串，
@@ -83,6 +98,50 @@ pub const SessionSummary = struct {
     events: u64,
 };
 
+/// 本地脑托管应答（brain_serve_ok；pid：>0=daemon 派生、-1=收养外部、0=无）。
+pub const BrainServeOk = struct {
+    id: u64,
+    /// 可达 base_url（动态端口未就绪 → "-"）。
+    url: []const u8,
+    pid: i64,
+    healthy: bool,
+    /// 崩溃重启计数（max_restarts=2 内自动重启）。
+    restarts: u64,
+};
+
+/// 本地脑状态（brain_status_ok；want_running：托管目标是否置位）。
+pub const BrainStatusOk = struct {
+    id: u64,
+    want_running: bool,
+    /// 可达 base_url（未托管/未就绪 → null）。
+    url: ?[]const u8,
+    pid: i64,
+    healthy: bool,
+    restarts: u64,
+};
+
+/// 模型目录条目（model_list_ok 元素；params 为参数量显示串如 "0.6B"）。
+pub const ModelSummary = struct {
+    name: []const u8,
+    family: []const u8,
+    params: []const u8,
+    context: u32,
+    size_mb: u32,
+};
+
+/// 分级配脑推荐（model_recommend_ok；tier 为档位键，tier_display 为中文档名）。
+pub const ModelRecommendOk = struct {
+    id: u64,
+    tier: []const u8,
+    tier_display: []const u8,
+    ram_mb: u64,
+    vram_mb: u64,
+    model: []const u8,
+    quant: []const u8,
+    size_mb: u32,
+    reason: []const u8,
+};
+
 pub const Response = union(enum) {
     hello_ok: struct {
         protocol_version: u32,
@@ -104,6 +163,14 @@ pub const Response = union(enum) {
     session_created: struct { id: u64, session_id: u64 },
     attach_ok: struct { id: u64, session_id: u64 },
     detach_ok: struct { id: u64, session_id: u64 },
+    /// 本地脑托管应答（FR-2）。
+    brain_serve_ok: BrainServeOk,
+    /// 本地脑状态应答（FR-2）。
+    brain_status_ok: BrainStatusOk,
+    /// 模型目录应答（FR-2.2 分级配脑）。
+    model_list_ok: struct { id: u64, models: []ModelSummary },
+    /// 分级配脑推荐应答（FR-2.2）。
+    model_recommend_ok: ModelRecommendOk,
     /// attach 回放段结束标记：回放事件帧之后、实时帧之前由 daemon 发一次，
     /// client 据此从"只读 socket 展示回放"切到"socket+stdin 实时/分离"。
     replay_done: struct { id: u64, session_id: u64 },
@@ -210,6 +277,33 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
     }
     if (std.mem.eql(u8, type_name, "detach")) {
         return .{ .detach = .{ .id = try reqId(obj) } };
+    }
+    if (std.mem.eql(u8, type_name, "brain_serve")) {
+        // bin 可选（缺省 → wukong-brain-mock 兄弟可执行）；显式 null 等同缺省
+        const bin: ?[]const u8 = if (obj.get("bin")) |v|
+            if (v == .null) null else if (v != .string) return error.InvalidParams else v.string
+        else
+            null;
+        // port 可选（缺省 → 动态端口学习）；显式 null 等同缺省
+        const port: ?u16 = if (obj.get("port")) |v|
+            if (v == .null) null else try intField(v, u16)
+        else
+            null;
+        // crash_after 可选（mock 崩溃重启验证透传）
+        const crash_after: ?u64 = if (obj.get("crash_after")) |v|
+            if (v == .null) null else try intField(v, u64)
+        else
+            null;
+        return .{ .brain_serve = .{ .id = try reqId(obj), .bin = bin, .port = port, .crash_after = crash_after } };
+    }
+    if (std.mem.eql(u8, type_name, "brain_status")) {
+        return .{ .brain_status = .{ .id = try reqId(obj) } };
+    }
+    if (std.mem.eql(u8, type_name, "model_list")) {
+        return .{ .model_list = .{ .id = try reqId(obj) } };
+    }
+    if (std.mem.eql(u8, type_name, "model_recommend")) {
+        return .{ .model_recommend = .{ .id = try reqId(obj) } };
     }
     return error.UnknownMethod;
 }
@@ -376,6 +470,60 @@ pub fn parseResponse(a: std.mem.Allocator, line: []const u8) Error!Response {
             .session_id = try intField(obj.get("session_id") orelse return error.InvalidParams, u64),
         } };
     }
+    if (std.mem.eql(u8, type_name, "brain_serve_ok")) {
+        return .{ .brain_serve_ok = .{
+            .id = try reqId(obj),
+            .url = try strField(obj, "url"),
+            .pid = try pidField(obj),
+            .healthy = try boolField(obj, "healthy"),
+            .restarts = try intField(obj.get("restarts") orelse return error.InvalidParams, u64),
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "brain_status_ok")) {
+        return .{ .brain_status_ok = .{
+            .id = try reqId(obj),
+            .want_running = try boolField(obj, "want_running"),
+            // url 可选（未托管/未就绪 → null）；显式 null 等同缺省
+            .url = if (obj.get("url")) |v|
+                if (v == .null) null else if (v != .string) return error.InvalidParams else v.string
+            else
+                null,
+            .pid = try pidField(obj),
+            .healthy = try boolField(obj, "healthy"),
+            .restarts = try intField(obj.get("restarts") orelse return error.InvalidParams, u64),
+        } };
+    }
+    if (std.mem.eql(u8, type_name, "model_list_ok")) {
+        const id = try reqId(obj);
+        const models_v = obj.get("models") orelse return error.InvalidParams;
+        if (models_v != .array) return error.InvalidParams;
+        const models = try a.alloc(ModelSummary, models_v.array.items.len);
+        for (models_v.array.items, 0..) |item, idx| {
+            if (item != .object) return error.InvalidParams;
+            const mo = item.object;
+            models[idx] = .{
+                .name = try strField(mo, "name"),
+                .family = try strField(mo, "family"),
+                .params = try strField(mo, "params"),
+                .context = try intField(mo.get("context") orelse return error.InvalidParams, u32),
+                .size_mb = try intField(mo.get("size_mb") orelse return error.InvalidParams, u32),
+            };
+        }
+        return .{ .model_list_ok = .{ .id = id, .models = models } };
+    }
+    if (std.mem.eql(u8, type_name, "model_recommend_ok")) {
+        return .{ .model_recommend_ok = .{
+            .id = try reqId(obj),
+            .tier = try strField(obj, "tier"),
+            .tier_display = try strField(obj, "tier_display"),
+            .ram_mb = try intField(obj.get("ram_mb") orelse return error.InvalidParams, u64),
+            .vram_mb = try intField(obj.get("vram_mb") orelse return error.InvalidParams, u64),
+            .model = try strField(obj, "model"),
+            .quant = try strField(obj, "quant"),
+            .size_mb = try intField(obj.get("size_mb") orelse return error.InvalidParams, u32),
+            .reason = try strField(obj, "reason"),
+        } };
+    }
     if (std.mem.eql(u8, type_name, "replay_done")) {
         return .{ .replay_done = .{
             .id = try reqId(obj),
@@ -427,6 +575,10 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         .session_create => |s| std.json.Stringify.valueAlloc(a, .{ .type = "session_create", .id = s.id, .name = s.name }, SO),
         .attach => |t| std.json.Stringify.valueAlloc(a, .{ .type = "attach", .id = t.id, .session_id = t.session_id, .since = t.since }, SO),
         .detach => |d| std.json.Stringify.valueAlloc(a, .{ .type = "detach", .id = d.id }, SO),
+        .brain_serve => |b| std.json.Stringify.valueAlloc(a, .{ .type = "brain_serve", .id = b.id, .bin = b.bin, .port = b.port, .crash_after = b.crash_after }, SO),
+        .brain_status => |s| std.json.Stringify.valueAlloc(a, .{ .type = "brain_status", .id = s.id }, SO),
+        .model_list => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_list", .id = m.id }, SO),
+        .model_recommend => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_recommend", .id = m.id }, SO),
     };
 }
 
@@ -454,6 +606,10 @@ pub fn responseLine(a: std.mem.Allocator, resp: Response) ![]u8 {
         .session_created => |s| std.json.Stringify.valueAlloc(a, .{ .type = "session_created", .id = s.id, .session_id = s.session_id }, SO),
         .attach_ok => |s| std.json.Stringify.valueAlloc(a, .{ .type = "attach_ok", .id = s.id, .session_id = s.session_id }, SO),
         .detach_ok => |s| std.json.Stringify.valueAlloc(a, .{ .type = "detach_ok", .id = s.id, .session_id = s.session_id }, SO),
+        .brain_serve_ok => |b| std.json.Stringify.valueAlloc(a, .{ .type = "brain_serve_ok", .id = b.id, .url = b.url, .pid = b.pid, .healthy = b.healthy, .restarts = b.restarts }, SO),
+        .brain_status_ok => |b| std.json.Stringify.valueAlloc(a, .{ .type = "brain_status_ok", .id = b.id, .want_running = b.want_running, .url = b.url, .pid = b.pid, .healthy = b.healthy, .restarts = b.restarts }, SO),
+        .model_list_ok => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_list_ok", .id = m.id, .models = m.models }, SO),
+        .model_recommend_ok => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_recommend_ok", .id = m.id, .tier = m.tier, .tier_display = m.tier_display, .ram_mb = m.ram_mb, .vram_mb = m.vram_mb, .model = m.model, .quant = m.quant, .size_mb = m.size_mb, .reason = m.reason }, SO),
         .replay_done => |s| std.json.Stringify.valueAlloc(a, .{ .type = "replay_done", .id = s.id, .session_id = s.session_id }, SO),
         .event => |e| std.json.Stringify.valueAlloc(a, .{ .type = "event", .seq = e.seq, .task_id = e.task_id, .event = e.event }, SO),
         .@"error" => |e| std.json.Stringify.valueAlloc(a, .{
@@ -644,6 +800,11 @@ test "requestLine/parseRequest 往返（task_*）" {
         .{ .session_create = .{ .id = 7, .name = "dev" } },
         .{ .attach = .{ .id = 8, .session_id = 5, .since = 0 } },
         .{ .detach = .{ .id = 9 } },
+        .{ .brain_serve = .{ .id = 12 } },
+        .{ .brain_serve = .{ .id = 13, .bin = "/tmp/brain", .port = 8080, .crash_after = 5 } },
+        .{ .brain_status = .{ .id = 14 } },
+        .{ .model_list = .{ .id = 15 } },
+        .{ .model_recommend = .{ .id = 16 } },
     };
     for (reqs) |r| {
         const line = try requestLine(a, r);
@@ -684,6 +845,105 @@ test "parseRequest：session_list/create/attach/detach + task_spawn session_id" 
 
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"attach\",\"id\":3,\"session_id\":5}"));
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"session_create\",\"id\":2}"));
+}
+
+test "parseRequest：brain_serve/brain_status" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // bin/port/crash_after 全部缺省 → null（动态端口 + 默认 mock 二进制）
+    const s = try parseRequest(a, "{\"type\":\"brain_serve\",\"id\":1}");
+    try testing.expect(s == .brain_serve);
+    try testing.expectEqual(@as(u64, 1), s.brain_serve.id);
+    try testing.expect(s.brain_serve.bin == null);
+    try testing.expect(s.brain_serve.port == null);
+    try testing.expect(s.brain_serve.crash_after == null);
+
+    // 显式置值
+    const s2 = try parseRequest(a, "{\"type\":\"brain_serve\",\"id\":2,\"bin\":\"/tmp/b\",\"port\":8080,\"crash_after\":5}");
+    try testing.expectEqualStrings("/tmp/b", s2.brain_serve.bin.?);
+    try testing.expectEqual(@as(?u16, 8080), s2.brain_serve.port);
+    try testing.expectEqual(@as(?u64, 5), s2.brain_serve.crash_after);
+
+    // 显式 null 等同缺省
+    const s3 = try parseRequest(a, "{\"type\":\"brain_serve\",\"id\":3,\"bin\":null,\"port\":null,\"crash_after\":null}");
+    try testing.expect(s3.brain_serve.bin == null);
+    try testing.expect(s3.brain_serve.port == null);
+    try testing.expect(s3.brain_serve.crash_after == null);
+
+    // 类型错误 → InvalidParams
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"brain_serve\",\"id\":3,\"bin\":42}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"brain_serve\",\"id\":3,\"port\":-1}"));
+
+    const st = try parseRequest(a, "{\"type\":\"brain_status\",\"id\":4}");
+    try testing.expect(st == .brain_status);
+    try testing.expectEqual(@as(u64, 4), st.brain_status.id);
+}
+
+test "parseRequest：model_list/model_recommend" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ml = try parseRequest(a, "{\"type\":\"model_list\",\"id\":1}");
+    try testing.expect(ml == .model_list);
+    try testing.expectEqual(@as(u64, 1), ml.model_list.id);
+
+    const mr = try parseRequest(a, "{\"type\":\"model_recommend\",\"id\":2}");
+    try testing.expect(mr == .model_recommend);
+    try testing.expectEqual(@as(u64, 2), mr.model_recommend.id);
+}
+
+test "parseResponse：brain_serve_ok/brain_status_ok" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const s = try parseResponse(a, "{\"type\":\"brain_serve_ok\",\"id\":1,\"url\":\"http://127.0.0.1:8080/v1\",\"pid\":42,\"healthy\":true,\"restarts\":2}");
+    try testing.expect(s == .brain_serve_ok);
+    try testing.expectEqual(@as(u64, 1), s.brain_serve_ok.id);
+    try testing.expectEqualStrings("http://127.0.0.1:8080/v1", s.brain_serve_ok.url);
+    try testing.expectEqual(@as(i64, 42), s.brain_serve_ok.pid);
+    try testing.expect(s.brain_serve_ok.healthy);
+    try testing.expectEqual(@as(u64, 2), s.brain_serve_ok.restarts);
+
+    // url 缺省 → null（未托管/动态端口未就绪）；pid=-1 收养哨兵
+    const st = try parseResponse(a, "{\"type\":\"brain_status_ok\",\"id\":2,\"want_running\":false,\"pid\":-1,\"healthy\":false,\"restarts\":0}");
+    try testing.expect(st == .brain_status_ok);
+    try testing.expect(!st.brain_status_ok.want_running);
+    try testing.expect(st.brain_status_ok.url == null);
+    try testing.expectEqual(@as(i64, -1), st.brain_status_ok.pid);
+
+    // 缺失必需字段 → InvalidParams
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"brain_serve_ok\",\"id\":1,\"url\":\"x\",\"pid\":1,\"healthy\":true}"));
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"brain_status_ok\",\"id\":2,\"want_running\":false,\"pid\":0,\"healthy\":false}"));
+}
+
+test "parseResponse：model_list_ok/model_recommend_ok" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ml = try parseResponse(a, "{\"type\":\"model_list_ok\",\"id\":1,\"models\":[{\"name\":\"qwen3-4b-instruct\",\"family\":\"qwen3\",\"params\":\"4B\",\"context\":32768,\"size_mb\":2500}]}");
+    try testing.expect(ml == .model_list_ok);
+    try testing.expectEqual(@as(usize, 1), ml.model_list_ok.models.len);
+    try testing.expectEqualStrings("qwen3-4b-instruct", ml.model_list_ok.models[0].name);
+    try testing.expectEqualStrings("qwen3", ml.model_list_ok.models[0].family);
+    try testing.expectEqualStrings("4B", ml.model_list_ok.models[0].params);
+    try testing.expectEqual(@as(u32, 32768), ml.model_list_ok.models[0].context);
+    try testing.expectEqual(@as(u32, 2500), ml.model_list_ok.models[0].size_mb);
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"model_list_ok\",\"id\":1,\"models\":[{\"name\":\"x\"}]}"));
+
+    const mr = try parseResponse(a, "{\"type\":\"model_recommend_ok\",\"id\":2,\"tier\":\"std\",\"tier_display\":\"标准\",\"ram_mb\":12288,\"vram_mb\":0,\"model\":\"qwen3-4b-instruct\",\"quant\":\"Q4_K_M\",\"size_mb\":2500,\"reason\":\"内存 8–16GB\"}");
+    try testing.expect(mr == .model_recommend_ok);
+    try testing.expectEqualStrings("std", mr.model_recommend_ok.tier);
+    try testing.expectEqualStrings("标准", mr.model_recommend_ok.tier_display);
+    try testing.expectEqual(@as(u64, 12288), mr.model_recommend_ok.ram_mb);
+    try testing.expectEqualStrings("qwen3-4b-instruct", mr.model_recommend_ok.model);
+    try testing.expectEqualStrings("Q4_K_M", mr.model_recommend_ok.quant);
+    try testing.expectEqual(@as(u32, 2500), mr.model_recommend_ok.size_mb);
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"model_recommend_ok\",\"id\":2,\"tier\":\"std\"}"));
 }
 
 test "parseResponse：session_list_ok/created/attach_ok/detach_ok/event" {
@@ -735,11 +995,22 @@ test "responseLine/parseResponse 往返（session/attach）" {
         .tasks = 2,
         .events = 5,
     }};
+    var models = [_]ModelSummary{.{
+        .name = "qwen3-4b-instruct",
+        .family = "qwen3",
+        .params = "4B",
+        .context = 32768,
+        .size_mb = 2500,
+    }};
     const resps = [_]Response{
         .{ .session_list_ok = .{ .id = 1, .sessions = &sessions } },
         .{ .session_created = .{ .id = 2, .session_id = 3 } },
         .{ .attach_ok = .{ .id = 3, .session_id = 5 } },
         .{ .detach_ok = .{ .id = 4, .session_id = 5 } },
+        .{ .brain_serve_ok = .{ .id = 6, .url = "http://127.0.0.1:8080/v1", .pid = 42, .healthy = true, .restarts = 1 } },
+        .{ .brain_status_ok = .{ .id = 7, .want_running = true, .url = null, .pid = 0, .healthy = false, .restarts = 0 } },
+        .{ .model_list_ok = .{ .id = 8, .models = &models } },
+        .{ .model_recommend_ok = .{ .id = 9, .tier = "std", .tier_display = "标准", .ram_mb = 12288, .vram_mb = 0, .model = "qwen3-4b-instruct", .quant = "Q4_K_M", .size_mb = 2500, .reason = "内存 8–16GB（CPU 推理）：标准档" } },
         .{ .replay_done = .{ .id = 5, .session_id = 5 } },
         .{ .event = .{ .seq = 9, .task_id = 7, .event = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"output\",\"text\":\"hi\"}", .{}) } },
     };

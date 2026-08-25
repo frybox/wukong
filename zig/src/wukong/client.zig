@@ -24,6 +24,10 @@ pub const Command = union(enum) {
     session_list,
     session_create: []const u8, // name
     attach: struct { session: ?[]const u8, since: u64 },
+    model_serve: struct { bin: ?[]const u8, port: ?u16, crash_after: ?u64 },
+    model_status,
+    model_list,
+    model_recommend,
 };
 
 const spawn_wait_ms: u64 = 5_000; // 拉起后等 daemon 就绪的上限
@@ -155,6 +159,10 @@ fn dispatch(
             };
             break :blk .{ .attach = .{ .id = 1, .session_id = sid, .since = t.since } };
         },
+        .model_serve => |m| .{ .brain_serve = .{ .id = 1, .bin = m.bin, .port = m.port, .crash_after = m.crash_after } },
+        .model_status => .{ .brain_status = .{ .id = 1 } },
+        .model_list => .{ .model_list = .{ .id = 1 } },
+        .model_recommend => .{ .model_recommend = .{ .id = 1 } },
     };
     const line = ipc.requestLine(a, req) catch return 3;
     if (!sendLine(fw, line)) return 1;
@@ -232,6 +240,43 @@ fn dispatch(
             // attach 成功：进入事件流（回放 + 实时由 daemon 推送），直到
             // detach（stdin q/d/detach/exit 或 EOF）或 daemon 关闭。
             return attachStream(fr, fw, gpa, out, r.session_id);
+        },
+        .brain_serve_ok => |r| {
+            printOut(out, "model_served url={s}\n", .{r.url});
+            printOut(out, "pid={d}\n", .{r.pid});
+            printOut(out, "healthy={s}\n", .{if (r.healthy) "y" else "n"});
+            printOut(out, "restarts={d}\n", .{r.restarts});
+            return 0;
+        },
+        .brain_status_ok => |r| {
+            printOut(out, "want_running={s}\n", .{if (r.want_running) "y" else "n"});
+            if (r.url) |u| {
+                printOut(out, "url={s}\n", .{u});
+            } else {
+                printOut(out, "url=-\n", .{});
+            }
+            printOut(out, "pid={d}\n", .{r.pid});
+            printOut(out, "healthy={s}\n", .{if (r.healthy) "y" else "n"});
+            printOut(out, "restarts={d}\n", .{r.restarts});
+            return 0;
+        },
+        .model_list_ok => |r| {
+            // 模型目录（FR-2.2）：name/family/params/context/size_mb。
+            for (r.models) |m| {
+                printOut(out, "{s}\t{s}\t{s}\tctx={d}\t~{d}MB\n", .{ m.name, m.family, m.params, m.context, m.size_mb });
+            }
+            return 0;
+        },
+        .model_recommend_ok => |r| {
+            // 分级配脑推荐（FR-2.2）：档位 + 推荐模型/量化 + 分级依据。
+            printOut(out, "tier={s}（{s}）\n", .{ r.tier, r.tier_display });
+            printOut(out, "ram_mb={d}\n", .{r.ram_mb});
+            printOut(out, "vram_mb={d}\n", .{r.vram_mb});
+            printOut(out, "model={s}\n", .{r.model});
+            printOut(out, "quant={s}\n", .{r.quant});
+            printOut(out, "size_mb={d}\n", .{r.size_mb});
+            printOut(out, "reason={s}\n", .{r.reason});
+            return 0;
         },
         .@"error" => |e| {
             printOut(out, "wukong: server error: {s}: {s}\n", .{ e.code, e.message });

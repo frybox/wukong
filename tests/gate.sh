@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# wukong 提交门（gating 启动门）：全量回归入口。
+# 顺序执行：build → 单元测试 → 全部 e2e（lifecycle/nested/agent_loop/tools_mcp/brain）
+# → crash 注入 → bench。任一环节失败 → 门红（exit 1），并打印失败清单。
+# 用法: bash tests/gate.sh [wukong 路径] [mock 路径]
+set -u
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+ZIG="${ZIG:-/home/jzjian/software/zig-x86_64-linux-0.16.0/zig}"
+W="${1:-$REPO/zig/zig-out/bin/wukong}"
+MOCK="${2:-$REPO/zig/zig-out/bin/wukong-brain-mock}"
+
+RED='\033[31m'; GREEN='\033[32m'; NC='\033[0m'
+pass() { echo -e "  ${GREEN}ok${NC}    $1"; }
+fail() { echo -e "  ${RED}FAIL${NC}  $1"; }
+
+PASS=0; FAIL=0
+ok()  { PASS=$((PASS+1)); pass "$1"; }
+bad() { FAIL=$((FAIL+1)); fail "$1"; }
+
+run_suite() { # run_suite <name> <cmd...> —— 静默收集输出，仅红时回显
+  local name="$1"; shift
+  local log="$REPO/.zig-gate-${name// /_}.log"
+  echo "== $name =="
+  if "$@" > "$log" 2>&1; then
+    ok "$name"
+  else
+    bad "$name （详见 $log）"
+    sed -n '1,30p' "$log" | sed 's/^/    /'
+  fi
+}
+
+echo "== 0. 构建（zig build）=="
+if (cd "$REPO/zig" && "$ZIG" build) > "$REPO/.zig-gate-build.log" 2>&1; then
+  ok "zig build"
+else
+  bad "zig build（详见 .zig-gate-build.log）"
+fi
+
+echo "== 1. 单元测试（zig build test）=="
+if (cd "$REPO/zig" && "$ZIG" build test --summary all) > "$REPO/.zig-gate-test.log" 2>&1; then
+  ok "zig build test"
+else
+  bad "zig build test（详见 .zig-gate-test.log）"
+fi
+
+run_suite "e2e lifecycle"    bash "$REPO/tests/e2e/wukong_lifecycle.sh" "$W"
+run_suite "e2e nested"       bash "$REPO/tests/e2e/wukong_nested.sh" "$W"
+run_suite "e2e agent_loop"   bash "$REPO/tests/e2e/wukong_agent_loop.sh" "$W"
+run_suite "e2e tools_mcp"    bash "$REPO/tests/e2e/wukong_tools_mcp.sh" "$W"
+run_suite "e2e brain (FR-2)" bash "$REPO/tests/e2e/wukong_brain.sh" "$W" "$MOCK"
+run_suite "crash 注入"       bash "$REPO/tests/crash/wukong_crash.sh" "$W"
+# bench 自建 ReleaseFast 前缀树（zig-out-bench，不动 Debug 产物），不接二进制路径。
+run_suite "bench (NFR-1)"    bash "$REPO/tests/bench/wukong_bench.sh"
+
+echo ""
+echo "== 提交门汇总：PASS=$PASS FAIL=$FAIL =="
+exit $(( FAIL > 0 ? 1 : 0 ))

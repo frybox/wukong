@@ -13,14 +13,17 @@
 //   1. 测试内嵌（import 本文件）：Server.start(io, a, options) 在进程内起
 //      监听线程，供 brain.zig 客户端单测做真 HTTP+SSE 往返。
 //   2. 独立可执行（zig build 产物 wukong-brain-mock）：供 e2e / llama-server
-//      托管验证——--port-file=<路径> 写出监听端口；--crash-after=<N> 累计 N
-//      次 chat 后以退出码 1 崩溃（daemon 崩溃重启判定）；--model=<名> 透传
-//      模型名（thinking 回显证明）。常驻时挂起至 SIGTERM。
+//      托管验证——--port-file=<路径> 写出监听端口；--port=<端口> 固定监听端口
+//      （llama-server 托管验证用）；--crash-after=<N> 累计 N 次 chat 后以退出码
+//      1 崩溃（daemon 崩溃重启判定）；--model=<名> 透传模型名（thinking 回显
+//      证明）；--log-file=<路径> 每次 chat 追加一行 "<model>\t<决策 JSON>"
+//      （e2e 证明决策经真实 HTTP+SSE 往返）。常驻时挂起至 SIGTERM。
 
 const std = @import("std");
 const Io = std.Io;
 const net = Io.net;
 const agent_loop = @import("agent_loop.zig");
+const platform = @import("platform.zig");
 
 const SO = std.json.Stringify.Options{ .emit_null_optional_fields = false };
 
@@ -30,6 +33,10 @@ pub const Options = struct {
     health_status: u16 = 200,
     /// 静默：接受连接但不响应（验证脑客户端读超时）。
     silent: bool = false,
+    /// 固定监听端口（默认 0 = 内核分配临时端口）。
+    listen_port: ?u16 = null,
+    /// 每次 chat 追加一行 "<model>\t<决策 JSON>" 的日志文件（e2e 计数/透传证明）。
+    log_file: ?[]const u8 = null,
 };
 
 /// 进程内 mock 服务端：绑定 127.0.0.1 临时端口，后台线程逐连接处理。
@@ -48,8 +55,9 @@ pub const Server = struct {
     pub fn start(io: Io, a: std.mem.Allocator, options: Options) !*Server {
         const self = try a.create(Server);
         errdefer a.destroy(self);
-        const addr = try net.IpAddress.parse("127.0.0.1", 0);
-        self.listen = try addr.listen(io, .{});
+        const addr = try net.IpAddress.parse("127.0.0.1", options.listen_port orelse 0);
+        // SO_REUSEADDR：重启/崩溃后同端口立即可再绑（前一批连接 TIME_WAIT 不挡）。
+        self.listen = try addr.listen(io, .{ .reuse_address = true });
         self.port = self.listen.socket.address.getPort();
         self.io = io;
         self.allocator = a;
@@ -94,14 +102,14 @@ fn handleConn(io: Io, a: std.mem.Allocator, stream: net.Stream, options: Options
     var rin = net.Stream.Reader.init(stream, io, &rbuf);
     const r = &rin.interface;
 
-    const req_line = r.takeDelimiterExclusive('\n') catch return;
+    const req_line = (r.takeDelimiter('\n') catch return) orelse return;
     var it = std.mem.splitScalar(u8, std.mem.trim(u8, req_line, "\r"), ' ');
     const method = it.next() orelse return;
     const target = it.next() orelse return;
 
     var content_length: usize = 0;
     while (true) {
-        const line = r.takeDelimiterExclusive('\n') catch return;
+        const line = (r.takeDelimiter('\n') catch return) orelse break;
         const l = std.mem.trim(u8, line, "\r");
         if (l.len == 0) break;
         if (std.ascii.startsWithIgnoreCase(l, "content-length:")) {
@@ -115,7 +123,7 @@ fn handleConn(io: Io, a: std.mem.Allocator, stream: net.Stream, options: Options
         writeJsonResponse(io, stream, options.health_status, payload);
     } else if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, target, "/v1/chat/completions")) {
         _ = chat_count.fetchAdd(1, .monotonic);
-        handleChat(io, a, stream, body);
+        handleChat(io, a, stream, body, options.log_file);
     } else {
         writeJsonResponse(io, stream, 404, "{\"error\":\"not found\"}");
     }
@@ -131,7 +139,7 @@ const State = struct {
 };
 
 /// chat 处理：解析请求体 -> 镜像参考决策 -> SSE 回帧。
-fn handleChat(io: Io, a: std.mem.Allocator, stream: net.Stream, body: []const u8) void {
+fn handleChat(io: Io, a: std.mem.Allocator, stream: net.Stream, body: []const u8, log_file: ?[]const u8) void {
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -139,7 +147,18 @@ fn handleChat(io: Io, a: std.mem.Allocator, stream: net.Stream, body: []const u8
     const model = parseModel(aa, body) orelse "unknown";
     const state = parseState(aa, body) orelse State{ .plan_len = 0, .step_idx = 0, .last_code = null, .step = null };
     const decision_json = mirrorDecision(aa, state, model) catch return;
+    if (log_file) |path| appendLog(path, model, decision_json);
     writeSseResponse(io, aa, stream, decision_json);
+}
+
+/// 追加一行 "<model>\t<决策 JSON>" 到日志文件（O_APPEND；失败静默——日志非关键路径）。
+fn appendLog(path: []const u8, model: []const u8, decision_json: []const u8) void {
+    const fd = platform.openAppend(path) catch return;
+    defer platform.closeFd(fd);
+    platform.writeAll(fd, model);
+    platform.writeAll(fd, "\t");
+    platform.writeAll(fd, decision_json);
+    platform.writeAll(fd, "\n");
 }
 
 /// 提取请求体 model 字段（透传回显用）。
@@ -296,8 +315,9 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// 独立进程入口（e2e / llama-server 托管验证）：
-///   --port-file=<路径> 写出监听端口；--crash-after=<N> 累计 N 次 chat 后崩溃；
-///   --model=<名> 仅透传（thinking 回显证明）。常驻直至 SIGTERM。
+///   --port-file=<路径> 写出监听端口；--port=<端口> 固定监听端口（托管验证用）；
+///   --crash-after=<N> 累计 N 次 chat 后崩溃；--model=<名> 仅透传（thinking
+///   回显证明）。常驻直至 SIGTERM。
 pub fn run(root: *const std.process.Init) u8 {
     const io = root.io;
     const gpa = root.gpa;
@@ -305,8 +325,13 @@ pub fn run(root: *const std.process.Init) u8 {
     const port_file = parseArg(root.minimal.args, "--port-file=");
     const crash_after = parseU64Arg(root.minimal.args, "--crash-after=", 0);
     _ = parseArg(root.minimal.args, "--model=");
+    const log_file = parseArg(root.minimal.args, "--log-file=");
+    const fixed_port: ?u16 = blk: {
+        const v = parseU64Arg(root.minimal.args, "--port=", 0);
+        break :blk if (v == 0) null else @intCast(v);
+    };
 
-    const server = Server.start(io, gpa, .{}) catch {
+    const server = Server.start(io, gpa, .{ .listen_port = fixed_port, .log_file = log_file }) catch {
         std.debug.print("mock brain: 监听失败\n", .{});
         return 1;
     };

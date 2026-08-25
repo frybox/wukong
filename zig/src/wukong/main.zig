@@ -28,6 +28,7 @@ fn dispatch(root: *const std.process.Init) u8 {
     if (std.mem.eql(u8, a, "kill-server")) return client.run(root, .kill_server);
     if (std.mem.eql(u8, a, "task")) return taskCommand(root);
     if (std.mem.eql(u8, a, "session")) return sessionCommand(root);
+    if (std.mem.eql(u8, a, "model")) return modelCommand(root);
     if (std.mem.eql(u8, a, "attach")) return attachCommand(root);
 
     usage();
@@ -282,6 +283,96 @@ fn taskCommand(root: *const std.process.Init) u8 {
     return 2;
 }
 
+/// `wukong model serve|status`：本地脑托管（FR-2，M1c）。
+/// serve [--bin <可执行>] [--port <端口>] [--crash-after <N>]：拉起并托管本地
+/// 脑（缺省 bin → daemon 同目录 wukong-brain-mock；缺省 port → 脑自选临时
+/// 端口并经 --port-file 回写，daemon 动态学习）。status：查询托管状态。
+fn modelCommand(root: *const std.process.Init) u8 {
+    var it = root.minimal.args.iterate();
+    _ = it.next(); // argv[0]
+    _ = it.next(); // "model"
+    const sub = it.next() orelse {
+        usage();
+        return 2;
+    };
+
+    if (std.mem.eql(u8, sub, "status")) {
+        if (it.next() != null) {
+            usage();
+            return 2;
+        }
+        return client.run(root, .model_status);
+    }
+    if (std.mem.eql(u8, sub, "list")) {
+        if (it.next() != null) {
+            usage();
+            return 2;
+        }
+        return client.run(root, .model_list);
+    }
+    if (std.mem.eql(u8, sub, "recommend")) {
+        if (it.next() != null) {
+            usage();
+            return 2;
+        }
+        return client.run(root, .model_recommend);
+    }
+    if (std.mem.eql(u8, sub, "serve")) {
+        var bin: ?[]const u8 = null;
+        var port: ?u16 = null;
+        var crash_after: ?u64 = null;
+        while (it.next()) |p| {
+            if (std.mem.eql(u8, p, "--bin")) {
+                bin = it.next() orelse {
+                    usage();
+                    return 2;
+                };
+            } else if (std.mem.eql(u8, p, "--bin=")) {
+                bin = p["--bin=".len..];
+                if (bin.?.len == 0) {
+                    usage();
+                    return 2;
+                }
+            } else if (std.mem.eql(u8, p, "--port")) {
+                const n = it.next() orelse {
+                    usage();
+                    return 2;
+                };
+                port = std.fmt.parseInt(u16, n, 10) catch {
+                    usage();
+                    return 2;
+                };
+            } else if (std.mem.startsWith(u8, p, "--port=")) {
+                port = std.fmt.parseInt(u16, p["--port=".len..], 10) catch {
+                    usage();
+                    return 2;
+                };
+            } else if (std.mem.eql(u8, p, "--crash-after")) {
+                const n = it.next() orelse {
+                    usage();
+                    return 2;
+                };
+                crash_after = std.fmt.parseInt(u64, n, 10) catch {
+                    usage();
+                    return 2;
+                };
+            } else if (std.mem.startsWith(u8, p, "--crash-after=")) {
+                crash_after = std.fmt.parseInt(u64, p["--crash-after=".len..], 10) catch {
+                    usage();
+                    return 2;
+                };
+            } else {
+                usage();
+                return 2;
+            }
+        }
+        return client.run(root, .{ .model_serve = .{ .bin = bin, .port = port, .crash_after = crash_after } });
+    }
+
+    usage();
+    return 2;
+}
+
 fn usage() void {
     std.debug.print(
         \\wukong — 悟空 agent 外壳
@@ -296,6 +387,10 @@ fn usage() void {
         \\  wukong task kill <id>      终止任务（SIGTERM）
         \\  wukong session list        列出会话（id/名称/任务数/事件数）
         \\  wukong session create <name>  新建会话
+        \\  wukong model serve [--bin <可执行>] [--port <端口>] [--crash-after <N>]  拉起并托管本地脑（LLM 决策后端）
+        \\  wukong model status        查询本地脑托管状态（运行/健康/重启次数）
+        \\  wukong model list          列出内置模型目录（名称/家族/参数量/上下文/约略体积）
+        \\  wukong model recommend     分级配脑：按本机内存/显存档位推荐模型与量化
         \\  wukong attach [会话] [--since N]  进入会话事件流（q/d/detach/exit 或 EOF 分离）
         \\
     , .{});
@@ -309,4 +404,12 @@ test {
     _ = @import("tools.zig");
     _ = @import("jsonrpc.zig");
     _ = @import("mcp.zig");
+    // brain.zig 测试（含真 HTTP+SSE 往返）须显式接入，否则 `zig build test`
+    // 惰性分析不覆盖，解析类回归会漏网（实测：\r 未剥导致 health 解析失败）。
+    _ = @import("brain.zig");
+    // instance.zig 的 decideStep 测试（LLM 决策全链路 / 脑不可达兜底 / SIGTERM 直退）
+    // 同样依赖惰性分析显式接入——顶层 import 在 test 构建中不会强制分析其测试块。
+    _ = @import("instance.zig");
+    // model.zig 分级配脑纯函数测试（daemon 顶层引用，显式接入双保险）。
+    _ = @import("model.zig");
 }

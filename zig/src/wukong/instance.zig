@@ -128,7 +128,7 @@ pub fn run(root: *const std.process.Init) u8 {
         "wukong-task";
     var brain_client: ?brain.Client = null;
     if (brain_url) |url| {
-        brain_client = brain.Client.init(io, a, url, .{ .duration = .fromMilliseconds(brain_read_ms) }) catch null;
+        brain_client = brain.Client.init(io, a, url, .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(brain_read_ms), .clock = .awake } }) catch null;
         if (brain_client) |*bc| {
             bc.interrupt = &g_interrupt;
             const healthy = bc.health(a) catch false;
@@ -485,6 +485,12 @@ test {
 const testing = std.testing;
 const mock = @import("mock_brain.zig");
 
+/// 测试限时：与 brain.zig msTimeout 同构——须用 std.Io 的 Duration 构造
+/// （testing.io 的 Duration 类型不同，内联 .fromMilliseconds 会类型推断错）。
+fn testTimeout(ms: i64) Io.Timeout {
+    return .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(ms), .clock = .awake } };
+}
+
 // 决策状态 JSON 序列化：shell/tool 步骤形态 + last_code 可选省略。
 test "buildDecisionState：shell/tool 步骤 + last_code 省略/保留" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -509,7 +515,7 @@ test "decideStep：LLM 决策驱动步骤（mock 往返，chat 计数证明真�
     const server = try mock.Server.start(testing.io, a, .{});
     defer server.stop();
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.port});
-    const client = brain.Client.init(testing.io, a, url, .{ .duration = .fromMilliseconds(2000) }) catch unreachable;
+    const client = brain.Client.init(testing.io, a, url, testTimeout(2000)) catch unreachable;
 
     const p = try agent_loop.parsePlan(a, "echo one\necho two");
     const before = server.chat_count.load(.monotonic);
@@ -542,7 +548,7 @@ test "decideStep：脑不可达 → 回落参考决策" {
     const dead_port = dead.port;
     dead.stop();
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{dead_port});
-    const client = brain.Client.init(testing.io, a, url, .{ .duration = .fromMilliseconds(500) }) catch unreachable;
+    const client = brain.Client.init(testing.io, a, url, testTimeout(500)) catch unreachable;
 
     const p = try agent_loop.parsePlan(a, "echo one\necho two");
     const o = decideStep(a, client, "qwen3-4b-instruct", "task-7", p, 0, null);
@@ -560,7 +566,7 @@ test "decideStep：SIGTERM（中断标志已置）→ .interrupted 直退（不�
     const server = try mock.Server.start(testing.io, a, .{});
     defer server.stop();
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.port});
-    var client = brain.Client.init(testing.io, a, url, .{ .duration = .fromMilliseconds(2000) }) catch unreachable;
+    var client = brain.Client.init(testing.io, a, url, testTimeout(2000)) catch unreachable;
     var flag = std.atomic.Value(bool).init(true);
     client.interrupt = &flag;
 

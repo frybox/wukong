@@ -13,3 +13,4 @@ zig-out-bench/
 zig-out-bench-strip/
 zig-pkg/
 dist/
+.zig-gate-*.log

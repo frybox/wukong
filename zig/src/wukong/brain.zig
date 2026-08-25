@@ -42,6 +42,8 @@ const HttpReader = struct {
     stream: net.Stream,
     io: Io,
     buf: []u8,
+    /// 若非空，deinit 时释放（doRequest 堆分配，避免读缓冲指向已回收的栈帧）。
+    owned_buf: ?[]u8 = null,
     start: usize = 0,
     end: usize = 0,
     eof: bool = false,
@@ -51,6 +53,7 @@ const HttpReader = struct {
 
     fn deinit(self: *HttpReader, a: std.mem.Allocator) void {
         self.line.deinit(a);
+        if (self.owned_buf) |b| a.free(b);
     }
 
     /// 底层读一次（优先消费缓冲，否则限时读 socket），返回新字节数。
@@ -203,7 +206,10 @@ pub const Client = struct {
         body: ?[]const u8,
     ) !Response {
         const addr = net.IpAddress.parse(self.host, self.port) catch return error.BadAddress;
-        var stream = try addr.connect(self.io, .{ .mode = .stream, .timeout = self.read_timeout });
+        // connect 不带超时：Threaded IO 后端未实现带超时的 netConnectIpPosix（panic）。
+        // 目标为本地/回环地址，listen 端口即时成功、关闭端口即时 ECONNREFUSED；
+        // 响应读仍由 HttpReader 的 read_timeout 限时兜底。
+        var stream = try addr.connect(self.io, .{ .mode = .stream });
         errdefer stream.close(self.io);
 
         var wbuf: [1024]u8 = undefined;
@@ -220,28 +226,34 @@ pub const Client = struct {
         if (body) |b| try wout.writeAll(b);
         try wout.flush();
 
-        var rbuf: [16 * 1024]u8 = undefined;
+        const rbuf = try a.alloc(u8, 16 * 1024);
         var reader: HttpReader = .{
             .stream = stream,
             .io = self.io,
-            .buf = &rbuf,
+            .buf = rbuf,
+            .owned_buf = rbuf,
             .timeout = self.read_timeout,
             .interrupt = self.interrupt,
         };
         errdefer reader.deinit(a);
         const status_line = (try reader.nextLine(a)) orelse return error.Unexpected;
-        if (!std.mem.startsWith(u8, status_line, "HTTP/1.")) return error.BadResponse;
-        const sp = std.mem.indexOfScalar(u8, status_line, ' ') orelse return error.BadResponse;
-        const status = std.fmt.parseInt(u16, std.mem.trim(u8, status_line[sp + 1 ..], " "), 10) catch return error.BadResponse;
+        const sl = std.mem.trim(u8, status_line, "\r"); // 行尾 CR 剥掉（行内只到 \n）
+        if (!std.mem.startsWith(u8, sl, "HTTP/1.")) return error.BadResponse;
+        const sp = std.mem.indexOfScalar(u8, sl, ' ') orelse return error.BadResponse;
+        // 状态码 = 首空格后首个 token（"200"）；原因短语（"OK"）可含空格须排除。
+        const rest = std.mem.trim(u8, sl[sp + 1 ..], " \t");
+        const sp2 = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+        const status = std.fmt.parseInt(u16, rest[0..sp2], 10) catch return error.BadResponse;
 
         var head: ResponseHead = .{ .status = status };
         while (try reader.nextLine(a)) |line| {
-            if (line.len == 0) break;
-            if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
-                const v = std.mem.trim(u8, line["content-length:".len..], " \t");
+            const l = std.mem.trim(u8, line, "\r");
+            if (l.len == 0) break;
+            if (std.ascii.startsWithIgnoreCase(l, "content-length:")) {
+                const v = std.mem.trim(u8, l["content-length:".len..], " \t\r");
                 head.content_length = std.fmt.parseInt(usize, v, 10) catch return error.BadResponse;
-            } else if (std.ascii.startsWithIgnoreCase(line, "transfer-encoding:")) {
-                if (std.ascii.indexOfIgnoreCase(line, "chunked") != null) head.chunked = true;
+            } else if (std.ascii.startsWithIgnoreCase(l, "transfer-encoding:")) {
+                if (std.ascii.indexOfIgnoreCase(l, "chunked") != null) head.chunked = true;
             }
         }
         return .{ .status = status, .content_length = head.content_length, .chunked = head.chunked, .reader = reader };
@@ -291,7 +303,7 @@ fn readChunked(a: std.mem.Allocator, reader: *HttpReader, out: *std.ArrayList(u8
         _ = (try reader.nextLine(a)) orelse return error.Unexpected; // 块尾 CRLF
     }
     while (try reader.nextLine(a)) |line| { // 0 块后的 trailer，读到空行
-        if (line.len == 0) break;
+        if (std.mem.trim(u8, line, "\r").len == 0) break;
     }
 }
 
@@ -366,7 +378,7 @@ const testing = std.testing;
 const mock = @import("mock_brain.zig");
 
 fn msTimeout(ms: i64) Io.Timeout {
-    return .{ .duration = .fromMilliseconds(ms) };
+    return .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(ms), .clock = .awake } };
 }
 
 fn testClient(a: std.mem.Allocator, base_url: []const u8, read_ms: i64) !Client {
