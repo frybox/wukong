@@ -3,8 +3,8 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    // -Dstrip：体积门量测用（NFR-1：haomao strip 后 ≤1MB）
-    const strip = b.option(bool, "strip", "去除调试符号（体积门口径）") orelse false;
+    // -Dstrip：体积量测口径（NFR-1 软量测；2026-09-02 起原 haomao ≤1MB 发布门废止，见产品方向 6.8）
+    const strip = b.option(bool, "strip", "去除调试符号（体积量测口径）") orelse false;
 
     const haomao = b.addExecutable(.{
         .name = "haomao",

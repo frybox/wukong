@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wukong M2.5 ⑨ bench（NFR-1）——四项量测：
-#   B0 可执行文件体积（NFR-1：haomao ≤1MB 发布门、wukong 持续量测）
+#   B0 可执行文件体积（NFR-1：软量测，不挡发布；2026-09-02 起原 haomao ≤1MB 发布门废止，见产品方向 6.8）
 #   B1 daemon 自动拉起延迟：冷启动 → ready（首 session ready）/ 热启动 /
 #      冷启动 → 首任务派发
 #   B2 直接 fork vs haomao JSONL 托管往返延迟（快路径启用依据，wukong-bench）
@@ -34,7 +34,7 @@ if [ -z "$BIN_DIR" ]; then
     ( cd "$REPO/zig" && "$ZIG" build -Doptimize=ReleaseFast -p zig-out-bench ) || { echo "构建失败"; exit 1; }
   fi
   if [ ! -x "$STRIP_DIR/bin/haomao" ]; then
-    echo ">> 构建 ReleaseFast+strip 前缀树（体积门）→ $STRIP_DIR ..."
+    echo ">> 构建 ReleaseFast+strip 前缀树（体积量测）→ $STRIP_DIR ..."
     ( cd "$REPO/zig" && "$ZIG" build -Doptimize=ReleaseFast -Dstrip=true -p zig-out-bench-strip ) || { echo "构建失败"; exit 1; }
   fi
   STRIP_HAOMAO="$STRIP_DIR/bin/haomao"
@@ -94,12 +94,12 @@ done
 if [ -n "${STRIP_HAOMAO:-}" ] && [ -x "$STRIP_HAOMAO" ]; then
   echo "  (strip) ${STRIP_WUKONG##*/}: $(stat -c %s "$STRIP_WUKONG") bytes; ${STRIP_HAOMAO##*/}: $(stat -c %s "$STRIP_HAOMAO") bytes"
   if [ "$(stat -c %s "$STRIP_HAOMAO")" -le 1048576 ]; then
-    ok "B0 haomao strip 后 ≤1MB 发布门"
+    ok "B0 haomao strip 后 ≤1MB（软量测参考值，2026-09-02 起不挡发布）"
   else
-    bad "B0 haomao strip 后 $(stat -c %s "$STRIP_HAOMAO") bytes > 1MB"
+    echo "  注意: haomao strip 后 $(stat -c %s "$STRIP_HAOMAO") bytes > 1MB 参考值（软指标，触发 review、不挡发布）"
   fi
 else
-  echo "  （未提供 strip 树，跳过 1MB 门检查）"
+  echo "  （未提供 strip 树，跳过体积量测）"
 fi
 echo
 
