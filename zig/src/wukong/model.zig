@@ -1,13 +1,20 @@
-// wukong 本地脑模型表与分级配脑（FR-2.2）
+// wukong 本地脑模型表与分级配脑（FR-2.2）+ 下载源加载（FR-2.1）
 //
 // 纯数据 + 纯函数：模型目录（GGUF 名 / 家族 / 参数量 / 上下文 / 约略体积）
-// 与硬件档位 → 模型/量化推荐。无 IO（除 detectHardware 读 /proc/meminfo）。
+// 与硬件档位 → 模型/量化推荐。detectHardware 读 /proc/meminfo。
 // 分级依据：系统内存（CPU 推理档）为主、显存（GPU 档）加分；M1 只做内存
 // 档，显存检测留 GPU 检测落地后接入（现恒 0）。用户可显式覆盖由上层
 // `wukong model serve --model` 类命令承担，本模块只给默认推荐。
+//
+// FR-2.1（M3）：运行时真读 models.toml 的 [[models.sources]]（url + sha256
+// + size，多源 fallback）→ DownloadCatalog，供 `model download` /
+// `model serve --model <id>` 自动下载。解析用 toml.zig（TOML 子集）。
 
 const std = @import("std");
 const builtin = @import("builtin");
+const platform = @import("platform.zig");
+const download = @import("download.zig");
+const toml = @import("toml.zig");
 
 /// 硬件档位（内存/显存 → 推理能力档）。
 pub const Tier = enum {
@@ -184,10 +191,220 @@ fn readMeminfo(a: std.mem.Allocator) ![]u8 {
 }
 
 // ============================================================
+// FR-2.1 下载源加载（models.toml → DownloadCatalog）
+// ============================================================
+
+/// models.toml 中一个可下载模型的下载源（多源 fallback，顺序即优先级）。
+pub const DownloadSource = struct {
+    url: []const u8,
+    /// 期望 sha256（64 位小写 hex）；null = 未登记（跳过校验，不推荐）。
+    sha256: ?[]const u8 = null,
+    /// 期望字节数；null = 未知。
+    size: ?usize = null,
+};
+
+/// 一个可下载模型条目。
+pub const DownloadEntry = struct {
+    id: []const u8,
+    /// 下载源（按序 fallback）。
+    sources: []const DownloadSource,
+};
+
+/// 从 models.toml 提取出的可下载模型表（arena 持有字符串）。
+pub const DownloadCatalog = struct {
+    arena: *std.heap.ArenaAllocator,
+    entries: []const DownloadEntry,
+
+    /// 按 id 查（不存在 → null）。返回指向 entries 内部的指针（catalog 存活期间有效）。
+    pub fn get(self: *const DownloadCatalog, id: []const u8) ?*const DownloadEntry {
+        for (self.entries, 0..) |e, i| {
+            if (std.mem.eql(u8, e.id, id)) return &self.entries[i];
+        }
+        return null;
+    }
+    pub fn deinit(self: *DownloadCatalog) void {
+        const arena = self.arena;
+        arena.deinit();
+        std.heap.page_allocator.destroy(arena);
+    }
+};
+
+/// 解析 models.toml 路径：env WUKONG_MODELS_TOML（非空，测试/开发覆盖）优先，
+/// 否则 wukong 可执行同目录的兄弟 models.toml。
+pub fn modelsTomlPath(a: std.mem.Allocator, models_toml_override: ?[]const u8) !?[]u8 {
+    if (models_toml_override) |p| {
+        if (p.len > 0) {
+            const d = try a.dupe(u8, p);
+            return d;
+        }
+    }
+    const sib = try platform.siblingExePath(a, "models.toml");
+    if (platform.fileExists(sib)) return sib;
+    a.free(sib);
+    return null;
+}
+
+/// 模型下载落盘目录（FR-2.1）：WUKONG_MODELS_DIR（全量覆盖）> $WUKONG_HOME/models
+/// > ~/.wukong/models。调用方负责 ensureRuntimeDir 建目录。
+pub fn modelsDir(a: std.mem.Allocator, env: *std.process.Environ.Map) ![]u8 {
+    if (env.get("WUKONG_MODELS_DIR")) |d| {
+        if (d.len > 0) return a.dupe(u8, d);
+    }
+    var base_parts: [2][]const u8 = .{"", ""};
+    var n: usize = 0;
+    if (env.get("WUKONG_HOME")) |h| {
+        if (h.len > 0) {
+            base_parts[0] = h;
+            n = 1;
+        }
+    }
+    if (n == 0) {
+        const home = env.get("HOME") orelse return error.NoHome;
+        if (home.len == 0) return error.NoHome;
+        base_parts[0] = home;
+        base_parts[1] = ".wukong";
+        n = 2;
+    }
+    const parts = try a.alloc([]const u8, n + 1);
+    @memcpy(parts[0..n], base_parts[0..n]);
+    parts[n] = "models";
+    const dir = try std.fs.path.join(a, parts);
+    a.free(parts);
+    return dir;
+}
+
+/// 读 models.toml 并解析（路径由调用方给，便于测试）。
+pub fn loadDownloadCatalogFromPath(a: std.mem.Allocator, path: []const u8) !*DownloadCatalog {
+    const text = try platform.readFileAlloc(a, path, 1 << 20); // 1MB 足够
+    return parseDownloadCatalog(text);
+}
+
+/// 解析 models.toml 文本 → DownloadCatalog（arena 持有；纯函数可单测）。
+/// 返回的 cat 自持有 arena（堆分配）；用完调 deinit 释放全部。
+pub fn parseDownloadCatalog(text: []const u8) !*DownloadCatalog {
+    var arena = try std.heap.page_allocator.create(std.heap.ArenaAllocator);
+    arena.* = .init(std.heap.page_allocator);
+    errdefer {
+        arena.deinit();
+        std.heap.page_allocator.destroy(arena);
+    }
+    const aa = arena.allocator();
+    var doc = try toml.parse(aa, text);
+    defer doc.deinit();
+
+    // 注意：toml 的 Table/数组/doc 均随 doc 析构而失效，Value 里持有的是
+    // doc 内部指针。因此这里只把标量字符串 dupe 进 catalog 自持的 arena，
+    // 结构本身全部新建于 catalog arena（与 doc 无关），doc 析构后不悬垂。
+    var out = std.ArrayList(DownloadEntry).empty;
+    if (doc.get("models")) |models| {
+        if (models.kind == .table_array) {
+            const arr = models.table_arr.?;
+            for (arr.items) |m| {
+                const mt = m.table orelse continue;
+                const id = mt.get("id") orelse continue;
+                const id_s = id.asString() orelse continue;
+                var srcs = std.ArrayList(DownloadSource).empty;
+                if (mt.get("sources")) |sv| {
+                    if (sv.kind == .table_array) {
+                        const sarr = sv.table_arr.?;
+                        for (sarr.items) |sv2| {
+                            const st = sv2.table orelse continue;
+                            const u = st.get("url") orelse continue;
+                            const u_s = u.asString() orelse continue;
+                            if (u_s.len == 0) continue; // 空 URL = 待补，跳过
+                            var sha: ?[]const u8 = null;
+                            if (st.get("sha256")) |shv| {
+                                if (shv.asString()) |sh_s| sha = try aa.dupe(u8, sh_s);
+                            }
+                            var sz: ?usize = null;
+                            if (st.get("size")) |szv| {
+                                if (szv.asInt()) |iv| sz = @as(usize, @intCast(iv));
+                            }
+                            try srcs.append(aa, .{ .url = try aa.dupe(u8, u_s), .sha256 = sha, .size = sz });
+                        }
+                    }
+                }
+                if (srcs.items.len == 0) continue; // 无可用源 → 不可下载
+                try out.append(aa, .{ .id = try aa.dupe(u8, id_s), .sources = try srcs.toOwnedSlice(aa) });
+            }
+        }
+    }
+    const cat = try aa.create(DownloadCatalog);
+    cat.* = .{ .arena = arena, .entries = try out.toOwnedSlice(aa) };
+    return cat;
+}
+
+/// 按 catalog 条目下载模型到 dest（多源 fallback + 断点续传 + sha256 校验），
+/// 进度回调透传（节流由调用方在回调里做）。dest 所在目录须已存在。
+pub fn runModelDownload(
+    io: std.Io,
+    a: std.mem.Allocator,
+    entry: *const DownloadEntry,
+    dest: []const u8,
+    read_timeout: std.Io.Timeout,
+    progress: download.Progress,
+    interrupt: ?*const std.atomic.Value(bool),
+) !void {
+    var srcs = std.ArrayList(download.Source).empty;
+    for (entry.sources) |ds| {
+        try srcs.append(a, .{ .url = ds.url, .sha256 = ds.sha256, .size = ds.size });
+    }
+    const owned = try srcs.toOwnedSlice(a);
+    defer a.free(owned);
+    try download.download(io, a, owned, dest, read_timeout, progress, interrupt);
+}
+
+/// 解析并加载（路径解析 + 读取 + 解析一体；models.toml 缺失 → null，调用方走"不可下载"提示）。
+pub fn loadDownloadCatalog(a: std.mem.Allocator, models_toml_override: ?[]const u8) !?*DownloadCatalog {
+    const path = try modelsTomlPath(a, models_toml_override) orelse return null;
+    return loadDownloadCatalogFromPath(a, path);
+}
+
+// ============================================================
 // 测试
 // ============================================================
 
 const testing = std.testing;
+
+test "parseDownloadCatalog：提取 sources（多源/空 URL 跳过/无源不列）" {
+    const text =
+        \\[[models]]
+        \\id = "qwen3-4b"
+        \\hf_id = "Qwen/Qwen3-4B-Instruct-2507"
+        \\
+        \\[[models.sources]]
+        \\url = "http://127.0.0.1:18999/qwen3-4b.gguf"
+        \\sha256 = "deadbeef"
+        \\size = 2600000000
+        \\
+        \\[[models.sources]]
+        \\url = "http://mirror.local/qwen3-4b.gguf"
+        \\
+        \\[[models]]
+        \\id = "no-src"
+        \\hf_id = "x/y"
+        \\
+        \\[[models]]
+        \\id = "empty-url"
+        \\
+        \\[[models.sources]]
+        \\url = ""
+        \\
+    ;
+    const cat = try parseDownloadCatalog(text);
+    defer cat.deinit();
+    try testing.expectEqual(@as(usize, 1), cat.entries.len);
+    const e = cat.entries[0];
+    try testing.expectEqualStrings("qwen3-4b", e.id);
+    try testing.expectEqual(@as(usize, 2), e.sources.len);
+    try testing.expectEqualStrings("http://127.0.0.1:18999/qwen3-4b.gguf", e.sources[0].url);
+    try testing.expectEqualStrings("deadbeef", e.sources[0].sha256.?);
+    try testing.expectEqual(@as(usize, 2600000000), e.sources[0].size.?);
+    try testing.expectEqualStrings("http://mirror.local/qwen3-4b.gguf", e.sources[1].url);
+    try testing.expect(e.sources[1].sha256 == null);
+    try testing.expect(cat.get("no-src") == null);
+    try testing.expect(cat.get("qwen3-4b") != null);
+}
 
 test "tierFor：内存档边界" {
     try testing.expectEqual(Tier.basic, tierFor(.{ .ram_mb = 1024, .vram_mb = 0 }));
