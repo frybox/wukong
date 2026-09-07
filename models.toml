@@ -1,16 +1,25 @@
-# models.toml —— 分级配脑产品内数据文件（v1）
+# models.toml —— 分级配脑产品内数据文件（v2）
 #
-# 用途：daemon 按机器硬件选模型档位、TUI 展示模型、事件归因（tier/model 字段取值来源）。
-# 契约见 docs/数据飞轮数据契约.md §7。本期只落地数据文件，不做运行时代码（需求 FR-2）。
+# 用途：daemon 按机器硬件选模型档位、TUI 展示模型、事件归因（tier/model 字段取值来源）；
+#       v2 起 wukong 运行时真读本文件的 [[models.sources]]，供
+#       `wukong model download <id>` / `model serve --model <id>` 自动下载（FR-2.1，M3）。
+# 契约见 docs/数据飞轮数据契约.md §7。
 #
 # 约定：
 #   - tier.name 即事件里的 tier 字段。
 #   - model.context 为"契约里可安全使用的窗口上限"（已乘 0.8 安全系数）。
 #   - tool_call = false 的模型仅作思考增强，不直接调用工具。
-#   - verified 为该模型条目通过真实来源验证的日期（对齐 docs/research/模型与训练/模型侧关键事实验证.md）。
+#   - verified 为该模型条目通过真实来源验证的日期（对齐 docs/research/模型与训练/模型侧关键事事实验证.md）。
+#   - sources：下载源数组（顺序即 fallback 优先级）。url 明文 http(s)（wukong 不做 TLS，
+#     FR-9.2：TLS 由用户负责，如 SSH tunnel / 自备镜像）。sha256 为 64 位小写 hex；
+#     下载后校验，不符即弃换下一源。size 为字节数（可选，进度显示用）。
+#     url 为空 = 待联网整理（wukong 跳过该源）；无可用源的模型不可下载。
+#     下载落盘 ~/.wukong/models/<id>.gguf（WUKONG_MODELS_DIR / WUKONG_HOME 可覆盖）。
+#   - 本文件路径解析：env WUKONG_MODELS_TOML 优先，否则 wukong 可执行同目录兄弟文件
+#     （zig build 安装时随包放入）。
 
 [meta]
-version = 1
+version = 2
 
 # ---- 硬件档位 ----
 
@@ -83,3 +92,16 @@ tool_call = false
 locale = ["zh", "en"]
 license = "glm"
 verified = "2026-08-24"
+
+# ---- 下载源（v2，FR-2.1）----
+# 真实源 URL/sha256 待联网整理（本沙箱无外网，离线无法验证真实文件哈希）：
+# 每模型在其 [[models]] 块内追加若干 [[models.sources]] 子表，例：
+#
+#   [[models.sources]]          # 归属上方最近的 [[models]] 条目（TOML 表数组语义）
+#   url = "https://hf-mirror.com/Qwen/Qwen3-4B-Instruct-2507/resolve/main/<file>.gguf"
+#   sha256 = "<64 位小写 hex，以官方发布页为准>"
+#   size = 2600000000
+#
+# 候选镜像顺序建议 HF 官方 → hf-mirror → ModelScope（国内可达）；
+# wukong 按序 fallback：校验（sha256）/连通失败即换下一源。
+# 未登记源的模型不可下载（model download 会明确报"无可用源"）。
