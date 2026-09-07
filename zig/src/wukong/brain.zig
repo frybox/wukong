@@ -9,7 +9,7 @@
 // 调用（instance 决策点 / daemon 健康检查）——每步底层读经 Socket.receiveTimeout
 // 限时、读前检查中断标志：脑无响应 → error.Timeout（调用方回落参考决策 / 判不健康），
 // SIGTERM 期间 → error.Interrupted（决策点早退）。不做 TLS/重定向/keep-alive：
-// 本地脑固定 127.0.0.1 明文 HTTP（FR-9.2 判定，本机回环无隐私链路）。
+// 脑端点可为本地或远程主机，明文 HTTP（FR-9.2 判定；TLS 由用户负责，如 SSH tunnel）。
 //
 // 决策协议（与 mock_brain.zig 一致）：
 //   user content  = JSON 状态 {"plan":[...],"step_idx":N,"last_code":X,"task":"<名>"}
@@ -474,6 +474,7 @@ test "parseDecision：全部动作类型 + 非法输入" {
 }
 
 test "timeout：脑无响应 → error.Timeout（限时读生效）" {
+
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

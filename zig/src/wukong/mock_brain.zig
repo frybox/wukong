@@ -37,6 +37,8 @@ pub const Options = struct {
     listen_port: ?u16 = null,
     /// 每次 chat 追加一行 "<model>\t<决策 JSON>" 的日志文件（e2e 计数/透传证明）。
     log_file: ?[]const u8 = null,
+    /// 监听地址（默认 127.0.0.1；用于远程脑测试可改 0.0.0.0 或 127.0.0.2）。
+    listen_host: []const u8 = "127.0.0.1",
 };
 
 /// 进程内 mock 服务端：绑定 127.0.0.1 临时端口，后台线程逐连接处理。
@@ -55,7 +57,7 @@ pub const Server = struct {
     pub fn start(io: Io, a: std.mem.Allocator, options: Options) !*Server {
         const self = try a.create(Server);
         errdefer a.destroy(self);
-        const addr = try net.IpAddress.parse("127.0.0.1", options.listen_port orelse 0);
+        const addr = try net.IpAddress.parse(options.listen_host, options.listen_port orelse 0);
         // SO_REUSEADDR：重启/崩溃后同端口立即可再绑（前一批连接 TIME_WAIT 不挡）。
         self.listen = try addr.listen(io, .{ .reuse_address = true });
         self.port = self.listen.socket.address.getPort();
@@ -326,12 +328,13 @@ pub fn run(root: *const std.process.Init) u8 {
     const crash_after = parseU64Arg(root.minimal.args, "--crash-after=", 0);
     _ = parseArg(root.minimal.args, "--model=");
     const log_file = parseArg(root.minimal.args, "--log-file=");
+    const listen_host = parseArg(root.minimal.args, "--host=") orelse "127.0.0.1";
     const fixed_port: ?u16 = blk: {
         const v = parseU64Arg(root.minimal.args, "--port=", 0);
         break :blk if (v == 0) null else @intCast(v);
     };
 
-    const server = Server.start(io, gpa, .{ .listen_port = fixed_port, .log_file = log_file }) catch {
+    const server = Server.start(io, gpa, .{ .listen_port = fixed_port, .log_file = log_file, .listen_host = listen_host }) catch {
         std.debug.print("mock brain: 监听失败\n", .{});
         return 1;
     };

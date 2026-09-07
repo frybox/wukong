@@ -153,10 +153,11 @@ fn taskCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
         // 为止；--cmd/--goal 之后的剩余参数以
         // 空格拼接（--goal 为换行分隔步骤列表，多步经引号包裹的单个参数传入）。--cmd 与
         // --goal 互斥：--cmd 单步快捷、--goal 多步 plan（M2.5 ⑩）。--mcp-server 指定 MCP
-        // server（FR-4.3，bash -lc 执行）。--brain 指定本地脑 base_url（FR-2：缺省 →
-        // 参考决策；置值 → LLM 决策经真实 HTTP+SSE），--brain-model 指定模型名（缺省 →
-        // 实例默认模型，mock 回显证明透传）。--sandbox 指定沙箱模式（FR-7：当前仅
-        // seccomp，实例启动即应用），--mem-limit-mb/--cpu-limit-secs 指定资源上限。
+        // server（FR-4.3，bash -lc 执行）。--brain 指定脑端点 base_url（FR-2：缺省 →
+        // 参考决策；置值 → LLM 决策经真实 HTTP+SSE，支持本地或远程主机），--brain-model
+        // 指定模型名（缺省 → 实例默认模型，mock 回显证明透传）。--sandbox 指定沙箱模式
+        // （FR-7：当前仅 seccomp，实例启动即应用），--mem-limit-mb/--cpu-limit-secs
+        // 指定资源上限。
         var name_parts: std.ArrayList([]const u8) = .empty;
         defer name_parts.deinit(root.gpa);
         var cmd_parts: std.ArrayList([]const u8) = .empty;

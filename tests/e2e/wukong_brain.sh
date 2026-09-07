@@ -124,6 +124,23 @@ check "5b 参考决策仍驱动步骤（1 次 tool_call）" "1" "$(count_of "$EV
 check "5c 步骤真实输出" "output fallback-ok" "$(cat "$EV")"
 check "5d 以 instance_exit code=0 收尾" "instance_exit code=0" "$(tail -1 "$EV")"
 
+echo "== 6. 远程脑端点测试（非 127.0.0.1 地址，证明支持远程 GPU）=="
+# 起 mock 在 127.0.0.2:18234（不同主机名，验证 URL 驱动而非硬编码 localhost）
+# 注：FR-2.4 允许用户自备远程 GPU，本端只提供 HTTP（TLS 由用户负责，如 SSH tunnel）
+"$MOCK" --port=18234 --host=127.0.0.2 --log-file="$WORK/remote_mock.log" > "$WORK/remote_mock_stdout.txt" 2>&1 &
+REMOTE_PID=$!
+sleep 0.5
+if ! kill -0 "$REMOTE_PID" 2>/dev/null; then
+  bad "6x 远程 mock（127.0.0.2:18234）启动失败：" "$(cat "$WORK/remote_mock_stdout.txt")"
+else
+  ok "6x 远程 mock（127.0.0.2:18234）监听成功"
+fi
+EV=$(spawn_and_wait remote --brain=http://127.0.0.2:18234 --brain-model=qwen3-4b-instruct --goal "$(printf 'echo remote-ok')")
+check "6a 远程脑决策任务完成" "instance_exit code=0" "$(tail -1 "$EV")"
+check "6b 远程脑驱动 shell 步骤" "output remote-ok" "$(cat "$EV")"
+check "6c 远程脑有真实 chat 决策（mock log）" 'run_shell","cmd":"echo remote-ok"' "$(cat "$WORK/remote_mock.log")"
+kill "$REMOTE_PID" 2>/dev/null; wait "$REMOTE_PID" 2>/dev/null
+
 $W kill-server > /dev/null 2>&1
 kill_mock
 echo ""
