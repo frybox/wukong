@@ -1362,19 +1362,48 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
 // 本地脑托管（FR-2，M1c）
 // ============================================================
 
-/// 解析真实后端的随包 llama-server 可执行：env WUKONG_LLAMASERVER（非空）优先
-/// （测试/开发覆盖），否则 wukong 可执行同目录的兄弟 llama-server；均不可得 →
-/// BrainServerMissing。返回路径归调用方（此处 s.gpa）所有。
+/// 解析真实后端的 llama-server 可执行（猴头落盘目录 ~/.wukong/bin/）：
+/// 优先 env WUKONG_LLAMASERVER（测试/开发覆盖），其次 ~/.wukong/bin/llama-server
+/// （WUKONG_HOME 覆盖根目录），再退回 wukong 可执行同目录的兄弟 llama-server；
+/// 均不可得 → BrainServerMissing。返回路径归调用方（此处 s.gpa）所有。
 fn resolveBrainServer(s: *State, a: std.mem.Allocator) ![]u8 {
     if (s.environ.get("WUKONG_LLAMASERVER")) |p| {
         if (p.len > 0) return a.dupe(u8, p);
     }
+    // ~/.wukong/bin/llama-server（WUKONG_HOME 覆盖根目录）
+    const bin_dir = try wukongBinDir(a, s.environ);
+    defer a.free(bin_dir);
+    const bin = try std.fs.path.join(a, &.{ bin_dir, "llama-server" });
+    if (platform.fileExists(bin)) return bin;
+    a.free(bin);
     const bundled = try platform.siblingExePath(a, "llama-server");
     if (!platform.fileExists(bundled)) {
         a.free(bundled);
         return error.BrainServerMissing;
     }
     return bundled;
+}
+
+/// 猴头落盘目录：$WUKONG_HOME/bin（WUKONG_HOME 非空）或 $HOME/.wukong/bin。
+fn wukongBinDir(a: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8 {
+    var parts: [3][]const u8 = .{"", "", ""};
+    var n: usize = 0;
+    if (env.get("WUKONG_HOME")) |h| {
+        if (h.len > 0) {
+            parts[0] = h;
+            n = 1;
+        }
+    }
+    if (n == 0) {
+        const home = env.get("HOME") orelse return error.NoHome;
+        if (home.len == 0) return error.NoHome;
+        parts[0] = home;
+        parts[1] = ".wukong";
+        n = 2;
+    }
+    parts[n] = "bin";
+    n += 1;
+    return std.fs.path.join(a, parts[0..n]);
 }
 
 /// 托管/收养本地脑（brain_serve）：幂等（已托管 → 等就绪返回当前状态）、

@@ -6,12 +6,186 @@
 // M2.5 ② 落地任务对象与 agent 实例骨架；M2.5 ⑥ 落地 session 模型 +
 // attach/detach（session list/create、attach 事件流、嵌套识别）。
 
+/// `wukong model download <id>`：按 models.toml 源把 <id>.gguf 下载到
+/// ~/.wukong/models/（WUKONG_MODELS_DIR 可覆盖）。退出码：0 成功 / 3 失败。
+fn modelDownload(root: *const std.process.Init, id: []const u8) u8 {
+    const gpa = root.gpa;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // SIGINT → 优雅中断（Ctrl-C 期间 .part 保留，下次 resume 续传）
+    g_download_interrupt.store(false, .seq_cst);
+    _ = std.posix.sigaction(std.posix.SIG.INT, &.{ .handler = .{ .handler = onDownloadInterrupt }, .mask = std.posix.sigemptyset(), .flags = 0 }, null);
+
+    // 1. 运行时真读 models.toml
+    const toml_path = root.environ_map.get("WUKONG_MODELS_TOML");
+    const catalog = model.loadDownloadCatalog(a, toml_path) catch |e| {
+        std.debug.print("错误：解析 models.toml 失败（{s}）\n", .{@errorName(e)});
+        return 3;
+    } orelse {
+        std.debug.print("错误：未找到 models.toml（env WUKONG_MODELS_TOML 或 wukong 同目录）\n", .{});
+        return 3;
+    };
+    defer catalog.deinit();
+    const entry = catalog.get(id) orelse {
+        std.debug.print("错误：模型 {s} 在 models.toml 中不可下载（无可用源）\n", .{id});
+        return 3;
+    };
+
+    // 2. 落盘目录 ~/.wukong/models/（<id>.gguf）
+    const dir = model.modelsDir(a, root.environ_map) catch |e| {
+        std.debug.print("错误：解析模型目录失败（{s}）\n", .{@errorName(e)});
+        return 3;
+    };
+    defer a.free(dir);
+    platform.ensureRuntimeDir(dir) catch |e| {
+        std.debug.print("错误：创建模型目录 {s} 失败（{s}）\n", .{ dir, @errorName(e) });
+        return 3;
+    };
+    const gguf = std.fs.path.join(a, &.{ dir, id }) catch return 3;
+    defer a.free(gguf);
+    const final = std.fmt.allocPrint(a, "{s}.gguf", .{gguf}) catch return 3;
+    defer a.free(final);
+
+    // 3. 已就绪 → 直接报告（按 catalog sha256 校验，损坏则删掉重下）
+    if (ensureModelReady(entry, final)) {
+        std.debug.print("已就绪：{s}\n", .{final});
+        return 0;
+    }
+
+    // 4. 下载（多源 fallback + Range 断点续传 + 流式 sha256；stderr 节流进度）
+    modelDownloadInner(root, a, entry, final) catch |e| {
+        std.debug.print("错误：下载 {s} 失败（{s}）\n", .{ id, @errorName(e) });
+        return 3;
+    };
+    std.debug.print("下载完成：{s}\n", .{final});
+    return 0;
+}
+
+/// modelDownload / serveResolveModel 共用的下载主体（落盘目录已建好）。
+fn modelDownloadInner(root: *const std.process.Init, a: std.mem.Allocator, entry: *const model.DownloadEntry, dest: []const u8) !void {
+    const io = root.io;
+    const timeout = downloadTimeout();
+    try model.runModelDownload(io, a, entry, dest, timeout, .{ .cb = &onDownloadProgress }, &g_download_interrupt);
+}
+
+/// 已落盘文件是否可用（存在且 sha256 通过）：可用 → true；损坏 → 删掉返回 false；
+/// catalog 无 sha → 存在即 true。
+fn ensureModelReady(entry: *const model.DownloadEntry, final: []const u8) bool {
+    var want_sha: ?[]const u8 = null;
+    for (entry.sources) |s| {
+        if (s.sha256 != null) {
+            want_sha = s.sha256;
+            break;
+        }
+    }
+    if (!platform.fileExists(final)) return false;
+    if (want_sha) |want| {
+        const got = download.sha256File(final);
+        if (got) |g| {
+            if (download.sha256Matches(&g, want)) return true;
+        }
+        std.debug.print("警告：{s} 校验不匹配，重新下载\n", .{final});
+        platform.unlinkPath(final);
+        return false;
+    }
+    return true;
+}
+
+/// 下载读超时：10s（局域网/本机 mock 足够；真实大带宽下每块读远小于 10s）。
+fn downloadTimeout() std.Io.Timeout {
+    return .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(10_000), .clock = .awake } };
+}
+
+/// SIGINT 中断标志 + handler（信号安全：仅原子置位）。
+var g_download_interrupt = std.atomic.Value(bool).init(false);
+
+fn onDownloadInterrupt(sig: std.posix.SIG) callconv(.c) void {
+    _ = sig;
+    g_download_interrupt.store(true, .seq_cst);
+}
+
+/// 进度回调状态（client 单线程下载，全局即可；\r 覆盖行）。
+/// 节流不依赖时钟（回调拿不到 io）：有 total 按整百分比（≥1%/次），无 total 按 ≥1MiB/次。
+const DownloadProgressState = struct {
+    last_pct: u8 = 0,
+    last_done: usize = 0,
+};
+var download_prog_state = DownloadProgressState{};
+
+/// 进度回调（stderr，\r 覆盖行；整百分比 / 1MiB 增量节流）。
+fn onDownloadProgress(_: ?*anyopaque, done: usize, total: ?usize) void {
+    if (total) |t| {
+        if (t == 0) return;
+        const pct: u8 = @intCast(@min(100, (done * 100) / t));
+        if (pct < download_prog_state.last_pct) return;
+        download_prog_state.last_pct = pct;
+        std.debug.print("\r下载中 {d}%（{d}/{d} 字节）", .{ pct, done, t });
+    } else {
+        if (done < download_prog_state.last_done or done - download_prog_state.last_done < 1_048_576) return;
+        download_prog_state.last_done = done;
+        std.debug.print("\r下载中 {d} 字节", .{done});
+    }
+}
+
+/// `model serve --model <名>` 的解析结果。owned=true → path 为 gpa 分配，调用方
+/// 须在 client.run 之后 root.gpa.free(path)；owned=false → path 指向 argv（免释放）。
+const ResolvedModel = struct {
+    path: []const u8,
+    owned: bool,
+};
+
+/// `model serve --model <名>`：若 <名> 非绝对路径且是 models.toml 里的可下载 id，
+/// 自动先下载到 <models_dir>/<id>.gguf 并返回该路径（owned=true，gpa 分配）；
+/// 已是路径/不在 catalog → 原样返回（owned=false，argv 切片）。
+/// 返回 null = 下载失败（已打印原因）。
+fn serveResolveModel(root: *const std.process.Init, name: []const u8) ?ResolvedModel {
+    if (std.mem.startsWith(u8, name, "/")) return .{ .path = name, .owned = false }; // 已是路径
+    const gpa = root.gpa;
+    const toml_path = root.environ_map.get("WUKONG_MODELS_TOML");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    const a = arena.allocator();
+    const catalog = (model.loadDownloadCatalog(a, toml_path) catch null) orelse {
+        arena.deinit();
+        return .{ .path = name, .owned = false }; // 读不到 → 当路径
+    };
+    defer {
+        catalog.deinit();
+        arena.deinit();
+    }
+    const entry = catalog.get(name) orelse return .{ .path = name, .owned = false }; // 无此 id → 当路径
+    const dir = model.modelsDir(a, root.environ_map) catch return null;
+    defer a.free(dir);
+    platform.ensureRuntimeDir(dir) catch |e| {
+        std.debug.print("错误：创建模型目录 {s} 失败（{s}）\n", .{ dir, @errorName(e) });
+        return null;
+    };
+    const gguf = std.fs.path.join(a, &.{ dir, name }) catch return null;
+    defer a.free(gguf);
+    const final = std.fmt.allocPrint(a, "{s}.gguf", .{gguf}) catch return null;
+    defer a.free(final);
+    if (!ensureModelReady(entry, final)) {
+        modelDownloadInner(root, a, entry, final) catch |e| {
+            std.debug.print("错误：下载 {s} 失败（{s}）\n", .{ entry.id, @errorName(e) });
+            return null;
+        };
+        std.debug.print("下载完成：{s}\n", .{final});
+    }
+    const owned = gpa.dupe(u8, final) catch return null;
+    return .{ .path = owned, .owned = true };
+}
+
+
 const std = @import("std");
 const daemon = @import("daemon.zig");
 const instance = @import("instance.zig");
 const client = @import("client.zig");
 const i18n = @import("i18n.zig");
 const sandbox = @import("sandbox.zig");
+const model = @import("model.zig");
+const platform = @import("platform.zig");
+const download = @import("download.zig");
 
 pub fn main(init: std.process.Init) !void {
     const code = dispatch(&init);
@@ -428,11 +602,22 @@ fn modelCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
         }
         return client.run(root, .model_recommend, lang);
     }
+    if (std.mem.eql(u8, sub, "download")) {
+        const id = it.next() orelse {
+            usage(lang);
+            return 2;
+        };
+        if (it.next() != null) {
+            usage(lang);
+            return 2;
+        }
+        return modelDownload(root, id);
+    }
     if (std.mem.eql(u8, sub, "serve")) {
         var bin: ?[]const u8 = null;
         var port: ?u16 = null;
         var crash_after: ?u64 = null;
-        var model: ?[]const u8 = null;
+        var model_arg: ?[]const u8 = null;
         var n_ctx: u64 = 0;
         while (it.next()) |p| {
             if (std.mem.eql(u8, p, "--bin")) {
@@ -475,13 +660,13 @@ fn modelCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
                     return 2;
                 };
             } else if (std.mem.eql(u8, p, "--model")) {
-                model = it.next() orelse {
+                model_arg = it.next() orelse {
                     usage(lang);
                     return 2;
                 };
             } else if (std.mem.startsWith(u8, p, "--model=")) {
-                model = p["--model=".len..];
-                if (model.?.len == 0) {
+                model_arg = p["--model=".len..];
+                if (model_arg.?.len == 0) {
                     usage(lang);
                     return 2;
                 }
@@ -504,11 +689,11 @@ fn modelCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
                 return 2;
             }
         }
-        // 真实 llama-server 后端（model 非空即真实）：须显式固定端口（llama-server
+        // 真实 llama-server 后端（model_arg 非空即真实）：须显式固定端口（llama-server
         // 无 --port-file，daemon 按固定端口健康探测）；llama-server 为随包可执行
         // （daemon 自 wukong 同目录解析，不接受 --bin）；crash_after 为 mock 专属
         // 崩溃注入，真实后端不接受。mock 模式不接受 --model 之外的真实参数。
-        if (model != null) {
+        if (model_arg != null) {
             if (bin != null or port == null or crash_after != null) {
                 usage(lang);
                 return 2;
@@ -517,7 +702,19 @@ fn modelCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
             usage(lang);
             return 2;
         }
-        return client.run(root, .{ .model_serve = .{ .bin = bin, .port = port, .crash_after = crash_after, .model = model, .n_ctx = n_ctx } }, lang);
+        // FR-2.1：--model 若为 models.toml 里的可下载 id（非路径）→ 自动先下载，
+        // 解析成 ~/.wukong/models/<id>.gguf 路径再走真实后端；路径/未知 id 原样透传。
+        const resolved = if (model_arg) |m| serveResolveModel(root, m) else null;
+        if (model_arg != null and resolved == null) {
+            std.debug.print("错误：模型 {s} 下载失败，无法启动真实后端\n", .{model_arg.?});
+            return 3;
+        }
+        const rc = client.run(root, .{ .model_serve = .{ .bin = bin, .port = port, .crash_after = crash_after, .model = if (resolved) |r| r.path else null, .n_ctx = n_ctx } }, lang);
+        // 仅当 serveResolveModel 返回 gpa 副本（owned=true）时释放
+        if (resolved) |r| {
+            if (r.owned) root.gpa.free(r.path);
+        }
+        return rc;
     }
 
     usage(lang);
@@ -539,6 +736,7 @@ fn usage(lang: i18n.Lang) void {
     usageLine(lang, "usage.session_list");
     usageLine(lang, "usage.session_create");
     usageLine(lang, "usage.model_serve");
+    usageLine(lang, "usage.model_download");
     usageLine(lang, "usage.model_status");
     usageLine(lang, "usage.model_list");
     usageLine(lang, "usage.model_recommend");

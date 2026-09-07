@@ -39,6 +39,9 @@ pub const Options = struct {
     log_file: ?[]const u8 = null,
     /// 监听地址（默认 127.0.0.1；用于远程脑测试可改 0.0.0.0 或 127.0.0.2）。
     listen_host: []const u8 = "127.0.0.1",
+    /// 文件服务目录（默认 null = 不启用）：启用后 GET /file/<名> 按 Range 返回该目录下文件
+    /// （206 续传 / 200 整文件 / 416 越界），供下载 e2e 当 Range 文件源。
+    files_dir: ?[]const u8 = null,
 };
 
 /// 进程内 mock 服务端：绑定 127.0.0.1 临时端口，后台线程逐连接处理。
@@ -110,12 +113,25 @@ fn handleConn(io: Io, a: std.mem.Allocator, stream: net.Stream, options: Options
     const target = it.next() orelse return;
 
     var content_length: usize = 0;
+    var range_start: ?usize = null;
     while (true) {
         const line = (r.takeDelimiter('\n') catch return) orelse break;
         const l = std.mem.trim(u8, line, "\r");
         if (l.len == 0) break;
         if (std.ascii.startsWithIgnoreCase(l, "content-length:")) {
             content_length = std.fmt.parseInt(usize, std.mem.trim(u8, l["content-length:".len..], " \t"), 10) catch return;
+        } else if (std.ascii.startsWithIgnoreCase(l, "range:")) {
+            // "Range: bytes=N-" → N；"bytes=0-99" 取起值（本 mock 只用 N- 形态）。
+            const v = std.mem.trim(u8, l["range:".len..], " \t");
+            if (std.ascii.startsWithIgnoreCase(v, "bytes=")) {
+                const b = v["bytes=".len..];
+                const dash = std.mem.indexOfScalar(u8, b, '-') orelse return;
+                if (b.len > dash and std.mem.eql(u8, b[0..dash], "")) {
+                    // 空起值 = 后缀范围，不支持
+                } else {
+                    range_start = std.fmt.parseInt(usize, b[0..dash], 10) catch return;
+                }
+            }
         }
     }
     const body = if (content_length > 0) r.take(content_length) catch return else "";
@@ -126,6 +142,8 @@ fn handleConn(io: Io, a: std.mem.Allocator, stream: net.Stream, options: Options
     } else if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, target, "/v1/chat/completions")) {
         _ = chat_count.fetchAdd(1, .monotonic);
         handleChat(io, a, stream, body, options.log_file);
+    } else if (std.mem.eql(u8, method, "GET") and std.mem.startsWith(u8, target, "/file/") and options.files_dir != null) {
+        handleFile(io, a, stream, options.files_dir.?, target["/file/".len..], range_start);
     } else {
         writeJsonResponse(io, stream, 404, "{\"error\":\"not found\"}");
     }
@@ -312,6 +330,72 @@ fn writeJsonResponse(io: Io, stream: net.Stream, status: u16, body: []const u8) 
     w.flush() catch return;
 }
 
+/// 文件端点（GET /file/<名>，支持 Range：206 续传 / 200 整文件 / 416 越界 / 404 缺失）。
+/// files_dir 下按名取文件（文件名不含路径分隔，防目录穿越）。
+fn handleFile(io: Io, a: std.mem.Allocator, stream: net.Stream, files_dir: []const u8, name: []const u8, range_start: ?usize) void {
+    // 文件名含路径分隔 = 目录穿越，拒绝（URL target 本身不含 NUL，无需另查）。
+    if (std.mem.indexOfScalar(u8, name, '/') != null) {
+        writeJsonResponse(io, stream, 400, "{\"error\":\"bad name\"}");
+        return;
+    }
+    var dir = Io.Dir.cwd();
+    const path = std.fs.path.join(a, &.{ files_dir, name }) catch {
+        writeJsonResponse(io, stream, 404, "{\"error\":\"bad path\"}");
+        return;
+    };
+    defer a.free(path);
+    const file = dir.openFile(io, path, .{ .mode = .read_only }) catch {
+        writeJsonResponse(io, stream, 404, "{\"error\":\"not found\"}");
+        return;
+    };
+    defer file.close(io);
+    const st = file.stat(io) catch {
+        writeJsonResponse(io, stream, 500, "{\"error\":\"stat\"}");
+        return;
+    };
+    const total: usize = st.size;
+    const start: usize = range_start orelse 0;
+    if (start >= total) {
+        var hbuf: [160]u8 = undefined;
+        const head = std.fmt.bufPrint(&hbuf, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{d}\r\nConnection: close\r\n\r\n", .{total}) catch return;
+        var wbuf: [256]u8 = undefined;
+        var fw = net.Stream.Writer.init(stream, io, &wbuf);
+        fw.interface.writeAll(head) catch return;
+        fw.interface.flush() catch return;
+        return;
+    }
+    const len = total - start;
+    const status: u16 = if (range_start != null) 206 else 200;
+    var wbuf: [4096]u8 = undefined;
+    var fw = net.Stream.Writer.init(stream, io, &wbuf);
+    const w = &fw.interface;
+    var hbuf: [256]u8 = undefined;
+    const head = std.fmt.bufPrint(
+        &hbuf,
+        "HTTP/1.1 {d} {s}\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\n{s}Connection: close\r\n\r\n",
+        .{
+            status,
+            if (status == 206) "Partial Content" else "OK",
+            len,
+            if (range_start != null) blk: {
+                var rb: [64]u8 = undefined;
+                break :blk std.fmt.bufPrint(&rb, "Content-Range: bytes {d}-{d}\r\n", .{ start, total - 1 }) catch "";
+            } else "",
+        },
+    ) catch return;
+    w.writeAll(head) catch return;
+    var chunk: [4096]u8 = undefined;
+    var off: usize = start;
+    while (off < total) {
+        const want = @min(chunk.len, total - off);
+        const got = file.readPositional(io, &.{ chunk[0..want] }, off) catch break;
+        if (got == 0) break;
+        w.writeAll(chunk[0..got]) catch break;
+        off += got;
+    }
+    w.flush() catch {};
+}
+
 pub fn main(init: std.process.Init) !void {
     std.process.exit(run(&init));
 }
@@ -329,12 +413,13 @@ pub fn run(root: *const std.process.Init) u8 {
     _ = parseArg(root.minimal.args, "--model=");
     const log_file = parseArg(root.minimal.args, "--log-file=");
     const listen_host = parseArg(root.minimal.args, "--host=") orelse "127.0.0.1";
+    const files_dir = parseArg(root.minimal.args, "--files=");
     const fixed_port: ?u16 = blk: {
         const v = parseU64Arg(root.minimal.args, "--port=", 0);
         break :blk if (v == 0) null else @intCast(v);
     };
 
-    const server = Server.start(io, gpa, .{ .listen_port = fixed_port, .log_file = log_file, .listen_host = listen_host }) catch {
+    const server = Server.start(io, gpa, .{ .listen_port = fixed_port, .log_file = log_file, .listen_host = listen_host, .files_dir = files_dir }) catch {
         std.debug.print("mock brain: 监听失败\n", .{});
         return 1;
     };
