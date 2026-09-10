@@ -33,16 +33,16 @@ if [ -z "$BIN_DIR" ]; then
     echo ">> 构建 ReleaseFast 前缀树 → $BIN_DIR ..."
     ( cd "$REPO/zig" && "$ZIG" build -Doptimize=ReleaseFast -p zig-out-bench ) || { echo "构建失败"; exit 1; }
   fi
-  if [ ! -x "$STRIP_DIR/bin/haomao" ]; then
+  if [ ! -x "$STRIP_DIR/bin/wukong" ]; then
     echo ">> 构建 ReleaseFast+strip 前缀树（体积量测）→ $STRIP_DIR ..."
     ( cd "$REPO/zig" && "$ZIG" build -Doptimize=ReleaseFast -Dstrip=true -p zig-out-bench-strip ) || { echo "构建失败"; exit 1; }
   fi
-  STRIP_HAOMAO="$STRIP_DIR/bin/haomao"
   STRIP_WUKONG="$STRIP_DIR/bin/wukong"
 fi
 W="$BIN_DIR/bin/wukong"
 BENCH_BIN="$BIN_DIR/bin/wukong-bench"
-HAOMAO_BIN="$BIN_DIR/bin/haomao"
+# 2026-09-09 起 haomao 并入单一 wukong（产品方向 6.8）：无独立 haomao 二进制，
+# B2 的 haomao JSONL 托管经 wukong-bench 内部 spawn `wukong --internal-haomao`。
 
 # ---- helpers ----
 PAT_DAEMON='wukong --internal-daem[o]n'
@@ -88,15 +88,17 @@ trap cleanup EXIT
 
 # ============================================================
 echo "== B0. 可执行文件体积（ReleaseFast）=="
-for f in "$W" "$HAOMAO_BIN" "$BENCH_BIN"; do
+# 2026-09-09 起 haomao 并入单一 wukong 可执行（产品方向 6.8 修订）：
+# 独立 haomao 产物不再安装，B0 以单一 wukong 本体体积量测（含 haomao 角色入口）。
+for f in "$W" "$BENCH_BIN"; do
   [ -x "$f" ] && stat -c '  %n  %s bytes' "$f"
 done
-if [ -n "${STRIP_HAOMAO:-}" ] && [ -x "$STRIP_HAOMAO" ]; then
-  echo "  (strip) ${STRIP_WUKONG##*/}: $(stat -c %s "$STRIP_WUKONG") bytes; ${STRIP_HAOMAO##*/}: $(stat -c %s "$STRIP_HAOMAO") bytes"
-  if [ "$(stat -c %s "$STRIP_HAOMAO")" -le 1048576 ]; then
-    ok "B0 haomao strip 后 ≤1MB（软量测参考值，2026-09-02 起不挡发布）"
+if [ -n "${STRIP_WUKONG:-}" ] && [ -x "$STRIP_WUKONG" ]; then
+  echo "  (strip) ${STRIP_WUKONG##*/}: $(stat -c %s "$STRIP_WUKONG") bytes"
+  if [ "$(stat -c %s "$STRIP_WUKONG")" -le 1048576 ]; then
+    ok "B0 wukong strip 后 ≤1MB（软量测参考值，2026-09-09 起单二进制口径）"
   else
-    echo "  注意: haomao strip 后 $(stat -c %s "$STRIP_HAOMAO") bytes > 1MB 参考值（软指标，触发 review、不挡发布）"
+    echo "  注意: wukong strip 后 $(stat -c %s "$STRIP_WUKONG") bytes > 1MB 参考值（软指标，触发 review、不挡发布）"
   fi
 else
   echo "  （未提供 strip 树，跳过体积量测）"

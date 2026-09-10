@@ -14,6 +14,15 @@ const executor = @import("executor.zig");
 const tty = @import("pty.zig");
 
 pub fn main(init: std.process.Init) !void {
+    const code = run(init);
+    std.process.exit(code);
+}
+
+/// haomao 角色入口（2026-09-09 起并入 wukong 单一可执行，产品方向 6.8 修订）：
+/// 信号装配 + stdout 发射器 + 协议主循环。wukong 二进制经 `--internal-haomao`
+/// 分派到本函数（架构设计 §13.4 驱动层）；独立 haomao 产物（zig build haomao）
+/// 仅供测试/体积量测，不随安装分发。
+pub fn run(init: std.process.Init) u8 {
     const io = init.io;
 
     if (builtin.os.tag != .windows) {
@@ -38,8 +47,8 @@ pub fn main(init: std.process.Init) !void {
     var out_fw: Io.File.Writer = .init(.stdout(), io, &out_buf);
     var emitter = executor.Emitter.init(io, &out_fw.interface);
 
-    const code = run(&init, &emitter);
-    std.process.exit(code);
+    const code = serve(&init, &emitter);
+    return code;
 }
 
 const ActiveTask = struct {
@@ -69,7 +78,7 @@ const Server = struct {
 
 /// 退出码语义（§9）：0 干净 / 2 协议错误 / 3 内部错误。
 /// 所有提前退出路径统一经 finish 收尾——协议错误也不能留下活树。
-fn run(root: *const std.process.Init, emitter: *executor.Emitter) u8 {
+fn serve(root: *const std.process.Init, emitter: *executor.Emitter) u8 {
     var s = Server{
         .root = root,
         .io = root.io,

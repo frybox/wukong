@@ -50,8 +50,11 @@ pub fn run(root: *const std.process.Init) u8 {
 
     const iters = parseIters(root.minimal.args) orelse default_iters;
 
-    const haomao_exe = platform.siblingExePath(a, "haomao") catch {
-        std.debug.print("bench: 无法定位 haomao（请经 zig build bench 在 zig-out/bin 下运行）\n", .{});
+    // haomao 角色宿主 = 同目录 wukong（bench 本体是 wukong-bench，self-exe 不成立）；
+    // 2026-09-09 起 haomao 并入单一 wukong 可执行（产品方向 6.8 修订），
+    // 驱动经 `--internal-haomao` 分派（haomao_driver.runShell）。
+    const haomao_exe = platform.siblingExePath(a, "wukong") catch {
+        std.debug.print("bench: 无法定位 wukong（请经 zig build bench 在 zig-out/bin 下运行）\n", .{});
         return 3;
     };
     defer a.free(haomao_exe);

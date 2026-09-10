@@ -46,7 +46,7 @@ wait_task_done() {
 }
 PAT_DAEMON='wukong --internal-daem[o]n'
 PAT_INSTANCE='wukong --internal-instanc[e]'
-PAT_HAOMAO='/haoma[o]'
+PAT_HAOMAO='wukong --internal-haoma[o]'
 # 清理上一轮崩溃测试残留的孤儿命令树（ppid=1 的 sleep 300/360 标记进程）。
 # NFR-3 验证无 orphan，环境残留会污染本轮计数，故起跑前先清场。
 stale_pids() { ps -eo pid=,ppid=,args= | awk '$2==1 && $3=="sleep" && ($4==300 || $4==360) {print $1}'; }

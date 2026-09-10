@@ -12,7 +12,10 @@
 # 用法: bash haomao_pty.sh [haomao 路径]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-H="${1:-$REPO/zig/zig-out/bin/haomao}"
+# 2026-09-09 起 haomao 并入单一 wukong 可执行（产品方向 6.8 修订）：
+# 缺省入口 = wukong --internal-haomao（运行时真实路径）；
+# 显式传参时把 $@ 整体视为命令（如独立 haomao 二进制路径，作对照）。
+if [ -n "${1:-}" ]; then H=("$@"); else H=("$REPO/zig/zig-out/bin/wukong" "--internal-haomao"); fi
 WORK=$(mktemp -d /tmp/wukong_pty_XXXXXX)
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  ok    $1" >&2; }
@@ -26,7 +29,7 @@ FIFO_IN="$WORK/in.fifo"; FIFO_OUT="$WORK/out.fifo"
 mkfifo "$FIFO_IN" "$FIFO_OUT"
 exec 7<>"$FIFO_IN"   # O_RDWR 打开不阻塞；写请求
 exec 8<>"$FIFO_OUT"  # 读响应
-"$H" <&7 >&8 2>"$WORK/haomao.err" &
+"${H[@]}" <&7 >&8 2>"$WORK/haomao.err" &
 H_PID=$!
 cleanup() {
   kill "$H_PID" 2>/dev/null

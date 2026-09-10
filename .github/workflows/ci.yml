@@ -18,8 +18,10 @@ on:
 
 env:
   ZIG_VERSION: "0.16.0"
-  # NFR-1 体积软量测参考值（2026-09-02 起为趋势指标，不作发布门）
-  HAOMAO_SIZE_REF_BYTES: 1048576
+  # NFR-1 体积软量测参考值（2026-09-02 起为趋势指标，不作发布门）。
+  # 2026-09-09 起 haomao 并入单一 wukong 可执行（产品方向 6.8 修订），
+  # 独立 haomao 产物不再安装；单二进制体积以 wukong 本体量测（软指标）。
+  WUKONG_SIZE_REF_BYTES: 1048576
 
 jobs:
   build-test:
@@ -51,16 +53,18 @@ jobs:
         if: runner.os != 'Windows'
         working-directory: zig
         run: |
-          size=$(stat -c %s zig-out/bin/haomao 2>/dev/null || stat -f %z zig-out/bin/haomao)
-          echo "haomao stripped size: ${size} B (reference: ${HAOMAO_SIZE_REF_BYTES} B)"
+          # 2026-09-09 起 haomao 并入单一 wukong 可执行（产品方向 6.8 修订），
+          # 独立 haomao 产物不再安装；单二进制体积以 wukong 本体量测（软指标）。
+          size=$(stat -c %s zig-out/bin/wukong 2>/dev/null || stat -f %z zig-out/bin/wukong)
+          echo "wukong stripped size: ${size} B (reference: ${WUKONG_SIZE_REF_BYTES} B)"
 
       - name: 体积量测（windows，软指标不挡发布）
         if: runner.os == 'Windows'
         working-directory: zig
         shell: pwsh
         run: |
-          $size = (Get-Item zig-out/bin/haomao.exe).Length
-          Write-Output "haomao stripped size: $size B (reference: $env:HAOMAO_SIZE_REF_BYTES B)"
+          $size = (Get-Item zig-out/bin/wukong.exe).Length
+          Write-Output "wukong stripped size: $size B (reference: $env:WUKONG_SIZE_REF_BYTES B)"
 
       # ---- 阶段 0.5 遗留：spikes 真机冒烟 ----
       - name: brain-spike 构建 + selftest + acp-server EOF 冒烟

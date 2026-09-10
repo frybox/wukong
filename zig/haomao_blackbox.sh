@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # haomao 黑盒冒烟（规范 §11 用例的子进程级形态）
-# 用法: bash haomao_blackbox.sh [haomao 路径]
+# 用法: bash haomao_blackbox.sh [haomao 入口]
+# 2026-09-09 起 haomao 并入单一 wukong 可执行（产品方向 6.8 修订）：
+# 入口缺省 = wukong --internal-haomao（经 zig build 产出，非独立 haomao 产物）。
+# 仍可显式传独立 haomao 二进制路径（zig build haomao → zig-out/bin/haomao）作对照。
 set -u
-H="${1:-./zig-out/bin/haomao}"
+H="${1:-./zig-out/bin/wukong --internal-haomao}"
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "PASS: $1"; }
 bad() { fail=$((fail+1)); echo "FAIL: $1"; }
@@ -43,11 +46,13 @@ has '"code":"parse_error"' "parse_error"
 rcis 2 "解析错退出码 2"
 
 # ---- 5. 请求级错误不中断（§11-11）----
+# 注：unsupported_feature 由保留字段 limits 触发（§4）；pty 自 FR-5.2 起是
+# 支持功能（请求终端语义任务），不再是保留字段，故此处不再用 pty 触发。
 out=$(printf '%s\n' \
   '{"type":"hello","protocol_version":1}' \
   '{"type":"teleport"}' \
   '{"type":"execute","id":1}' \
-  '{"type":"execute","id":2,"argv":["ls"],"pty":{}}' \
+  '{"type":"execute","id":2,"argv":["ls"],"limits":{}}' \
   '{"type":"ping","id":9}' | $H); rc=$?
 has '"code":"unknown_method"' "unknown_method"
 has '"code":"invalid_params"' "invalid_params"

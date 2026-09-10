@@ -75,7 +75,7 @@ pub fn runShell(
     opts: RunOptions,
 ) RunError!Result {
     var child = std.process.spawn(io, .{
-        .argv = &.{haomao_exe},
+        .argv = &.{haomao_exe, "--internal-haomao"},
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,

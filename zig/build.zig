@@ -6,6 +6,10 @@ pub fn build(b: *std.Build) void {
     // -Dstrip：体积量测口径（NFR-1 软量测；2026-09-02 起原 haomao ≤1MB 发布门废止，见产品方向 6.8）
     const strip = b.option(bool, "strip", "去除调试符号（体积量测口径）") orelse false;
 
+    // haomao 角色宿主（2026-09-09 起并入单一 wukong 可执行，产品方向 6.8 修订）。
+    // 此独立产物仅供黑盒/体积量测（zig build → zig-out/bin/haomao），**不再安装**：
+    // 运行时 haomao 由 wukong 自身 `--internal-haomao` 分派（见 src/wukong/main.zig），
+    // 实例经 platform.selfExePath 定位宿主 = wukong 本体（见 instance.zig）。
     const haomao = b.addExecutable(.{
         .name = "haomao",
         .root_module = b.createModule(.{
@@ -15,7 +19,7 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
         }),
     });
-    b.installArtifact(haomao);
+    // 注：故意不 b.installArtifact(haomao) —— 单二进制分发，不随安装分发。
 
     // haomao 协议层：wukong 模块经导入名访问（跨模块路径，见 §13.4 驱动层）
     const protocol_mod = b.createModule(.{
@@ -30,6 +34,22 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // haomao 角色入口模块（2026-09-09 起并入单一 wukong 可执行，产品方向 6.8 修订）：
+    // src/main.zig 即 haomao 原入口，经导入名暴露给 wukong/main.zig 的
+    // `--internal-haomao` 分派（进程边界不变：每次 spawn 仍是独立进程）。
+    const haomao_entry_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            // haomao 树（main/executor/pty）以 @import("protocol.zig") 引用协议层；
+            // 此处把同名导入名指向 wukong 模块共用的 protocol_mod，保证全编译
+            // 单元只有一份 protocol 模块实例（文件不得分属两个模块）。
+            // 独立 haomao 产物无此导入名，@import 回退为模块内文件解析。
+            .{ .name = "protocol.zig", .module = protocol_mod },
+        },
+    });
+
     const wukong_mod = b.createModule(.{
         .root_source_file = b.path("src/wukong/main.zig"),
         .target = target,
@@ -37,6 +57,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .imports = &.{
             .{ .name = "haomao_protocol", .module = protocol_mod },
+            .{ .name = "haomao_entry", .module = haomao_entry_mod },
             // TUI 渲染（markdown.zig/highlight.zig/tui.zig 经导入名访问）
             .{ .name = "vaxis", .module = vaxis_dep.module("vaxis") },
         },

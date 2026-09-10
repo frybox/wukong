@@ -140,7 +140,10 @@ pub fn run(root: *const std.process.Init) u8 {
     sleep(io);
     if (interrupted()) return exitInterrupted(&fw, a, 143);
 
-    const haomao_exe = platform.siblingExePath(a, "haomao") catch null;
+    // haomao 角色（2026-09-09 起并入单一 wukong 可执行，产品方向 6.8 修订）：
+    // 自身即 haomao 宿主，`wukong --internal-haomao` 分派到 haomao 协议入口。
+    // 进程边界 = 崩溃遏制边界不变：每次 spawn 仍是独立进程。
+    const haomao_exe = platform.selfExePath(a) catch null;
 
     // 工具注册表（FR-6 / FR-4.3）：内置四件套（fs+env）+ run_shell + MCP 工具
     // （--mcp 指定 server）。MCP 接入失败非致命：注册表保留内置工具，任务照常

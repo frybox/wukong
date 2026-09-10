@@ -30,7 +30,7 @@ haomao（内部执行组件）的驱动协议：驱动方（wukong 的 agent 实
 
 - `protocol_version`：整数。不匹配 → `{"type":"error","code":"version_mismatch",...}`，haomao 以退出码 2 结束。
 - 握手前收到其他帧 → `error(out_of_order)`，退出码 2。
-- 两工件同 commit lockstep 构建（产品方向 6.5）；CI 维持 N/N-1 兼容窗口。内部契约无对外兼容承诺（2026-09-02 定位修订，6.8）；若升格为公共契约，additive-only 自彼时起对外生效。
+- wukong 与 haomao 角色同 commit lockstep 构建（产品方向 6.5）；CI 维持 N/N-1 兼容窗口。内部契约无对外兼容承诺（2026-09-02 定位修订，6.8）；若升格为公共契约，additive-only 自彼时起对外生效。
 
 ## 4. 消息总表
 
@@ -174,7 +174,7 @@ haomao 自身退出码：`0` 干净（shutdown / stdin EOF 排干）；`2` 协�
 - 空闲时收到 `shutdown` → `shutdown_ack` → 排干 stdout → 退出 0。
 - 活动任务时收到 `shutdown`（M1 定义为非法时序）：`error(out_of_order)`。驱动方应先 `signal(KILL)` / 等待 `exited` 再 shutdown。规则与 §7 一致，无特权通道。
 
-## 11. 黑盒一致性用例（单一来源，两工件同跑）
+## 11. 黑盒一致性用例（单一来源，wukong 与 haomao 角色同跑）
 
 由本规范直接派生，haomao（JSONL 壳）与 wukong（agent 实例子进程作为驱动方托管任务，M2.5 起）跑同一组：
 

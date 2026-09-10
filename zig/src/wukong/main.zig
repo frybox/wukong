@@ -186,6 +186,10 @@ const sandbox = @import("sandbox.zig");
 const model = @import("model.zig");
 const platform = @import("platform.zig");
 const download = @import("download.zig");
+// haomao 角色入口（2026-09-09 起并入单一 wukong 可执行，产品方向 6.8 修订）：
+// 本模块即 haomao 二进制原入口（src/main.zig），经 `--internal-haomao` 分派。
+// 独立 haomao 产物（zig build haomao）仅供测试/体积量测，不随安装分发。
+const haomao = @import("haomao_entry");
 
 pub fn main(init: std.process.Init) !void {
     const code = dispatch(&init);
@@ -222,6 +226,10 @@ fn dispatch(root: *const std.process.Init) u8 {
     const a = arg orelse return client.run(root, .info, lang); // 裸 wukong → info
     if (std.mem.eql(u8, a, "--internal-daemon")) return daemon.run(root);
     if (std.mem.eql(u8, a, "--internal-instance")) return instance.run(root);
+    // haomao 角色（2026-09-09 起并入单一 wukong 可执行，产品方向 6.8）：
+    // JSONL 执行单元，stdin/stdout 协议，无 TUI/ACP/LLM。独立二进制已废止，
+    // 仅保留 `zig build haomao` 产物供黑盒/体积量测。
+    if (std.mem.eql(u8, a, "--internal-haomao")) return haomao.run(root.*);
     if (std.mem.eql(u8, a, "info")) return client.run(root, .info, lang);
     if (std.mem.eql(u8, a, "kill-server")) return client.run(root, .kill_server, lang);
     if (std.mem.eql(u8, a, "task")) return taskCommand(root, lang);
