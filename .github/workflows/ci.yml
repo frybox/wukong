@@ -42,16 +42,13 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
 
       - name: zig build test（haomao 单测）
-        working-directory: zig
         run: zig build test
 
       - name: zig build ReleaseSmall + strip（体积量测口径）
-        working-directory: zig
         run: zig build -Doptimize=ReleaseSmall -Dstrip=true
 
       - name: 体积量测（unix，软指标不挡发布）
         if: runner.os != 'Windows'
-        working-directory: zig
         run: |
           # 2026-09-09 起 haomao 并入单一 wukong 可执行（产品方向 6.8 修订），
           # 独立 haomao 产物不再安装；单二进制体积以 wukong 本体量测（软指标）。
@@ -60,7 +57,6 @@ jobs:
 
       - name: 体积量测（windows，软指标不挡发布）
         if: runner.os == 'Windows'
-        working-directory: zig
         shell: pwsh
         run: |
           $size = (Get-Item zig-out/bin/wukong.exe).Length
@@ -82,4 +78,4 @@ jobs:
       - name: e2e 提交门 tests/gate.sh（Linux 本地验证）
         if: runner.os == 'Linux'
         timeout-minutes: 25
-        run: ZIG=zig bash tests/gate.sh zig/zig-out/bin/wukong zig/zig-out/bin/wukong-brain-mock
+        run: ZIG=zig bash tests/gate.sh zig-out/bin/wukong zig-out/bin/wukong-brain-mock

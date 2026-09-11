@@ -20,7 +20,7 @@
 # 用法: bash wukong_tui.sh [wukong 路径]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-W="${1:-$REPO/zig/zig-out/bin/wukong}"
+W="${1:-$REPO/zig-out/bin/wukong}"
 SCRATCH="${SCRATCH:-$REPO/.scratch-tui}"
 WORK=$(mktemp -d /tmp/wukong_tui_XXXXXX)
 mkdir -p "$SCRATCH"

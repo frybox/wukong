@@ -5,7 +5,7 @@
 # 用法: bash wukong_ledger.sh [wukong 路径]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-W="${1:-$REPO/zig/zig-out/bin/wukong}"
+W="${1:-$REPO/zig-out/bin/wukong}"
 RT_DIR="${XDG_RUNTIME_DIR:-/tmp/wukong-$(id -u)}"
 LEDGER="$RT_DIR/ledger.jsonl"
 WORK=/tmp/wukong_m5_ledger

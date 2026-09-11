@@ -11,7 +11,7 @@
 # 用法: bash wukong_tools_mcp.sh [wukong 路径]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-W="${1:-$REPO/zig/zig-out/bin/wukong}"
+W="${1:-$REPO/zig-out/bin/wukong}"
 WORK=/tmp/wukong_s3d2_tools
 rm -rf "$WORK"; mkdir -p "$WORK"
 PASS=0; FAIL=0

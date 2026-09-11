@@ -79,7 +79,7 @@ pub fn build(b: *std.Build) void {
     // 模型下载源目录（v2）：模型 id → 下载源（url/sha256/size）。
     // model download / model serve --model <id> 运行时读取；
     // 装到 bin/ 与 wukong 同目录（siblingExePath 解析，WUKONG_MODELS_TOML 可覆盖）。
-    b.installBinFile("../models.toml", "models.toml");
+    b.installBinFile("models.toml", "models.toml");
 
     // M2.5 ⑨ bench（NFR-1）：直接 fork vs haomao JSONL 托管往返延迟量测。
     // 独立产物，wukong 本体不 import；`zig build bench` 构建+运行，

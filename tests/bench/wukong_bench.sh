@@ -27,15 +27,15 @@ for a in "$@"; do
   esac
 done
 if [ -z "$BIN_DIR" ]; then
-  BIN_DIR="$REPO/zig/zig-out-bench"
-  STRIP_DIR="$REPO/zig/zig-out-bench-strip"
+  BIN_DIR="$REPO/zig-out-bench"
+  STRIP_DIR="$REPO/zig-out-bench-strip"
   if [ ! -x "$BIN_DIR/bin/wukong-bench" ]; then
     echo ">> 构建 ReleaseFast 前缀树 → $BIN_DIR ..."
-    ( cd "$REPO/zig" && "$ZIG" build -Doptimize=ReleaseFast -p zig-out-bench ) || { echo "构建失败"; exit 1; }
+    ( cd "$REPO" && "$ZIG" build -Doptimize=ReleaseFast -p zig-out-bench ) || { echo "构建失败"; exit 1; }
   fi
   if [ ! -x "$STRIP_DIR/bin/wukong" ]; then
     echo ">> 构建 ReleaseFast+strip 前缀树（体积量测）→ $STRIP_DIR ..."
-    ( cd "$REPO/zig" && "$ZIG" build -Doptimize=ReleaseFast -Dstrip=true -p zig-out-bench-strip ) || { echo "构建失败"; exit 1; }
+    ( cd "$REPO" && "$ZIG" build -Doptimize=ReleaseFast -Dstrip=true -p zig-out-bench-strip ) || { echo "构建失败"; exit 1; }
   fi
   STRIP_WUKONG="$STRIP_DIR/bin/wukong"
 fi

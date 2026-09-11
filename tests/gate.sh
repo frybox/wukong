@@ -7,8 +7,8 @@
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 ZIG="${ZIG:-/home/jzjian/software/zig-x86_64-linux-0.16.0/zig}"
-W="${1:-$REPO/zig/zig-out/bin/wukong}"
-MOCK="${2:-$REPO/zig/zig-out/bin/wukong-brain-mock}"
+W="${1:-$REPO/zig-out/bin/wukong}"
+MOCK="${2:-$REPO/zig-out/bin/wukong-brain-mock}"
 
 RED='\033[31m'; GREEN='\033[32m'; NC='\033[0m'
 pass() { echo -e "  ${GREEN}ok${NC}    $1"; }
@@ -31,14 +31,14 @@ run_suite() { # run_suite <name> <cmd...> —— 静默收集输出，仅红时�
 }
 
 echo "== 0. 构建（zig build）=="
-if (cd "$REPO/zig" && "$ZIG" build) > "$REPO/.zig-gate-build.log" 2>&1; then
+if (cd "$REPO" && "$ZIG" build) > "$REPO/.zig-gate-build.log" 2>&1; then
   ok "zig build"
 else
   bad "zig build（详见 .zig-gate-build.log）"
 fi
 
 echo "== 1. 单元测试（zig build test）=="
-if (cd "$REPO/zig" && "$ZIG" build test --summary all) > "$REPO/.zig-gate-test.log" 2>&1; then
+if (cd "$REPO" && "$ZIG" build test --summary all) > "$REPO/.zig-gate-test.log" 2>&1; then
   ok "zig build test"
 else
   bad "zig build test（详见 .zig-gate-test.log）"

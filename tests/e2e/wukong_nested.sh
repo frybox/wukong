@@ -12,9 +12,14 @@
 # 用法: bash wukong_nested.sh [wukong 路径]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-W="${1:-$REPO/zig/zig-out/bin/wukong}"
+W="${1:-$REPO/zig-out/bin/wukong}"
 WORK=/tmp/wukong_st3_nested
 rm -rf "$WORK"; mkdir -p "$WORK"
+# 隔离运行目录：独立 XDG_RUNTIME_DIR，daemon socket + 任务台账（ledger.jsonl）随
+# $WORK 每次 rm -rf 重建 → 幂等。否则台账落在缺省 /run/user/<uid>/ledger.jsonl
+# 跨 run 累积，name_id 按名称取最旧同名 A/B/C → 父链/记账断言串扰。
+export XDG_RUNTIME_DIR="$WORK/runtime"
+mkdir -p "$XDG_RUNTIME_DIR"
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  ok    $1" >&2; }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL  $1" >&2; }

@@ -2,7 +2,7 @@
 # wukong FR-2 真实 llama-server 推理 e2e：把真实 llama-server（CPU）托管进
 # daemon，逐决策点走真实 HTTP+SSE 推理。
 #   - llama-server 为随包组件：fixture 把真实 llama-server 装成 wukong 同目录
-#     兄弟可执行（zig/zig-out/bin/llama-server），`model serve --model <GGUF>
+#     兄弟可执行（zig-out/bin/llama-server），`model serve --model <GGUF>
 #     --port <端口>`（无 --bin、无 env）由 daemon 自解析派生（llama-server
 #     argv：--host/--port/-m/-c），health 就绪；model status 可见运行/健康/模型
 #     路径；
@@ -21,7 +21,7 @@
 # 用法: bash wukong_real_brain.sh [wukong] [llama-server] [model]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-W="${1:-$REPO/zig/zig-out/bin/wukong}"
+W="${1:-$REPO/zig-out/bin/wukong}"
 LLAMASERVER="${2:-${WUKONG_LLAMASERVER:-/home/jzjian/research/trainfer/llama.cpp/build-wukong/bin/llama-server}}"
 MODEL="${3:-${WUKONG_REAL_MODEL:-/home/jzjian/research/trainfer/llamafile/models/TinyLLama-v0.1-5M-F16.gguf}}"
 PORT=18110
@@ -35,7 +35,7 @@ fi
 
 # 随包 fixture：把真实 llama-server 装成 wukong 同目录兄弟可执行（bundled），
 # 后续 serve 无 --bin、无 env —— 证明"llama-server 随 wukong 自带"。
-BUNDLED="$REPO/zig/zig-out/bin/llama-server"
+BUNDLED="$REPO/zig-out/bin/llama-server"
 cp -f "$LLAMASERVER" "$BUNDLED" 2>/dev/null || { echo "SKIP: 无法安装随包 llama-server 到 $BUNDLED"; exit 0; }
 chmod +x "$BUNDLED" 2>/dev/null
 # LLAMASERVER 已消费进 fixture；serve 不再注入 env → 走随包解析

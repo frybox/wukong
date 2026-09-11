@@ -13,7 +13,7 @@
 # 用法: bash wukong_i18n.sh [wukong 路径]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-W="${1:-$REPO/zig/zig-out/bin/wukong}"
+W="${1:-$REPO/zig-out/bin/wukong}"
 WORK=$(mktemp -d /tmp/wukong_i18n_XXXXXX)
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  ok    $1" >&2; }

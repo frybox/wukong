@@ -15,7 +15,7 @@ REPO=$(cd "$(dirname "$0")/../.." && pwd)
 # 2026-09-09 起 haomao 并入单一 wukong 可执行（产品方向 6.8 修订）：
 # 缺省入口 = wukong --internal-haomao（运行时真实路径）；
 # 显式传参时把 $@ 整体视为命令（如独立 haomao 二进制路径，作对照）。
-if [ -n "${1:-}" ]; then H=("$@"); else H=("$REPO/zig/zig-out/bin/wukong" "--internal-haomao"); fi
+if [ -n "${1:-}" ]; then H=("$@"); else H=("$REPO/zig-out/bin/wukong" "--internal-haomao"); fi
 WORK=$(mktemp -d /tmp/wukong_pty_XXXXXX)
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  ok    $1" >&2; }

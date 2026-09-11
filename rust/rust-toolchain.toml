@@ -1,6 +1,0 @@
-[toolchain]
-# 固定工具链版本，避免环境差异。
-# 当前使用系统安装的 1.75.0，后续根据需要升级。
-channel = "1.75.0"
-components = ["rustfmt", "clippy"]
-profile = "default"

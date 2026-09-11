@@ -13,8 +13,8 @@
 # 用法: bash wukong_download.sh [wukong] [mock] [gguf]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-W="${1:-$REPO/zig/zig-out/bin/wukong}"
-MOCK="${2:-$REPO/zig/zig-out/bin/wukong-brain-mock}"
+W="${1:-$REPO/zig-out/bin/wukong}"
+MOCK="${2:-$REPO/zig-out/bin/wukong-brain-mock}"
 GGUF="${3:-${WUKONG_REAL_MODEL:-/home/jzjian/research/trainfer/llamafile/models/TinyLLama-v0.1-5M-F16.gguf}}"
 LLAMASERVER="${WUKONG_LLAMASERVER:-/home/jzjian/research/trainfer/llama.cpp/build-wukong/bin/llama-server}"
 PORT=18777

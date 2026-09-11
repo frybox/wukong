@@ -13,8 +13,8 @@
 # 用法: bash wukong_brain.sh [wukong 路径] [mock 路径]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-W="${1:-$REPO/zig/zig-out/bin/wukong}"
-MOCK="${2:-$REPO/zig/zig-out/bin/wukong-brain-mock}"
+W="${1:-$REPO/zig-out/bin/wukong}"
+MOCK="${2:-$REPO/zig-out/bin/wukong-brain-mock}"
 WORK=/tmp/wukong_fr2_brain
 rm -rf "$WORK"; mkdir -p "$WORK"
 PASS=0; FAIL=0
