@@ -1362,21 +1362,29 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
 // 本地脑托管（FR-2，M1c）
 // ============================================================
 
-/// 解析真实后端的 llama-server 可执行（猴头落盘目录 ~/.wukong/bin/）：
-/// 优先 env WUKONG_LLAMASERVER（测试/开发覆盖），其次 ~/.wukong/bin/llama-server
-/// （WUKONG_HOME 覆盖根目录），再退回 wukong 可执行同目录的兄弟 llama-server；
-/// 均不可得 → BrainServerMissing。返回路径归调用方（此处 s.gpa）所有。
+/// 解析真实后端的猴头推理引擎可执行（架构定形 §4 符号链接分发）：
+/// 优先 env WUKONG_HOUTOU（测试/开发覆盖），其次 ~/.wukong/bin/houtou
+/// （符号链接 → 真实文件，WUKONG_HOME 覆盖根目录；daemon 启动只读符号链接），
+/// 再退回旧名 ~/.wukong/bin/llama-server（兼容既有安装），再退回 wukong 同目录
+/// 兄弟可执行；均不可得 → BrainServerMissing。返回路径归调用方（此处 s.gpa）。
 fn resolveBrainServer(s: *State, a: std.mem.Allocator) ![]u8 {
+    if (s.environ.get("WUKONG_HOUTOU")) |p| {
+        if (p.len > 0) return a.dupe(u8, p);
+    }
     if (s.environ.get("WUKONG_LLAMASERVER")) |p| {
         if (p.len > 0) return a.dupe(u8, p);
     }
-    // ~/.wukong/bin/llama-server（WUKONG_HOME 覆盖根目录）
     const bin_dir = try wukongBinDir(a, s.environ);
     defer a.free(bin_dir);
-    const bin = try std.fs.path.join(a, &.{ bin_dir, "llama-server" });
-    if (platform.fileExists(bin)) return bin;
-    a.free(bin);
-    const bundled = try platform.siblingExePath(a, "llama-server");
+    // 符号链接 ~/.wukong/bin/houtou（架构定形 §4：daemon 只读符号链接）。
+    const syml = try std.fs.path.join(a, &.{ bin_dir, "houtou" });
+    if (platform.fileExists(syml)) return syml;
+    a.free(syml);
+    // 兼容旧名 ~/.wukong/bin/llama-server。
+    const legacy = try std.fs.path.join(a, &.{ bin_dir, "llama-server" });
+    if (platform.fileExists(legacy)) return legacy;
+    a.free(legacy);
+    const bundled = try platform.siblingExePath(a, "houtou");
     if (!platform.fileExists(bundled)) {
         a.free(bundled);
         return error.BrainServerMissing;
@@ -1515,7 +1523,7 @@ fn spawnBrain(s: *State) !void {
         s.brain.port = s.brain.fixed_port;
         s.brain.healthy = false;
         s.brain.restart_after = null;
-        s.log.log("brain: spawned real llama-server bin={s} pid={d} port={d} model={s}", .{ bin, s.brain.pid, port, model });
+        s.log.log("brain: spawned real 猴头 bin={s} pid={d} port={d} model={s}", .{ bin, s.brain.pid, port, model });
         return;
     }
     const port_file_arg = try std.fmt.allocPrint(a, "--port-file={s}", .{s.paths.brain_port});

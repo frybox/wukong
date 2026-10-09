@@ -130,12 +130,31 @@ pub fn build(b: *std.Build) void {
     const run_wukong_step = b.step("run-wukong", "运行 wukong");
     run_wukong_step.dependOn(&run_wukong.step);
 
+    // 猴头（houtou）推理引擎（自研，不依赖 llama.cpp）。
+    // 独立子项目（架构定形 §2）：与 wukong 并列、wukong 不 import；
+    // 本轮为 CPU 变体桩实现（src/houtou/main.zig），真引擎到时替换 main.zig。
+    // 产物 zig-out/bin/houtou —— daemon 经符号链接 ~/.wukong/bin/houtou 启动
+    // （符号链接分发由 wukong 侧硬件判断/下载流程落地，见 daemon.zig resolveBrainServer）。
+    const houtou = b.addExecutable(.{
+        .name = "houtou",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/houtou/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+        }),
+    });
+    b.installArtifact(houtou);
+
     const haomao_tests = b.addTest(.{ .root_module = haomao.root_module });
     const wukong_tests = b.addTest(.{ .root_module = wukong.root_module });
+    const houtou_tests = b.addTest(.{ .root_module = houtou.root_module });
 
     const test_all = b.step("test", "运行全部单元测试");
     const run_ht = b.addRunArtifact(haomao_tests);
     test_all.dependOn(&run_ht.step);
     const run_wt = b.addRunArtifact(wukong_tests);
     test_all.dependOn(&run_wt.step);
+    const run_ot = b.addRunArtifact(houtou_tests);
+    test_all.dependOn(&run_ot.step);
 }
