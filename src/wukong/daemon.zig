@@ -20,6 +20,7 @@ const Io = std.Io;
 const posix = std.posix;
 const builtin = @import("builtin");
 const ipc = @import("ipc.zig");
+const hardware = @import("hardware.zig");
 const instance_proto = @import("instance_proto.zig");
 const platform = @import("platform.zig");
 // 命名 brain_mod：spawnTask 参数名 `brain`（--brain=<url> 透传）会遮蔽顶层导入。
@@ -344,6 +345,8 @@ pub fn run(root: *const std.process.Init) u8 {
         };
         persistSessionMeta(&state, def);
     }
+    // 首启软硬件探测 → 写 env.toml（架构定形 §8）；失败降级不阻塞启动。
+    ensureEnvLedger(&state);
     // SIGTERM（kill -TERM daemon）：置 shutdown → 事件循环走 destroy-all
     // 有界排干后退出（M2.5 ⑤）。先赋 g_state 再装 handler，封死信号早到窗口。
     if (builtin.os.tag != .windows) {
@@ -1412,6 +1415,41 @@ fn wukongBinDir(a: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8
     parts[n] = "bin";
     n += 1;
     return std.fs.path.join(a, parts[0..n]);
+}
+
+/// 猴头主目录：$WUKONG_HOME（WUKONG_HOME 非空）或 $HOME/.wukong。
+fn wukongHomeDir(a: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8 {
+    if (env.get("WUKONG_HOME")) |h| {
+        if (h.len > 0) return a.dupe(u8, h);
+    }
+    const home = env.get("HOME") orelse return error.NoHome;
+    if (home.len == 0) return error.NoHome;
+    return std.fs.path.join(a, &.{ home, ".wukong" });
+}
+
+/// 首启软硬件探测 → 写 ~/.wukong/env.toml（架构定形 §8）。
+/// env.toml 已存在则不重写（探测后稳定）；探测/写入失败降级（记日志，
+/// daemon 照常跑）——判断不阻塞 daemon 启动。
+fn ensureEnvLedger(s: *State) void {
+    const a = s.gpa;
+    const home = wukongHomeDir(a, s.environ) catch return;
+    defer a.free(home);
+    const env_path = std.fs.path.join(a, &.{ home, "env.toml" }) catch return;
+    defer a.free(env_path);
+    if (platform.fileExists(env_path)) return; // 已探测（台账稳定）
+    const env = hardware.probe(a);
+    const toml = env.toToml(a) catch {
+        s.log.log("env: toml 生成失败", .{});
+        return;
+    };
+    defer a.free(toml);
+    const fd = platform.openTruncate(env_path) catch {
+        s.log.log("env: open {s} 失败", .{env_path});
+        return;
+    };
+    platform.writeAll(fd, toml);
+    platform.closeFd(fd);
+    s.log.log("env: 首启探测 → {s}（variant={s} tier={s}）", .{ env_path, env.selectVariant(), env.selectModelTier() });
 }
 
 /// 托管/收养猴头（brain_serve）：幂等（已托管 → 等就绪返回当前状态）、

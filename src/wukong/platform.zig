@@ -277,6 +277,24 @@ pub fn openAppend(path: []const u8) anyerror!i32 {
     }
 }
 
+/// 打开/创建截断写文件（O_TRUNC|O_CREAT|O_WRONLY|O_CLOEXEC 0600），返回 fd。
+/// 环境台账 env.toml 首启写入用（探测后稳定，非追加）。
+pub fn openTruncate(path: []const u8) anyerror!i32 {
+    if (builtin.os.tag != .linux) return error.NotSupported;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const z = withZ(&buf, path) orelse return error.NameTooLong;
+    const rc = std.os.linux.openat(
+        std.os.linux.AT.FDCWD,
+        z,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true },
+        0o600,
+    );
+    switch (std.os.linux.errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        else => |e| return errnoErr(e),
+    }
+}
+
 /// 打开/创建锁文件（O_CREAT|O_RDWR|O_CLOEXEC 0600），返回 fd。单实例仲裁用。
 pub fn openLock(path: []const u8) anyerror!i32 {
     if (builtin.os.tag != .linux) return error.NotSupported;
