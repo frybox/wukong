@@ -32,7 +32,7 @@ pub const poll_interval_ms: u64 = 100; // 事件循环轮询周期
 pub const listen_backlog: u32 = 128; // 内核未 accept 队列上限
 pub const destroy_grace_ms: u64 = 3_000; // destroy-all 等待实例排干的上限（§13.6）
 pub const destroy_kill_extra_ms: u64 = 200; // 强杀后再宽限 reaper 收尾
-/// 本地脑监管常量（FR-2，M1c）：健康轮询节流 / 崩溃重启间隔 / 就绪等待预算。
+/// 猴头监管常量（FR-2，M1c）：健康轮询节流 / 崩溃重启间隔 / 就绪等待预算。
 pub const brain_health_interval_ms: u64 = 1_000;
 pub const brain_restart_backoff_ms: u64 = 200;
 pub const brain_health_timeout_ms: u64 = 1_000;
@@ -191,8 +191,8 @@ const State = struct {
     started_at: Io.Timestamp = .zero,
     /// exit-empty 空窗起点（null = 当前不空）。
     last_empty_at: ?Io.Timestamp = null,
-    /// 本地脑托管状态（FR-2，M1c）：daemon 直接 fork 的 llama-server 监管。
-    brain: Brain = .{},
+    /// 猴头托管状态（FR-2，M1c）：daemon 直接 fork 的猴头推理引擎监管。
+    monkey: Monkey = .{},
     /// 会话台账持久化（M5）：ledger.jsonl 追加写 fd 与路径。事件落账即追加
     /// 一行（写穿）；daemon 重启时 loadLedger 恢复会话与事件供回放。fd=-1 →
     /// 持久化不可用（打不开文件），daemon 照常跑、仅不落盘。
@@ -200,12 +200,12 @@ const State = struct {
     ledger_fd: i32 = -1,
 };
 
-/// 本地脑托管状态（FR-2，M1c）。pid 语义：>0 = daemon 派生（监督：崩溃重启 /
+/// 猴头托管状态（FR-2，M1c）。pid 语义：>0 = daemon 派生（监督：崩溃重启 /
 /// 阻塞 exit-empty / shutdown 回收）；-1 = 收养外部进程（经端口文件校验，不
 /// 监督、不阻塞 exit-empty、shutdown 不动）；0 = 无。端口语义：fixed_port =
 /// 用户指定；port = 当前已知端口（动态端口从 <dir>/brain.port 学习）。
 /// bin 生命周期 = daemon 生命周期（gpa 所有；重新 serve 时替换释放）。
-const Brain = struct {
+const Monkey = struct {
     /// 托管目标置位（serve 成功后 true；给起重启 / 失败置 false）。
     want_running: bool = false,
     /// 当前进程 pid（>0 派生 / -1 收养 / 0 无）。
@@ -768,9 +768,9 @@ fn requestFrame(s: *State, c: *Conn, line: []const u8) bool {
             return true;
         },
         .brain_serve => |b| {
-            // 托管/收养本地脑（FR-2）：阻塞等待就绪（动态端口学习 + 健康门）。
+            // 托管/收养猴头（FR-2）：阻塞等待就绪（动态端口学习 + 健康门）。
             // 失败 → 行级报错（连接保留，client 可查 brain_status）。
-            const ok = serveBrain(s, c.arena.allocator(), b.id, b.bin, b.port, b.crash_after, b.model, b.n_ctx) catch |e| {
+            const ok = serveMonkey(s, c.arena.allocator(), b.id, b.bin, b.port, b.crash_after, b.model, b.n_ctx) catch |e| {
                 appendErr(s, c, b.id, "brain_serve_failed", @errorName(e));
                 return true;
             };
@@ -782,7 +782,7 @@ fn requestFrame(s: *State, c: *Conn, line: []const u8) bool {
             return appendSend(s, c, resp);
         },
         .brain_status => |b| {
-            const ok = statusBrain(s, c.arena.allocator(), b.id);
+            const ok = statusMonkey(s, c.arena.allocator(), b.id);
             const resp = ipc.responseLine(c.arena.allocator(), .{ .brain_status_ok = ok }) catch {
                 s.log.log("conn {d}: brain_status_ok serialize failed", .{c.fd});
                 closeConn(s, c);
@@ -1207,7 +1207,7 @@ fn checkFinalize(s: *State, t: *Task) void {
 }
 
 /// 收割步进：waitpid W.NOHANG 收割已退出任务（恰好一次）→ 置 exited → 收敛。
-/// 末尾跑 brainStep：本地脑崩溃检测 / 健康轮询 / 重启（FR-2，M1c）。
+/// 末尾跑 monkeyStep：猴头崩溃检测 / 健康轮询 / 重启（FR-2，M1c）。
 fn reaperStep(s: *State) void {
     for (s.tasks.items) |t| {
         if (t.finalized or t.exited) continue;
@@ -1222,7 +1222,7 @@ fn reaperStep(s: *State) void {
         s.log.log("task {d} exited pid={d} code={d} cpu_ms={d} rss_kb={d} wall_ms={d}", .{ t.id, t.pid, rr.code, rr.cpu_ms, rr.rss_kb, t.wall_ms });
         checkFinalize(s, t);
     }
-    brainStep(s);
+    monkeyStep(s);
 }
 
 /// 派生一个 agent 实例任务：socketpair 传上行 fd（daemon 端 CLOEXEC 防泄入
@@ -1232,7 +1232,7 @@ fn reaperStep(s: *State) void {
 /// 嵌套归属（阶段 3 nested wukong）：直接父任务 id（无效 → 独立任务），spawn
 /// 成功后沿祖先链做资源记账（见下）。mcp 非空时透传 `--mcp=<spec>`（FR-4.3：
 /// 实例以 bash -lc 拉起 MCP server 并注册其工具）。brain 非空时透传
-/// `--brain=<url>`、`--brain-model=<名>`（FR-2 本地脑：实例以 LLM 决策，HTTP+SSE
+/// `--brain=<url>`、`--brain-model=<名>`（FR-2 猴头：实例以 LLM 决策，HTTP+SSE
 /// 驱动，参考决策兜底）。sandbox/mem_limit_mb/cpu_limit_secs 非空时透传
 /// `--sandbox=`/`--mem-limit-mb=`/`--cpu-limit-secs=`（FR-7 沙箱 + 资源上限：
 /// 实例启动即应用，seccomp/rlimit 随 fork/exec 覆盖整棵执行树）。返回已登记的
@@ -1359,7 +1359,7 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
     return task;
 }
 // ============================================================
-// 本地脑托管（FR-2，M1c）
+// 猴头托管（FR-2，M1c）
 // ============================================================
 
 /// 解析真实后端的猴头推理引擎可执行（架构定形 §4 符号链接分发）：
@@ -1367,7 +1367,7 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
 /// （符号链接 → 真实文件，WUKONG_HOME 覆盖根目录；daemon 启动只读符号链接），
 /// 再退回旧名 ~/.wukong/bin/llama-server（兼容既有安装），再退回 wukong 同目录
 /// 兄弟可执行；均不可得 → BrainServerMissing。返回路径归调用方（此处 s.gpa）。
-fn resolveBrainServer(s: *State, a: std.mem.Allocator) ![]u8 {
+fn resolveMonkey(s: *State, a: std.mem.Allocator) ![]u8 {
     if (s.environ.get("WUKONG_HOUTOU")) |p| {
         if (p.len > 0) return a.dupe(u8, p);
     }
@@ -1414,41 +1414,41 @@ fn wukongBinDir(a: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u8
     return std.fs.path.join(a, parts[0..n]);
 }
 
-/// 托管/收养本地脑（brain_serve）：幂等（已托管 → 等就绪返回当前状态）、
+/// 托管/收养猴头（brain_serve）：幂等（已托管 → 等就绪返回当前状态）、
 /// 收养校验（端口文件 + 健康探测）、自拉（spawn + 就绪等待）。bin 为
 /// 连接 arena 切片（随连接结束失效），此处 dupe 进 gpa 长生命周期。
 /// model 非空 → 真实 llama-server 后端（随包可执行，daemon 自 wukong 同目录
 /// 解析、bin 不接）、GGUF 路径必需、n_ctx 上下文长度（0 → daemon 缺省）、
 /// crash_after 须为 null（mock 专属注入概念）、须固定端口（无端口文件机制）。
-fn serveBrain(s: *State, a: std.mem.Allocator, id: u64, bin: ?[]const u8, port: ?u16, crash_after: ?u64, model: ?[]const u8, n_ctx: u64) !ipc.BrainServeOk {
+fn serveMonkey(s: *State, a: std.mem.Allocator, id: u64, bin: ?[]const u8, port: ?u16, crash_after: ?u64, model: ?[]const u8, n_ctx: u64) !ipc.BrainServeOk {
     const real = model != null;
     // 幂等：已托管（含收养）→ 等就绪后返回当前状态（重复 serve 不改配置）。
-    if (s.brain.want_running) {
-        _ = waitBrainReady(s);
+    if (s.monkey.want_running) {
+        _ = waitMonkeyReady(s);
         return currentServeOk(s, a, id);
     }
     // 收养校验：端口文件存在且端口匹配（未指定端口则任意）→ 健康探测 →
     // 收养（pid=-1，外部进程；不监督不回收）。失败 → 删端口文件走自拉。
     if (platform.readPortFile(s.paths.brain_port)) |ep| {
         if (port == null or port.? == ep) {
-            if (brainHealthyAt(s, ep)) {
-                s.brain.want_running = true;
-                s.brain.pid = -1;
-                s.brain.healthy = true;
-                s.brain.port = ep;
-                if (s.brain.bin) |old| {
+            if (monkeyHealthyAt(s, ep)) {
+                s.monkey.want_running = true;
+                s.monkey.pid = -1;
+                s.monkey.healthy = true;
+                s.monkey.port = ep;
+                if (s.monkey.bin) |old| {
                     s.gpa.free(old);
-                    s.brain.bin = null;
+                    s.monkey.bin = null;
                 }
-                s.brain.fixed_port = null;
-                s.brain.crash_after = 0;
-                s.brain.real = false;
-                if (s.brain.model) |old| s.gpa.free(old);
-                s.brain.model = null;
-                s.brain.n_ctx = 0;
-                s.brain.restarts = 0;
-                s.brain.restart_after = null;
-                s.brain.last_health_at = Io.Timestamp.now(s.io, .awake);
+                s.monkey.fixed_port = null;
+                s.monkey.crash_after = 0;
+                s.monkey.real = false;
+                if (s.monkey.model) |old| s.gpa.free(old);
+                s.monkey.model = null;
+                s.monkey.n_ctx = 0;
+                s.monkey.restarts = 0;
+                s.monkey.restart_after = null;
+                s.monkey.last_health_at = Io.Timestamp.now(s.io, .awake);
                 s.log.log("brain: adopted external pid port={d}", .{ep});
                 return currentServeOk(s, a, id);
             }
@@ -1457,47 +1457,47 @@ fn serveBrain(s: *State, a: std.mem.Allocator, id: u64, bin: ?[]const u8, port: 
     } else |_| {}
     // 自拉：mock 缺省 → 兄弟 wukong-brain-mock；真实后端 → 随包 llama-server
     // （env WUKONG_LLAMASERVER 覆盖，否则 wukong 同目录兄弟可执行）→ 置托管目标 → spawn。
-    const new_bin = if (real) try resolveBrainServer(s, s.gpa) else if (bin) |b| try s.gpa.dupe(u8, b) else try platform.siblingExePath(s.gpa, "wukong-brain-mock");
-    if (s.brain.bin) |old| s.gpa.free(old);
-    s.brain.bin = new_bin;
+    const new_bin = if (real) try resolveMonkey(s, s.gpa) else if (bin) |b| try s.gpa.dupe(u8, b) else try platform.siblingExePath(s.gpa, "wukong-brain-mock");
+    if (s.monkey.bin) |old| s.gpa.free(old);
+    s.monkey.bin = new_bin;
     // 真实后端：模型路径 dupe 进 gpa 长生命周期。
     if (real) {
         const new_model = try s.gpa.dupe(u8, model orelse return error.BrainModelMissing);
-        if (s.brain.model) |old| s.gpa.free(old);
-        s.brain.model = new_model;
-    } else if (s.brain.model) |old| {
+        if (s.monkey.model) |old| s.gpa.free(old);
+        s.monkey.model = new_model;
+    } else if (s.monkey.model) |old| {
         s.gpa.free(old);
-        s.brain.model = null;
+        s.monkey.model = null;
     }
-    s.brain.real = real;
-    s.brain.fixed_port = port;
-    s.brain.crash_after = crash_after orelse 0;
-    s.brain.n_ctx = n_ctx;
-    s.brain.restarts = 0;
-    s.brain.restart_after = null;
-    s.brain.want_running = true;
-    spawnBrain(s) catch |e| {
-        s.brain.want_running = false;
+    s.monkey.real = real;
+    s.monkey.fixed_port = port;
+    s.monkey.crash_after = crash_after orelse 0;
+    s.monkey.n_ctx = n_ctx;
+    s.monkey.restarts = 0;
+    s.monkey.restart_after = null;
+    s.monkey.want_running = true;
+    spawnMonkey(s) catch |e| {
+        s.monkey.want_running = false;
         return e;
     };
-    _ = waitBrainReady(s);
+    _ = waitMonkeyReady(s);
     return currentServeOk(s, a, id);
 }
 
-/// 派生本地脑子进程（argv 现拼现用：spawn 拷贝进子进程后即可释放）。
-/// 先清陈旧端口文件；动态端口下子进程写 <dir>/brain.port 供 waitBrainReady
+/// 派生猴头子进程（argv 现拼现用：spawn 拷贝进子进程后即可释放）。
+/// 先清陈旧端口文件；动态端口下子进程写 <dir>/brain.port 供 waitMonkeyReady
 /// 学习。pid 语义 → >0（daemon 派生，纳入监督）。
-fn spawnBrain(s: *State) !void {
+fn spawnMonkey(s: *State) !void {
     platform.unlinkPath(s.paths.brain_port); // 陈旧端口文件清掉（spawn 后学习新的）
     const a = s.gpa;
-    const bin = s.brain.bin orelse return error.BrainBinMissing;
+    const bin = s.monkey.bin orelse return error.BrainBinMissing;
     // 真实 llama-server 后端：llama-server 无端口文件机制（固定端口直连）。
     // argv：--host 127.0.0.1 --port <p> -m <model> -c <n_ctx>；就绪判定 =
-    // waitBrainReady 对固定端口健康探测（spawn 后 port = fixed_port）。
-    if (s.brain.real) {
-        const port = s.brain.fixed_port orelse return error.BrainPortMissing;
-        const n_ctx = if (s.brain.n_ctx > 0) s.brain.n_ctx else real_brain_default_n_ctx;
-        const model = s.brain.model orelse return error.BrainModelMissing;
+    // waitMonkeyReady 对固定端口健康探测（spawn 后 port = fixed_port）。
+    if (s.monkey.real) {
+        const port = s.monkey.fixed_port orelse return error.BrainPortMissing;
+        const n_ctx = if (s.monkey.n_ctx > 0) s.monkey.n_ctx else real_brain_default_n_ctx;
+        const model = s.monkey.model orelse return error.BrainModelMissing;
         const port_arg = try std.fmt.allocPrint(a, "{d}", .{port});
         defer a.free(port_arg);
         const n_ctx_arg = try std.fmt.allocPrint(a, "{d}", .{n_ctx});
@@ -1519,18 +1519,18 @@ fn spawnBrain(s: *State) !void {
             .stdout = .ignore,
             .stderr = .ignore,
         }) catch |e| return e; // 无子进程：want_running 由调用方回滚
-        s.brain.pid = @intCast(child.id.?);
-        s.brain.port = s.brain.fixed_port;
-        s.brain.healthy = false;
-        s.brain.restart_after = null;
-        s.log.log("brain: spawned real 猴头 bin={s} pid={d} port={d} model={s}", .{ bin, s.brain.pid, port, model });
+        s.monkey.pid = @intCast(child.id.?);
+        s.monkey.port = s.monkey.fixed_port;
+        s.monkey.healthy = false;
+        s.monkey.restart_after = null;
+        s.log.log("brain: spawned real 猴头 bin={s} pid={d} port={d} model={s}", .{ bin, s.monkey.pid, port, model });
         return;
     }
     const port_file_arg = try std.fmt.allocPrint(a, "--port-file={s}", .{s.paths.brain_port});
     defer a.free(port_file_arg);
-    const port_arg = if (s.brain.fixed_port) |p| try std.fmt.allocPrint(a, "--port={d}", .{p}) else null;
+    const port_arg = if (s.monkey.fixed_port) |p| try std.fmt.allocPrint(a, "--port={d}", .{p}) else null;
     defer if (port_arg) |x| a.free(x);
-    const crash_arg = if (s.brain.crash_after > 0) try std.fmt.allocPrint(a, "--crash-after={d}", .{s.brain.crash_after}) else null;
+    const crash_arg = if (s.monkey.crash_after > 0) try std.fmt.allocPrint(a, "--crash-after={d}", .{s.monkey.crash_after}) else null;
     defer if (crash_arg) |x| a.free(x);
     const n_extra: usize = @intFromBool(port_arg != null) + @intFromBool(crash_arg != null);
     const argv = try a.alloc([]const u8, 2 + n_extra);
@@ -1554,27 +1554,27 @@ fn spawnBrain(s: *State) !void {
         .stdout = .ignore,
         .stderr = .ignore,
     }) catch |e| return e; // 无子进程：want_running 由调用方回滚
-    s.brain.pid = @intCast(child.id.?);
-    s.brain.port = s.brain.fixed_port;
-    s.brain.healthy = false;
-    s.brain.restart_after = null;
-    s.log.log("brain: spawned bin={s} pid={d}", .{ bin, s.brain.pid });
+    s.monkey.pid = @intCast(child.id.?);
+    s.monkey.port = s.monkey.fixed_port;
+    s.monkey.healthy = false;
+    s.monkey.restart_after = null;
+    s.log.log("brain: spawned bin={s} pid={d}", .{ bin, s.monkey.pid });
 }
 
-/// 等本地脑就绪：动态端口从端口文件学习；健康探测通过即 true；预算
+/// 等猴头就绪：动态端口从端口文件学习；健康探测通过即 true；预算
 /// brain_health_timeout_ms 超时 false。阻塞（一次性请求路径可接受，§13.4）。
-fn waitBrainReady(s: *State) bool {
+fn waitMonkeyReady(s: *State) bool {
     const start = Io.Timestamp.now(s.io, .awake);
     while (true) {
         if (s.shutdown.load(.acquire)) return false;
-        if (s.brain.pid <= 0) return s.brain.healthy; // 收养/无：以现有健康为准
-        if (s.brain.port == null and platform.fileExists(s.paths.brain_port)) {
-            s.brain.port = platform.readPortFile(s.paths.brain_port) catch null;
+        if (s.monkey.pid <= 0) return s.monkey.healthy; // 收养/无：以现有健康为准
+        if (s.monkey.port == null and platform.fileExists(s.paths.brain_port)) {
+            s.monkey.port = platform.readPortFile(s.paths.brain_port) catch null;
         }
-        if (s.brain.port) |p| {
-            if (brainHealthyAt(s, p)) {
-                s.brain.healthy = true;
-                s.brain.last_health_at = Io.Timestamp.now(s.io, .awake);
+        if (s.monkey.port) |p| {
+            if (monkeyHealthyAt(s, p)) {
+                s.monkey.healthy = true;
+                s.monkey.last_health_at = Io.Timestamp.now(s.io, .awake);
                 return true;
             }
         }
@@ -1586,7 +1586,7 @@ fn waitBrainReady(s: *State) bool {
 /// 单次健康探测：GET /health 200 → true；连接失败/超时/非 200 → false。
 /// 用 validate_arena（每轮重置；同步请求内使用安全）。读超时 500ms 兜底
 /// 防挂死（mock 应答即时，正常路径微秒级）。
-fn brainHealthyAt(s: *State, port: u16) bool {
+fn monkeyHealthyAt(s: *State, port: u16) bool {
     const a = s.validate_arena.allocator();
     const url = std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port}) catch return false;
     const client = brain_mod.Client.init(s.io, a, url, .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(500), .clock = .awake } }) catch return false;
@@ -1597,97 +1597,97 @@ fn brainHealthyAt(s: *State, port: u16) bool {
 fn currentServeOk(s: *State, a: std.mem.Allocator, id: u64) ipc.BrainServeOk {
     return .{
         .id = id,
-        .url = if (s.brain.port) |p| std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{p}) catch "-" else "-",
-        .pid = s.brain.pid,
-        .healthy = s.brain.healthy,
-        .restarts = s.brain.restarts,
+        .url = if (s.monkey.port) |p| std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{p}) catch "-" else "-",
+        .pid = s.monkey.pid,
+        .healthy = s.monkey.healthy,
+        .restarts = s.monkey.restarts,
     };
 }
 
 /// 状态查询应答（brain_status_ok）：url 可选（未托管/未就绪 → null）。
-fn statusBrain(s: *State, a: std.mem.Allocator, id: u64) ipc.BrainStatusOk {
+fn statusMonkey(s: *State, a: std.mem.Allocator, id: u64) ipc.BrainStatusOk {
     return .{
         .id = id,
-        .want_running = s.brain.want_running,
-        .url = if (s.brain.port) |p| std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{p}) catch null else null,
-        .pid = s.brain.pid,
-        .healthy = s.brain.healthy,
-        .restarts = s.brain.restarts,
-        .model = if (s.brain.real) s.brain.model else null,
+        .want_running = s.monkey.want_running,
+        .url = if (s.monkey.port) |p| std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{p}) catch null else null,
+        .pid = s.monkey.pid,
+        .healthy = s.monkey.healthy,
+        .restarts = s.monkey.restarts,
+        .model = if (s.monkey.real) s.monkey.model else null,
     };
 }
 
-/// 本地脑监督步进（reaperStep 末尾，每轮）：崩溃检测 + 健康轮询 + 自动重启。
+/// 猴头监督步进（reaperStep 末尾，每轮）：崩溃检测 + 健康轮询 + 自动重启。
 /// 只监督 daemon 派生（pid>0）；收养（pid=-1）只轮询健康。健康轮询 throttle
 /// 到 brain_health_interval_ms；崩溃后延迟 brain_restart_backoff_ms 再拉起，
 /// restarts > max_restarts 放弃（want_running=false，等 exit-empty 收场）。
 /// shutdown 期间只收尸不重启（destroyStep 已 SIGTERM，退出回收归它）。
-fn brainStep(s: *State) void {
-    if (!s.brain.want_running) return;
+fn monkeyStep(s: *State) void {
+    if (!s.monkey.want_running) return;
     const now = Io.Timestamp.now(s.io, .awake);
     if (s.shutdown.load(.acquire)) {
-        if (s.brain.pid > 0) {
-            if (platform.reapNb(s.brain.pid)) |code| {
-                s.log.log("brain: pid={d} exited code={d} (shutdown)", .{ s.brain.pid, code });
-                s.brain.pid = 0;
+        if (s.monkey.pid > 0) {
+            if (platform.reapNb(s.monkey.pid)) |code| {
+                s.log.log("brain: pid={d} exited code={d} (shutdown)", .{ s.monkey.pid, code });
+                s.monkey.pid = 0;
             }
         }
         return;
     }
     // 重启延迟已到 → 重拉（restarts 已计）。
-    if (s.brain.restart_after) |at| {
+    if (s.monkey.restart_after) |at| {
         if (msSince(at, now) < brain_restart_backoff_ms) return;
-        s.brain.restart_after = null;
-        spawnBrain(s) catch |e| {
+        s.monkey.restart_after = null;
+        spawnMonkey(s) catch |e| {
             s.log.log("brain: restart spawn failed: {s}", .{@errorName(e)});
-            s.brain.want_running = false;
+            s.monkey.want_running = false;
             return;
         };
         return;
     }
-    if (s.brain.pid == -1) {
+    if (s.monkey.pid == -1) {
         // 收养：只轮询健康（外部进程生命周期不归我们管）。
-        if (msSince(s.brain.last_health_at, now) >= brain_health_interval_ms) {
-            s.brain.last_health_at = now;
-            const was = s.brain.healthy;
-            s.brain.healthy = if (s.brain.port) |p| brainHealthyAt(s, p) else false;
-            if (was != s.brain.healthy) s.log.log("brain: adopted healthy={}", .{s.brain.healthy});
+        if (msSince(s.monkey.last_health_at, now) >= brain_health_interval_ms) {
+            s.monkey.last_health_at = now;
+            const was = s.monkey.healthy;
+            s.monkey.healthy = if (s.monkey.port) |p| monkeyHealthyAt(s, p) else false;
+            if (was != s.monkey.healthy) s.log.log("brain: adopted healthy={}", .{s.monkey.healthy});
         }
         return;
     }
-    if (s.brain.pid == 0) {
+    if (s.monkey.pid == 0) {
         // 防御：目标置位但无进程（如 spawn 后立即异常）→ 直接重拉。
-        spawnBrain(s) catch |e| {
+        spawnMonkey(s) catch |e| {
             s.log.log("brain: respawn failed: {s}", .{@errorName(e)});
-            s.brain.want_running = false;
+            s.monkey.want_running = false;
         };
         return;
     }
     // 崩溃检测：waitpid 恰好一次（未退出 → null = 存活）。
-    if (platform.reapNb(s.brain.pid)) |code| {
-        s.log.log("brain: pid={d} exited code={d} restarts={d}", .{ s.brain.pid, code, s.brain.restarts + 1 });
-        s.brain.pid = 0;
-        s.brain.healthy = false;
-        s.brain.restarts += 1;
-        if (s.brain.restarts > s.brain.max_restarts) {
-            s.log.log("brain: give up after {d} restarts", .{s.brain.restarts});
-            s.brain.want_running = false;
+    if (platform.reapNb(s.monkey.pid)) |code| {
+        s.log.log("brain: pid={d} exited code={d} restarts={d}", .{ s.monkey.pid, code, s.monkey.restarts + 1 });
+        s.monkey.pid = 0;
+        s.monkey.healthy = false;
+        s.monkey.restarts += 1;
+        if (s.monkey.restarts > s.monkey.max_restarts) {
+            s.log.log("brain: give up after {d} restarts", .{s.monkey.restarts});
+            s.monkey.want_running = false;
             return;
         }
-        s.brain.restart_after = now;
+        s.monkey.restart_after = now;
         return;
     }
     // 健康轮询（throttle）：健康状态翻转记录日志。
-    if (msSince(s.brain.last_health_at, now) >= brain_health_interval_ms) {
-        s.brain.last_health_at = now;
-        const was = s.brain.healthy;
-        // 动态端口重启后重新学习端口文件（spawnBrain 置 port=null，重启路径
+    if (msSince(s.monkey.last_health_at, now) >= brain_health_interval_ms) {
+        s.monkey.last_health_at = now;
+        const was = s.monkey.healthy;
+        // 动态端口重启后重新学习端口文件（spawnMonkey 置 port=null，重启路径
         // 不阻塞等就绪；首轮健康轮询即补学）。
-        if (s.brain.port == null and platform.fileExists(s.paths.brain_port)) {
-            s.brain.port = platform.readPortFile(s.paths.brain_port) catch null;
+        if (s.monkey.port == null and platform.fileExists(s.paths.brain_port)) {
+            s.monkey.port = platform.readPortFile(s.paths.brain_port) catch null;
         }
-        s.brain.healthy = if (s.brain.port) |p| brainHealthyAt(s, p) else false;
-        if (was != s.brain.healthy) s.log.log("brain: healthy={} pid={d}", .{ s.brain.healthy, s.brain.pid });
+        s.monkey.healthy = if (s.monkey.port) |p| monkeyHealthyAt(s, p) else false;
+        if (was != s.monkey.healthy) s.log.log("brain: healthy={} pid={d}", .{ s.monkey.healthy, s.monkey.pid });
     }
 }
 
@@ -1933,12 +1933,12 @@ fn destroyStep(s: *State) void {
                 s.log.log("destroy: task {d} SIGTERM", .{t.id});
             }
         }
-        if (s.brain.pid > 0) {
-            platform.killPid(s.brain.pid, .TERM) catch {};
-            s.log.log("destroy: brain pid={d} SIGTERM", .{s.brain.pid});
+        if (s.monkey.pid > 0) {
+            platform.killPid(s.monkey.pid, .TERM) catch {};
+            s.log.log("destroy: brain pid={d} SIGTERM", .{s.monkey.pid});
         }
     }
-    if (s.running_tasks == 0 and s.brain.pid <= 0) {
+    if (s.running_tasks == 0 and s.monkey.pid <= 0) {
         s.log.log("exit: destroy-all done", .{});
         std.process.exit(0);
     }
@@ -1952,8 +1952,8 @@ fn destroyStep(s: *State) void {
                 s.destroy_stragglers += 1;
             }
         }
-        if (s.brain.pid > 0) {
-            platform.killPid(s.brain.pid, .KILL) catch {};
+        if (s.monkey.pid > 0) {
+            platform.killPid(s.monkey.pid, .KILL) catch {};
             s.destroy_stragglers += 1;
         }
         if (s.destroy_stragglers > 0) {
@@ -1993,10 +1993,10 @@ fn checkExit(s: *State) void {
     if (s.shutdown.load(.acquire)) return; // destroyStep 负责退出
     const now = Io.Timestamp.now(s.io, .awake);
     if (s.ever_connected) {
-        // exit-empty 闸门：active==0 且无运行任务；另有 daemon 派生的本地脑
+        // exit-empty 闸门：active==0 且无运行任务；另有 daemon 派生的猴头
         // （want_running && pid>0）在监管中时不得空窗退出（FR-2：托管期常驻）。
         // 收养的脑（pid=-1）不阻塞退出——外部进程生命周期不归我们管。
-        if (s.active == 0 and s.running_tasks == 0 and !(s.brain.want_running and s.brain.pid > 0)) {
+        if (s.active == 0 and s.running_tasks == 0 and !(s.monkey.want_running and s.monkey.pid > 0)) {
             const base = s.last_empty_at orelse now;
             s.last_empty_at = base;
             if (msSince(base, now) >= exit_empty_grace_ms) {
