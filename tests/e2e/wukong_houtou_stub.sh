@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# wukong FR-2 猴头（houtou）推理引擎符号链接启动 e2e（架构定形 §3/§4/§8）：
+# wukong FR-2 猴头（houtou）推理引擎符号链接启动 e2e（架构设计 §14.3/§14.4/§14.8）：
 #   - 符号链接分发：WUKONG_HOME 隔离下建 bin/houtou → zig-out/bin/houtou 符号链接，
 #     `model serve --model <路径> --port <端口>`（无 --bin、无 env）由 daemon
 #     resolveBrainServer 自解析符号链接派生（argv：--host/--port/-m/-c）；
@@ -21,7 +21,7 @@ if [[ ! -x "$HOUTOU_BIN" ]]; then
   exit 0
 fi
 
-# 符号链接分发（架构定形 §4）：真实文件 = zig-out/bin/houtou（构建产物），
+# 符号链接分发（架构设计 §14.4）：真实文件 = zig-out/bin/houtou（构建产物），
 # 符号链接 = $WUKONG_HOME/bin/houtou。daemon 启动只读符号链接。
 export WUKONG_HOME="$WORK/home"
 export XDG_RUNTIME_DIR="$WORK/runtime"

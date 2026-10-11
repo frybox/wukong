@@ -1,9 +1,9 @@
-// wukong 软硬件环境判断（架构定形 §5/§8）。
+// wukong 软硬件环境判断（架构设计 §14.5/§14.8）。
 //
 // 首次启动探测本机软硬件，产出 Environment 台账并写 ~/.wukong/env.toml，
 // 据此选猴头变体（本轮 CPU 单变体）与猴脑档位。
 //
-// 本轮范围（架构定形 §5.1/§5.2）：
+// 本轮范围（架构设计 §14.5.1/§14.5.2）：
 //   - 硬件：架构（builtin.cpu.arch）、CPU 核数/型号（/proc/cpuinfo）、内存
 //     （sysinfo）、磁盘可用（statvfs "/"，best-effort）。
 //   - OS：类型 + 版本（uname）。
@@ -30,9 +30,9 @@ pub const Environment = struct {
     npu_present: bool = false,
     gpu_backend: []const u8 = "cpu",
 
-    /// 选猴头变体（架构定形 §3/§5.1）：OS×架构 → 变体名。
+    /// 选猴头变体（架构设计 §14.3/§14.5.1）：OS×架构 → 变体名。
     /// 本轮唯一实现 x86_64-linux-cpu；不支持组合返回 "unsupported"（台账记录，
-    /// 真实支持矩阵见架构定形 §3）。返回静态串，调用方无需释放。
+    /// 真实支持矩阵见架构设计 §14.3）。返回静态串，调用方无需释放。
     pub fn selectVariant(self: *const Environment) []const u8 {
         if (std.mem.eql(u8, self.os, "Linux") and std.mem.eql(u8, self.arch, "x86_64")) {
             return "x86_64-linux-cpu";
@@ -40,7 +40,7 @@ pub const Environment = struct {
         return "unsupported";
     }
 
-    /// 选猴脑档位（架构定形 §5.2）：按内存粗判。
+    /// 选猴脑档位（架构设计 §14.5.2）：按内存粗判。
     /// ≥16GB → medium；≥4GB → small；否则 tiny（兜底）。返回静态串。
     pub fn selectModelTier(self: *const Environment) []const u8 {
         const gb = self.ram_total / (1024 * 1024 * 1024);
@@ -49,13 +49,13 @@ pub const Environment = struct {
         return "tiny";
     }
 
-    /// 写 env.toml 文本（架构定形 §8：探测后稳定，不随模型更新）。
+    /// 写 env.toml 文本（架构设计 §14.8：探测后稳定，不随模型更新）。
     /// 返回 gpa 分配串，调用方负责释放。
     pub fn toToml(self: *const Environment, a: std.mem.Allocator) ![]const u8 {
         const variant = self.selectVariant();
         const tier = self.selectModelTier();
         return std.fmt.allocPrint(a,
-            \\# wukong 环境台账（架构定形 §8）
+            \\# wukong 环境台账（架构设计 §14.8）
             \\# 探测后稳定；仅用户显式覆盖才改。monkey=推理引擎变体，hounao_tier=猴脑档位。
             \\[env]
             \\arch = "{s}"
@@ -159,7 +159,7 @@ fn probeCpuModel(a: std.mem.Allocator) []const u8 {
     return "";
 }
 
-/// 磁盘可用字节（架构定形 §5.2）。本定制 Zig 的 std.os.linux 未导出
+/// 磁盘可用字节（架构设计 §14.5.2）。本定制 Zig 的 std.os.linux 未导出
 /// 64 位 statfs/statvfs 包装（x86_64 仅有 32 位 statfs=137，raw 64 位
 /// struct 经 syscall3 布局风险大），本轮诚实返回 0；GPU 变体落地时补
 /// （届时可 dlopen 或引入带 statfs 包装的依赖）。

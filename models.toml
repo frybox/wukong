@@ -9,7 +9,7 @@
 #   - tier.name 即事件里的 tier 字段。
 #   - model.context 为"契约里可安全使用的窗口上限"（已乘 0.8 安全系数）。
 #   - tool_call = false 的模型仅作思考增强，不直接调用工具。
-#   - verified 为该模型条目通过真实来源验证的日期（对齐 docs/research/模型与训练/模型侧关键事事实验证.md）。
+#   - verified 为该模型条目通过真实来源验证的日期（对齐 docs/research/模型与训练/模型侧关键事实验证.md）。
 #   - sources：下载源数组（顺序即 fallback 优先级）。url 明文 http(s)（wukong 不做 TLS，
 #     FR-9.2：TLS 由用户负责，如 SSH tunnel / 自备镜像）。sha256 为 64 位小写 hex；
 #     下载后校验，不符即弃换下一源。size 为字节数（可选，进度显示用）。

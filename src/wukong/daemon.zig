@@ -345,7 +345,7 @@ pub fn run(root: *const std.process.Init) u8 {
         };
         persistSessionMeta(&state, def);
     }
-    // 首启软硬件探测 → 写 env.toml（架构定形 §8）；失败降级不阻塞启动。
+    // 首启软硬件探测 → 写 env.toml（架构设计 §14.8）；失败降级不阻塞启动。
     ensureEnvLedger(&state);
     // SIGTERM（kill -TERM daemon）：置 shutdown → 事件循环走 destroy-all
     // 有界排干后退出（M2.5 ⑤）。先赋 g_state 再装 handler，封死信号早到窗口。
@@ -1365,7 +1365,7 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
 // 猴头托管（FR-2，M1c）
 // ============================================================
 
-/// 解析真实后端的猴头推理引擎可执行（架构定形 §4 符号链接分发）：
+/// 解析真实后端的猴头推理引擎可执行（架构设计 §14.4 符号链接分发）：
 /// 优先 env WUKONG_HOUTOU（测试/开发覆盖），其次 ~/.wukong/bin/houtou
 /// （符号链接 → 真实文件，WUKONG_HOME 覆盖根目录；daemon 启动只读符号链接），
 /// 再退回旧名 ~/.wukong/bin/llama-server（兼容既有安装），再退回 wukong 同目录
@@ -1379,7 +1379,7 @@ fn resolveMonkey(s: *State, a: std.mem.Allocator) ![]u8 {
     }
     const bin_dir = try wukongBinDir(a, s.environ);
     defer a.free(bin_dir);
-    // 符号链接 ~/.wukong/bin/houtou（架构定形 §4：daemon 只读符号链接）。
+    // 符号链接 ~/.wukong/bin/houtou（架构设计 §14.4：daemon 只读符号链接）。
     const syml = try std.fs.path.join(a, &.{ bin_dir, "houtou" });
     if (platform.fileExists(syml)) return syml;
     a.free(syml);
@@ -1427,7 +1427,7 @@ fn wukongHomeDir(a: std.mem.Allocator, env: *const std.process.Environ.Map) ![]u
     return std.fs.path.join(a, &.{ home, ".wukong" });
 }
 
-/// 首启软硬件探测 → 写 ~/.wukong/env.toml（架构定形 §8）。
+/// 首启软硬件探测 → 写 ~/.wukong/env.toml（架构设计 §14.8）。
 /// env.toml 已存在则不重写（探测后稳定）；探测/写入失败降级（记日志，
 /// daemon 照常跑）——判断不阻塞 daemon 启动。
 fn ensureEnvLedger(s: *State) void {

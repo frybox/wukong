@@ -1,6 +1,6 @@
 // 猴头（houtou）—— wukong 本地推理引擎（自研，不依赖 llama.cpp）。
 //
-// 工程形态（架构定形 §2/§3/§6）：src/houtou/ 独立子项目，与 src/wukong 并列，
+// 工程形态（架构设计 §14.2/§14.3/§14.6）：src/houtou/ 独立子项目，与 src/wukong 并列，
 // 编译成 <OS>_<架构>_<后端> 变体。本文件是 CPU 变体（x86_64-linux-cpu）的
 // **桩实现**：假定真引擎已在此文件就位、到时替换；现在只复刻与 daemon 的
 // 接口契约（真实 llama-server 后端的 argv 形态 + OpenAI 兼容 SSE 面），
@@ -17,7 +17,7 @@
 //   LLM content = JSON {"thinking":"...","action":{"type":"finish"|...}}
 //   桩返回恒定的 finish 决策（内容无关，仅证明经真实 HTTP+SSE 往返）。
 //
-// 自包含零 .so（架构定形 §6）：不 import wukong 任何模块、不链接外部 .so。
+// 自包含零 .so（架构设计 §14.6）：不 import wukong 任何模块、不链接外部 .so。
 // 矩阵运算/权重装载占位（真引擎合入时补）。产物 zig-out/bin/houtou。
 const std = @import("std");
 const Io = std.Io;

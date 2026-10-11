@@ -118,7 +118,7 @@ pub fn build(b: *std.Build) void {
     run_wukong_step.dependOn(&run_wukong.step);
 
     // 猴头（houtou）推理引擎（自研，不依赖 llama.cpp）。
-    // 独立子项目（架构定形 §2）：与 wukong 并列、wukong 不 import；
+    // 独立子项目（架构设计 §14.2）：与 wukong 并列、wukong 不 import；
     // 本轮为 CPU 变体桩实现（src/houtou/main.zig），真引擎到时替换 main.zig。
     // 产物 zig-out/bin/houtou —— daemon 经符号链接 ~/.wukong/bin/houtou 启动
     // （符号链接分发由 wukong 侧硬件判断/下载流程落地，见 daemon.zig resolveBrainServer）。
