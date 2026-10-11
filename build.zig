@@ -6,24 +6,17 @@ pub fn build(b: *std.Build) void {
     // -Dstrip：体积量测口径（NFR-1 软量测；2026-09-02 起原 haomao ≤1MB 发布门废止，见产品方向 6.8）
     const strip = b.option(bool, "strip", "去除调试符号（体积量测口径）") orelse false;
 
-    // haomao 角色宿主（2026-09-09 起并入单一 wukong 可执行，产品方向 6.8 修订）。
-    // 此独立产物仅供黑盒/体积量测（zig build → zig-out/bin/haomao），**不再安装**：
-    // 运行时 haomao 由 wukong 自身 `--internal-haomao` 分派（见 src/wukong/main.zig），
-    // 实例经 platform.selfExePath 定位宿主 = wukong 本体（见 instance.zig）。
-    const haomao = b.addExecutable(.{
-        .name = "haomao",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-        }),
-    });
-    // 注：故意不 b.installArtifact(haomao) —— 单二进制分发，不随安装分发。
+    // ---------------------------------------------------------------------
+    // 产物结构（2026-10 整理）：`zig build` 只装两个产物 —— wukong 与 houtou。
+    //   src/wukong/  → wukong（含 exec/ 下 haomao 执行核心，编译进同一二进制）
+    //   src/houtou/  → houtou（本地推理引擎）
+    // bench / brain-mock 是测试件，不随安装分发，按需 `zig build build-bench`
+    // / `build-mock` 构建（tests/gate.sh 与 CI 负责在跑测试前构建）。
+    // ---------------------------------------------------------------------
 
     // haomao 协议层：wukong 模块经导入名访问（跨模块路径，见 §13.4 驱动层）
     const protocol_mod = b.createModule(.{
-        .root_source_file = b.path("src/protocol.zig"),
+        .root_source_file = b.path("src/wukong/exec/protocol.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -35,10 +28,10 @@ pub fn build(b: *std.Build) void {
     });
 
     // haomao 角色入口模块（2026-09-09 起并入单一 wukong 可执行，产品方向 6.8 修订）：
-    // src/main.zig 即 haomao 原入口，经导入名暴露给 wukong/main.zig 的
+    // src/wukong/exec/main.zig 即 haomao 原入口，经导入名暴露给 wukong/main.zig 的
     // `--internal-haomao` 分派（进程边界不变：每次 spawn 仍是独立进程）。
     const haomao_entry_mod = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
+        .root_source_file = b.path("src/wukong/exec/main.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -82,7 +75,7 @@ pub fn build(b: *std.Build) void {
     b.installBinFile("models.toml", "models.toml");
 
     // M2.5 ⑨ bench（NFR-1）：直接 fork vs haomao JSONL 托管往返延迟量测。
-    // 独立产物，wukong 本体不 import；`zig build bench` 构建+运行，
+    // 测试件，不安装：`zig build build-bench` 构建，`zig build bench` 构建+运行；
     // tests/bench/wukong_bench.sh 以 ReleaseFast 前缀树驱动。
     const bench = b.addExecutable(.{
         .name = "wukong-bench",
@@ -96,11 +89,11 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    b.installArtifact(bench);
+    b.step("build-bench", "构建 wukong-bench（测试件，不安装）").dependOn(&b.addInstallArtifact(bench, .{}).step);
 
     // 本地脑 mock（阶段 3 FR-2 验证底座）：真协议形态的 OpenAI 兼容 SSE server。
-    // 独立产物，wukong 本体不 import；e2e / llama-server 托管验证用（测试内嵌
-    // 时经 @import 直接 import mock_brain.zig，不依赖本产物）。
+    // 测试件，不安装：`zig build build-mock` 构建；e2e / llama-server 托管验证用
+    // （测试内嵌时经 @import 直接 import mock_brain.zig，不依赖本产物）。
     const mock_brain = b.addExecutable(.{
         .name = "wukong-brain-mock",
         .root_module = b.createModule(.{
@@ -110,19 +103,13 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
         }),
     });
-    b.installArtifact(mock_brain);
+    b.step("build-mock", "构建 wukong-brain-mock（测试件，不安装）").dependOn(&b.addInstallArtifact(mock_brain, .{}).step);
 
     const run_bench = b.addRunArtifact(bench);
     run_bench.step.dependOn(b.getInstallStep());
     if (b.args) |args| run_bench.addArgs(args);
     const bench_step = b.step("bench", "运行 NFR-1 实例级往返延迟基准（直接 fork vs haomao JSONL）");
     bench_step.dependOn(&run_bench.step);
-
-    const run_haomao = b.addRunArtifact(haomao);
-    run_haomao.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_haomao.addArgs(args);
-    const run_haomao_step = b.step("run-haomao", "运行 haomao");
-    run_haomao_step.dependOn(&run_haomao.step);
 
     const run_wukong = b.addRunArtifact(wukong);
     run_wukong.step.dependOn(b.getInstallStep());
@@ -146,7 +133,9 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(houtou);
 
-    const haomao_tests = b.addTest(.{ .root_module = haomao.root_module });
+    // haomao 执行核心自带的单测块（src/wukong/exec/*.zig）经此以模块为根运行；
+    // 它已并入 wukong 二进制，但单测仍需独立入口。
+    const haomao_tests = b.addTest(.{ .root_module = haomao_entry_mod });
     const wukong_tests = b.addTest(.{ .root_module = wukong.root_module });
     const houtou_tests = b.addTest(.{ .root_module = houtou.root_module });
 

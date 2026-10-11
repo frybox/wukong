@@ -30,11 +30,18 @@ run_suite() { # run_suite <name> <cmd...> —— 静默收集输出，仅红时�
   fi
 }
 
-echo "== 0. 构建（zig build）=="
+echo "== 0. 构建（zig build + 测试件 bench/mock）=="
 if (cd "$REPO" && "$ZIG" build) > "$REPO/.zig-gate-build.log" 2>&1; then
   ok "zig build"
 else
   bad "zig build（详见 .zig-gate-build.log）"
+fi
+# bench / brain-mock 是测试件，不随 `zig build` 安装（2026-10 整理）：
+# 显式构建，供下方 e2e brain/download 与 bench 套件使用。
+if (cd "$REPO" && "$ZIG" build build-mock) >> "$REPO/.zig-gate-build.log" 2>&1; then
+  ok "zig build build-mock"
+else
+  bad "zig build build-mock（详见 .zig-gate-build.log）"
 fi
 
 echo "== 1. 单元测试（zig build test）=="

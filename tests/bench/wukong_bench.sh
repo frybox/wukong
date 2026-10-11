@@ -31,7 +31,10 @@ if [ -z "$BIN_DIR" ]; then
   STRIP_DIR="$REPO/zig-out-bench-strip"
   if [ ! -x "$BIN_DIR/bin/wukong-bench" ]; then
     echo ">> 构建 ReleaseFast 前缀树 → $BIN_DIR ..."
-    ( cd "$REPO" && "$ZIG" build -Doptimize=ReleaseFast -p zig-out-bench ) || { echo "构建失败"; exit 1; }
+    # wukong-bench 是测试件，不随 `zig build` 安装（2026-10 整理）：
+    # 同一前缀树内显式再跑 build-bench。
+    ( cd "$REPO" && "$ZIG" build -Doptimize=ReleaseFast -p zig-out-bench && \
+      "$ZIG" build -Doptimize=ReleaseFast -p zig-out-bench build-bench ) || { echo "构建失败"; exit 1; }
   fi
   if [ ! -x "$STRIP_DIR/bin/wukong" ]; then
     echo ">> 构建 ReleaseFast+strip 前缀树（体积量测）→ $STRIP_DIR ..."

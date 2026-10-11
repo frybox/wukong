@@ -2,8 +2,7 @@
 # haomao 黑盒冒烟（规范 §11 用例的子进程级形态）
 # 用法: bash haomao_blackbox.sh [haomao 入口]
 # 2026-09-09 起 haomao 并入单一 wukong 可执行（产品方向 6.8 修订）：
-# 入口缺省 = wukong --internal-haomao（经 zig build 产出，非独立 haomao 产物）。
-# 仍可显式传独立 haomao 二进制路径（zig build haomao → zig-out/bin/haomao）作对照。
+# 入口缺省 = wukong --internal-haomao（经 zig build 产出）。
 set -u
 H="${1:-./zig-out/bin/wukong --internal-haomao}"
 pass=0; fail=0
