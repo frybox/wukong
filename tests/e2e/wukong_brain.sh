@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # wukong FR-2 houtou e2e：mock llama-server（真 HTTP+SSE）驱动 agent loop 真实执行。
 # 覆盖工作计划 阶段 3 ③「本地推理落地（FR-2）」（llama-server 托管 + 分级配脑 +
-# wukong model 管理 + 薄 OpenAI 兼容客户端）与 line 109 待办「houtou/LLM 决策
+# wukong model 管理 + 薄 OpenAI 兼容客户端）与本 e2e 同批待办「houtou/LLM 决策
 # （agent_loop.decide 换 LLM，输入不变、loop 骨架不动）」：
 #   - model serve 托管 mock 脑（health 就绪）+ model status 可见运行/健康；
 #   - 任务 --brain=<url> --brain-model=<名> → 实例逐决策点经真实 HTTP+SSE 与脑
