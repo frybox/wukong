@@ -6,14 +6,14 @@
 // 接口契约（真实 llama-server 后端的 argv 形态 + OpenAI 兼容 SSE 面），
 // 让 wukong「判断→符号链接→daemon 启动→握手→eval」整条链路可本地跑通。
 //
-// 接口契约（与 daemon.zig spawnBrain 真实后端分支、brain.zig 客户端一致）：
+// 接口契约（与 daemon.zig spawnHoutou 真实后端分支、houtou.zig 客户端一致）：
 //   argv:   --host <h> --port <p> -m <model> -c <n_ctx>
 //   health: GET  /health                    -> 200 {"status":"ok"}
 //   chat:   POST /v1/chat/completions       -> text/event-stream
 //           逐帧 data: {"choices":[{"delta":{"content":<内容串>}}]}，
 //           末帧 data: [DONE]，chunked 编码。
 //
-// 决策协议（与 brain.zig / mock_brain.zig 一致）：
+// 决策协议（与 houtou.zig / mock_houtou.zig 一致）：
 //   LLM content = JSON {"thinking":"...","action":{"type":"finish"|...}}
 //   桩返回恒定的 finish 决策（内容无关，仅证明经真实 HTTP+SSE 往返）。
 //
@@ -244,7 +244,7 @@ fn parseU64Arg(args: std.process.Args, name: []const u8, default: u64) u64 {
 }
 
 // ============ 测试 ============
-// 真实 HTTP+SSE 往返由 e2e 覆盖（daemon 起真二进制走 brain 客户端）；
+// 真实 HTTP+SSE 往返由 e2e 覆盖（daemon 起真二进制走 houtou 客户端）；
 // 此处验证 Server 起/停与端口生命周期。
 const testing = std.testing;
 

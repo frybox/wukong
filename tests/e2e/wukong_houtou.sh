@@ -4,18 +4,18 @@
 # wukong model 管理 + 薄 OpenAI 兼容客户端）与本 e2e 同批待办「houtou/LLM 决策
 # （agent_loop.decide 换 LLM，输入不变、loop 骨架不动）」：
 #   - model serve 托管 mock 脑（health 就绪）+ model status 可见运行/健康；
-#   - 任务 --brain=<url> --brain-model=<名> → 实例逐决策点经真实 HTTP+SSE 与脑
+#   - 任务 --houtou=<url> --houtou-model=<名> → 实例逐决策点经真实 HTTP+SSE 与脑
 #     对话（mock 镜像参考语义），shell/工具步骤真实执行，instance_exit 0；
 #   - 决策计数证明（直接起 mock --log-file）：每步一次 chat、含 finish 帧、
-#     模型名透传（--brain-model 逐帧回显）；
+#     模型名透传（--houtou-model 逐帧回显）；
 #   - 工具步骤（@write_file/@read_file）同样由 LLM 决策驱动真实执行（文件落盘）；
 #   - 脑不可达 → health 失败回退参考决策，任务照常完成（FR-2 兜底）。
-# 用法: bash wukong_brain.sh [wukong 路径] [mock 路径]
+# 用法: bash wukong_houtou.sh [wukong 路径] [mock 路径]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 W="${1:-$REPO/zig-out/bin/wukong}"
-MOCK="${2:-$REPO/zig-out/bin/wukong-brain-mock}"
-WORK=/tmp/wukong_fr2_brain
+MOCK="${2:-$REPO/zig-out/bin/wukong-mock-houtou}"
+WORK=/tmp/wukong_fr2_houtou
 rm -rf "$WORK"; mkdir -p "$WORK"
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  ok    $1" >&2; }
@@ -28,7 +28,7 @@ count_of() { grep -o -F "$2" "$1" | wc -l; }
 # 清理残留 mock。pkill -f <全路径> 会命中调用方自身（脚本 argv / 包装进程
 # cmdline 含 $MOCK 路径）→ 改按 comm 精确匹配（exe 名截断 15 字符）。
 kill_mock() {
-  pkill -x wukong-brain-mo 2>/dev/null
+  pkill -x wukong-mock-hou 2>/dev/null
 }
 # 等待 task 进入 exited（task list 第 7 列完整串 "exited=y"，上限 12s）
 wait_task_done() {
@@ -70,11 +70,11 @@ check "1c 有托管 pid" "pid=" "$(cat "$WORK/serve.txt")"
 $W model status > "$WORK/status.txt" 2>&1
 check "1d 状态可见 want_running=y" "want_running=y" "$(cat "$WORK/status.txt")"
 check "1e 状态可见健康" "healthy=y" "$(cat "$WORK/status.txt")"
-BRAIN_URL=$(sed -n 's/^url=//p' "$WORK/status.txt")
-check "1f 状态给出脑地址" "http://127.0.0.1:" "$BRAIN_URL"
+HOUTOU_URL=$(sed -n 's/^url=//p' "$WORK/status.txt")
+check "1f 状态给出脑地址" "http://127.0.0.1:" "$HOUTOU_URL"
 
 echo "== 2. LLM 决策驱动 shell 步骤（daemon 托管脑，真实 HTTP+SSE）=="
-EV=$(spawn_and_wait flow --brain="$BRAIN_URL" --brain-model=qwen3-4b-instruct --goal "$(printf 'echo alpha\necho beta')")
+EV=$(spawn_and_wait flow --houtou="$HOUTOU_URL" --houtou-model=qwen3-4b-instruct --goal "$(printf 'echo alpha\necho beta')")
 check "2a 健康检查通过 → houtou已接入" "output houtou已接入" "$(cat "$EV")"
 check "2b 每步一个 tool_call（共 2）" "2" "$(count_of "$EV" 'tool_call run_shell')"
 check "2c 步骤输出 alpha" "output alpha" "$(cat "$EV")"
@@ -91,7 +91,7 @@ if ! kill -0 "$MOCK_PID" 2>/dev/null; then
 else
   ok "3x 直接起 mock（18231）监听成功"
 fi
-EV=$(spawn_and_wait counted --brain=http://127.0.0.1:18231 --brain-model=qwen3-1.7b-instruct --goal "$(printf 'echo one\necho two')")
+EV=$(spawn_and_wait counted --houtou=http://127.0.0.1:18231 --houtou-model=qwen3-1.7b-instruct --goal "$(printf 'echo one\necho two')")
 check "3a LLM 决策任务完成" "instance_exit code=0" "$(tail -1 "$EV")"
 sleep 0.3 # 等日志行 flush（O_APPEND 无缓冲，容错等待）
 check "3b 两次步骤决策 + 一次完成决策 = 3 行" "3" "$(wc -l < "$WORK/mock.log")"
@@ -100,12 +100,12 @@ check "3d 步骤 1 决策为 run_shell echo one" 'run_shell","cmd":"echo one"' "
 check "3e 完成帧决策为 finish" '"type":"finish"' "$(tail -1 "$WORK/mock.log")"
 
 echo "== 4. 工具步骤由 LLM 决策驱动（@write_file/@read_file 真实落盘）=="
-GOAL4=$(printf '@write_file {"path":"%s/bf.txt","content":"brain-ok"}\n@read_file {"path":"%s/bf.txt"}\necho done' "$WORK" "$WORK")
-EV=$(spawn_and_wait tools --brain=http://127.0.0.1:18231 --brain-model=qwen3-4b-instruct --goal "$GOAL4")
+GOAL4=$(printf '@write_file {"path":"%s/bf.txt","content":"houtou-ok"}\n@read_file {"path":"%s/bf.txt"}\necho done' "$WORK" "$WORK")
+EV=$(spawn_and_wait tools --houtou=http://127.0.0.1:18231 --houtou-model=qwen3-4b-instruct --goal "$GOAL4")
 check "4a 工具步骤真实执行（write_file tool_call）" "tool_call write_file" "$(cat "$EV")"
 check "4b 读回工具步骤（read_file tool_call）" "tool_call read_file" "$(cat "$EV")"
-check "4c 文件已落盘且内容正确" "brain-ok" "$(cat "$WORK/bf.txt" 2>/dev/null)"
-check "4d read_file 输出回显内容" "output brain-ok" "$(cat "$EV")"
+check "4c 文件已落盘且内容正确" "houtou-ok" "$(cat "$WORK/bf.txt" 2>/dev/null)"
+check "4d read_file 输出回显内容" "output houtou-ok" "$(cat "$EV")"
 check "4e 以 instance_exit code=0 收尾" "instance_exit code=0" "$(tail -1 "$EV")"
 check "4f mock 日志出现 write_file 决策（真实 chat 驱动工具步）" '"name":"write_file"' "$(cat "$WORK/mock.log")"
 check "4g mock 日志出现 read_file 决策" '"name":"read_file"' "$(cat "$WORK/mock.log")"
@@ -118,7 +118,7 @@ echo "== 5. 脑不可达 → health 失败回退参考决策，任务照常完�
 TMP_PID=$!
 sleep 0.5
 kill "$TMP_PID" 2>/dev/null; wait "$TMP_PID" 2>/dev/null
-EV=$(spawn_and_wait fallback --brain=http://127.0.0.1:18233 --brain-model=qwen3-4b-instruct --goal "$(printf 'echo fallback-ok')")
+EV=$(spawn_and_wait fallback --houtou=http://127.0.0.1:18233 --houtou-model=qwen3-4b-instruct --goal "$(printf 'echo fallback-ok')")
 check "5a 发回退告知事件" "output houtou不可用（health 失败），回退参考决策" "$(cat "$EV")"
 check "5b 参考决策仍驱动步骤（1 次 tool_call）" "1" "$(count_of "$EV" 'tool_call run_shell')"
 check "5c 步骤真实输出" "output fallback-ok" "$(cat "$EV")"
@@ -135,7 +135,7 @@ if ! kill -0 "$REMOTE_PID" 2>/dev/null; then
 else
   ok "6x 远程 mock（127.0.0.2:18234）监听成功"
 fi
-EV=$(spawn_and_wait remote --brain=http://127.0.0.2:18234 --brain-model=qwen3-4b-instruct --goal "$(printf 'echo remote-ok')")
+EV=$(spawn_and_wait remote --houtou=http://127.0.0.2:18234 --houtou-model=qwen3-4b-instruct --goal "$(printf 'echo remote-ok')")
 check "6a 远程脑决策任务完成" "instance_exit code=0" "$(tail -1 "$EV")"
 check "6b 远程脑驱动 shell 步骤" "output remote-ok" "$(cat "$EV")"
 check "6c 远程脑有真实 chat 决策（mock log）" 'run_shell","cmd":"echo remote-ok"' "$(cat "$WORK/remote_mock.log")"

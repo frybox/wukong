@@ -14,7 +14,7 @@ haomao（内部执行组件）的驱动协议：驱动方（wukong 的 agent 实
 
 **口径限定（2026-10-11 补注，对齐项目目标要求 2/3/5/6）：**
 
-- **本协议是 wukong 内部执行角色（haomao）与驱动方之间的驱动契约**，不是两个可执行程序之间的对外协议。执行角色由**同一个 `wukong` 二进制**以 `--internal-haomao` 复入承担（分派点 `src/wukong/main.zig:232`；进程路径取 `platform.siblingExePath("wukong")`，见 `src/wukong/haomao_driver.zig:78`；`src/wukong/instance.zig:144` 注记「自身即 haomao 宿主」），**不是独立可执行程序**——整个产品只有 `wukong` 与 `houtou` 两个可执行程序（`build.zig` 只 install 二者，另装 `models.toml`；`bench` / `mock_brain` 为开发/测试产物，不安装）。
+- **本协议是 wukong 内部执行角色（haomao）与驱动方之间的驱动契约**，不是两个可执行程序之间的对外协议。执行角色由**同一个 `wukong` 二进制**以 `--internal-haomao` 复入承担（分派点 `src/wukong/main.zig:232`；进程路径取 `platform.siblingExePath("wukong")`，见 `src/wukong/haomao_driver.zig:78`；`src/wukong/instance.zig:144` 注记「自身即 haomao 宿主」），**不是独立可执行程序**——整个产品只有 `wukong` 与 `houtou` 两个可执行程序（`build.zig` 只 install 二者，另装 `models.toml`；`bench` / `mock_houtou` 为开发/测试产物，不安装）。
 - **默认驱动方 = daemon fork 的 agent 实例子进程**（每任务一个），不是客户端进程、也不是 daemon 本身；client 经 daemon 与 agent 实例交互，agent 实例在实例内跑 agent loop 并**直连 `houtou`**（不经 daemon）。
 - **生命周期限定（防与「client 退出」误读）**：本协议的 `driver_gone` / 驱动方消失语义只适用于「驱动方 = agent 实例（或测试脚本）」这一层。**client 的退出 / detach 不属于驱动方消失**——client 正常退出由 daemon 关闭对应 agent 实例；client detach 或异常退出时 agent 实例继续执行、可再次 attach（见 `架构设计.md` 生命周期节）。
 

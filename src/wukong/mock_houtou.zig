@@ -1,18 +1,18 @@
-// wukong 本地脑 mock —— 真协议形态的 OpenAI 兼容 mock server（阶段 3 FR-2 验证底座）
+// wukong houtou mock —— 真协议形态的 OpenAI 兼容 mock server（阶段 3 FR-2 验证底座）
 //
 // 与 llama-server 的 OpenAI 兼容端点同协议形状：GET /health -> 200；
 // POST /v1/chat/completions (stream=true) -> text/event-stream，SSE 逐帧回
-// choices[0].delta.content，末帧 [DONE]。决策协议与 brain.zig 一致：
+// choices[0].delta.content，末帧 [DONE]。决策协议与 houtou.zig 一致：
 //   user content = 决策状态 JSON {"plan":[...],"step_idx":N,"last_code":X,"task":"..."}
 //   LLM content  = {"thinking":"...","action":{"type":"finish"|"abort"|
 //                   "run_shell","cmd":...|"run_tool","name":...,"args_json":...}}
 // mock 决策镜像 agent_loop.decide 的参考语义（越界->finish、失败->abort、否则->
-// 执行下一步），thinking 回显请求体 model 字段（证明 --brain-model 透传）。
+// 执行下一步），thinking 回显请求体 model 字段（证明 --houtou-model 透传）。
 //
 // 两种用途：
 //   1. 测试内嵌（import 本文件）：Server.start(io, a, options) 在进程内起
-//      监听线程，供 brain.zig 客户端单测做真 HTTP+SSE 往返。
-//   2. 独立可执行（zig build 产物 wukong-brain-mock）：供 e2e / llama-server
+//      监听线程，供 houtou.zig 客户端单测做真 HTTP+SSE 往返。
+//   2. 独立可执行（zig build 产物 wukong-mock-houtou）：供 e2e / llama-server
 //      托管验证——--port-file=<路径> 写出监听端口；--port=<端口> 固定监听端口
 //      （llama-server 托管验证用）；--crash-after=<N> 累计 N 次 chat 后以退出码
 //      1 崩溃（daemon 崩溃重启判定）；--model=<名> 透传模型名（thinking 回显
@@ -149,7 +149,7 @@ fn handleConn(io: Io, a: std.mem.Allocator, stream: net.Stream, options: Options
     }
 }
 
-/// 决策状态（brain.zig 决策协议的 user content）。
+/// 决策状态（houtou.zig 决策协议的 user content）。
 const State = struct {
     plan_len: usize,
     step_idx: usize,
@@ -238,7 +238,7 @@ fn parseState(a: std.mem.Allocator, body: []const u8) ?State {
     return .{ .plan_len = plan_v.array.items.len, .step_idx = step_idx, .last_code = last_code, .step = step };
 }
 
-/// 动作 JSON（可选字段为 null 时省略，与 brain.zig 解析器兼容）。
+/// 动作 JSON（可选字段为 null 时省略，与 houtou.zig 解析器兼容）。
 const ActionJson = struct {
     type: []const u8,
     cmd: ?[]const u8 = null,
@@ -420,13 +420,13 @@ pub fn run(root: *const std.process.Init) u8 {
     };
 
     const server = Server.start(io, gpa, .{ .listen_port = fixed_port, .log_file = log_file, .listen_host = listen_host, .files_dir = files_dir }) catch {
-        std.debug.print("mock brain: 监听失败\n", .{});
+        std.debug.print("mock houtou: 监听失败\n", .{});
         return 1;
     };
 
     if (port_file) |pf| {
         writePortFile(io, pf, server.port) catch {
-            std.debug.print("mock brain: 写端口文件失败: {s}\n", .{pf});
+            std.debug.print("mock houtou: 写端口文件失败: {s}\n", .{pf});
             return 1;
         };
     }

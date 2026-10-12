@@ -1,4 +1,4 @@
-//! wukong brain spike — 最小 JSON-RPC 2.0 核心
+//! wukong houtou spike — 最小 JSON-RPC 2.0 核心
 //!
 //! 一个实现同时服务两个角色（对应 产品方向 §6.7 判据 b）：
 //!   - ACP server 侧：haomao 收编辑器发来的请求（initialize / session/new /

@@ -4,10 +4,10 @@
 // 本模块无 IO、无副作用，单测全覆盖；实例侧 loop 骨架（agent 实例子进程）
 // 调用本层，把每个动作经工具注册表真实执行并回喂退出码。
 //
-// M2.5 为参考决策（无本地脑）：goal 是换行分隔的步骤列表，实例按序逐步
+// M2.5 为参考决策（无houtou）：goal 是换行分隔的步骤列表，实例按序逐步
 // 执行，任一步非零退出即中止（决策：失败不继续）。步骤两类：普通行 =
 // shell 步骤（每步一个 run_shell 工具调用）；以 '@' 开头 = 工具步骤
-// （`@<工具名> <参数JSON>`，参数缺省 {}）。本地脑落地（阶段 3 FR-2）后，
+// （`@<工具名> <参数JSON>`，参数缺省 {}）。houtou落地（阶段 3 FR-2）后，
 // decide 换成 LLM 决策——输入不变（plan + 上一步结果），loop 骨架与事件
 // 流形态不动。
 
@@ -69,7 +69,7 @@ pub const Action = union(enum) {
 
 /// 参考决策：step_idx 越界 → finish；上一步非零退出 → abort（失败不继续）；
 /// 否则 → run_shell/run_tool(steps[step_idx])。last_code=null 表示尚无已执行步骤。
-/// 本地脑落地后本函数替换为 LLM 决策（入参/出参不变，loop 骨架不动）。
+/// houtou落地后本函数替换为 LLM 决策（入参/出参不变，loop 骨架不动）。
 pub fn decide(plan: Plan, step_idx: usize, last_code: ?u32) Action {
     if (step_idx >= plan.steps.len) return .finish;
     if (last_code) |c| {

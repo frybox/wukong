@@ -26,19 +26,19 @@ pub const Ucred = extern struct {
 };
 
 /// 运行期路径（§13.2：socket $XDG_RUNTIME_DIR/wukong.sock，回退
-/// /tmp/wukong-<uid>/wukong.sock，目录 0700；锁文件挂同目录；本地脑端口
-/// 文件 <dir>/brain.port 供托管校验/收养与动态端口学习，FR-2）。
+/// /tmp/wukong-<uid>/wukong.sock，目录 0700；锁文件挂同目录；houtou端口
+/// 文件 <dir>/houtou.port 供托管校验/收养与动态端口学习，FR-2）。
 pub const Paths = struct {
     dir: []u8,
     socket: []u8,
     lock: []u8,
-    brain_port: []u8,
+    houtou_port: []u8,
 
     pub fn deinit(self: Paths, a: std.mem.Allocator) void {
         a.free(self.dir);
         a.free(self.socket);
         a.free(self.lock);
-        a.free(self.brain_port);
+        a.free(self.houtou_port);
     }
 };
 
@@ -62,8 +62,8 @@ pub fn computePaths(a: std.mem.Allocator, env: *std.process.Environ.Map) !Paths 
     errdefer a.free(socket);
     const lock = try std.fs.path.join(a, &.{ dir, "wukong.sock.lock" });
     errdefer a.free(lock);
-    const brain_port = try std.fs.path.join(a, &.{ dir, "brain.port" });
-    return .{ .dir = dir, .socket = socket, .lock = lock, .brain_port = brain_port };
+    const houtou_port = try std.fs.path.join(a, &.{ dir, "houtou.port" });
+    return .{ .dir = dir, .socket = socket, .lock = lock, .houtou_port = houtou_port };
 }
 
 /// 确保运行目录存在（0700）。已存在（EXIST）视为成功。
@@ -123,7 +123,7 @@ pub fn readFileAlloc(a: std.mem.Allocator, path: []const u8, max: usize) ![]u8 {
     return a.realloc(out, total);
 }
 
-/// 文件是否存在（access F_OK）。本地脑端口文件校验锁定用（FR-2）。
+/// 文件是否存在（access F_OK）。houtou端口文件校验锁定用（FR-2）。
 pub fn fileExists(path: []const u8) bool {
     if (builtin.os.tag != .linux) return false;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -132,7 +132,7 @@ pub fn fileExists(path: []const u8) bool {
     return std.os.linux.errno(rc) == .SUCCESS;
 }
 
-/// 读取端口文件 → 端口号（本地脑动态端口学习/收养校验：<dir>/brain.port，
+/// 读取端口文件 → 端口号（houtou动态端口学习/收养校验：<dir>/houtou.port，
 /// FR-2）。内容为十进制端口 + 可选空白；缺失/非法/0 → InvalidArgument。
 pub fn readPortFile(path: []const u8) anyerror!u16 {
     if (builtin.os.tag != .linux) return error.NotSupported;

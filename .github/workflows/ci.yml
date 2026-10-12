@@ -3,7 +3,7 @@
 # 原 haomao ≤1MB 发布门废止——体积降为 CI 持续软量测（趋势指标，超预算触发
 # review、不挡发布）；NFR-1 footprint 硬门改卡 ×N 成本单元 agent 实例（RSS /
 # 长任务增长斜率 / 启动延迟）。
-# 兼阶段 0.5 遗留验证：Windows / macOS 真机上跑 brain-spike（网络 IO 走真实 AFD/本机栈，
+# 兼阶段 0.5 遗留验证：Windows / macOS 真机上跑 houtou-spike（网络 IO 走真实 AFD/本机栈，
 # wine 验不了的部分在这里闭环）。tui-spike 为交互式全屏应用，runner 无 tty，只做本机构建。
 # 环境限制标注（2026-08-25）：运行期 e2e 提交门（tests/gate.sh，含 seccomp/namespace 沙箱、
 # PTY、直 fork 无孤儿等 Linux 黑盒验证）仅由 Linux job 本地执行；Windows/macOS job 只做
@@ -63,12 +63,12 @@ jobs:
           Write-Output "wukong stripped size: $size B (reference: $env:WUKONG_SIZE_REF_BYTES B)"
 
       # ---- 阶段 0.5 遗留：spikes 真机冒烟 ----
-      - name: brain-spike 构建 + selftest + acp-server EOF 冒烟
-        working-directory: spikes/zig-spike/brain
+      - name: houtou-spike 构建 + selftest + acp-server EOF 冒烟
+        working-directory: spikes/zig-spike/houtou
         run: |
           zig build -Doptimize=ReleaseSmall
-          timeout 60 ./zig-out/bin/brain-spike selftest
-          printf '' | timeout 30 ./zig-out/bin/brain-spike acp-server
+          timeout 60 ./zig-out/bin/houtou-spike selftest
+          printf '' | timeout 30 ./zig-out/bin/houtou-spike acp-server
 
       - name: tui-spike 构建（本机工具链；交互冒烟需真机 tty，不在 CI 跑）
         working-directory: spikes/zig-spike/tui
@@ -78,4 +78,4 @@ jobs:
       - name: e2e 提交门 tests/gate.sh（Linux 本地验证）
         if: runner.os == 'Linux'
         timeout-minutes: 25
-        run: ZIG=zig bash tests/gate.sh zig-out/bin/wukong zig-out/bin/wukong-brain-mock
+        run: ZIG=zig bash tests/gate.sh zig-out/bin/wukong zig-out/bin/wukong-mock-houtou

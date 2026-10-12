@@ -1,7 +1,7 @@
 .{
-    .name = .brain_spike,
+    .name = .houtou_spike,
     .version = "0.0.1",
-    .fingerprint = 0x1af485ca69695088,
+    .fingerprint = 0x4851784c7568abb7,
     .minimum_zig_version = "0.16.0",
     .paths = .{
         "build.zig",

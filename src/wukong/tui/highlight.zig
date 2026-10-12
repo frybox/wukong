@@ -551,7 +551,7 @@ test "json: literals and numbers" {
 test "langOf mapping" {
     try std.testing.expectEqual(Lang.zig, langOf("zig").?);
     try std.testing.expectEqual(Lang.bash, langOf("sh").?);
-    try std.testing.expect(langOf("brainfuck") == null);
+    try std.testing.expect(langOf("brainfuck") == null); // brainfuck 为语言名，与产品命名无关
 }
 
 test "c: block comment and preproc" {

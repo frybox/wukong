@@ -1,5 +1,5 @@
 //! 最小复现：怀疑 Zig 0.16.0 std.mem.findScalarPos（SIMD 路径）在特定
-//! 长度/内容下不返回。brain-spike selftest 的 SSE 行读取 livelock 现场
+//! 长度/内容下不返回。houtou-spike selftest 的 SSE 行读取 livelock 现场
 //! （gdb 抓包）正好是这个形态：seek=50 end=199 buffer[50]='\n'，
 //! 线程卡死在 findScalarPos(contents, 50, '\n') 里出不来。
 //!

@@ -20,7 +20,7 @@ const tui = @import("tui.zig");
 pub const Command = union(enum) {
     info,
     kill_server,
-    task_spawn: struct { name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: ?[]const u8, mcp: ?[]const u8, brain: ?[]const u8 = null, brain_model: ?[]const u8 = null, sandbox: ?[]const u8 = null, mem_limit_mb: ?u64 = null, cpu_limit_secs: ?u64 = null },
+    task_spawn: struct { name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, session: ?[]const u8, mcp: ?[]const u8, houtou: ?[]const u8 = null, houtou_model: ?[]const u8 = null, sandbox: ?[]const u8 = null, mem_limit_mb: ?u64 = null, cpu_limit_secs: ?u64 = null },
     task_list,
     task_tree,
     task_events: struct { task_id: u64, since: u64 },
@@ -152,7 +152,7 @@ fn dispatch(
                 printMsg(out, lang, "err.session_not_found", .{});
                 return 2;
             };
-            break :blk .{ .task_spawn = .{ .id = 1, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = sid, .parent_task_id = if (nested) |n| n.parent_task_id else null, .mcp = t.mcp, .brain = t.brain, .brain_model = t.brain_model, .sandbox = t.sandbox, .mem_limit_mb = t.mem_limit_mb, .cpu_limit_secs = t.cpu_limit_secs } };
+            break :blk .{ .task_spawn = .{ .id = 1, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = sid, .parent_task_id = if (nested) |n| n.parent_task_id else null, .mcp = t.mcp, .houtou = t.houtou, .houtou_model = t.houtou_model, .sandbox = t.sandbox, .mem_limit_mb = t.mem_limit_mb, .cpu_limit_secs = t.cpu_limit_secs } };
         },
         .task_list => .{ .task_list = .{ .id = 1 } },
         .task_tree => .{ .task_list = .{ .id = 1 } },
@@ -175,8 +175,8 @@ fn dispatch(
             };
             break :blk .{ .attach = .{ .id = 1, .session_id = sid, .since = t.since } };
         },
-        .model_serve => |m| .{ .brain_serve = .{ .id = 1, .bin = m.bin, .port = m.port, .crash_after = m.crash_after, .model = m.model, .n_ctx = m.n_ctx } },
-        .model_status => .{ .brain_status = .{ .id = 1 } },
+        .model_serve => |m| .{ .houtou_serve = .{ .id = 1, .bin = m.bin, .port = m.port, .crash_after = m.crash_after, .model = m.model, .n_ctx = m.n_ctx } },
+        .model_status => .{ .houtou_status = .{ .id = 1 } },
         .model_list => .{ .model_list = .{ .id = 1 } },
         .model_recommend => .{ .model_recommend = .{ .id = 1 } },
     };
@@ -266,14 +266,14 @@ fn dispatch(
             }
             return attachStream(fr, fw, gpa, out, r.session_id, lang);
         },
-        .brain_serve_ok => |r| {
+        .houtou_serve_ok => |r| {
             printOut(out, "model_served url={s}\n", .{r.url});
             printOut(out, "pid={d}\n", .{r.pid});
             printOut(out, "healthy={s}\n", .{if (r.healthy) "y" else "n"});
             printOut(out, "restarts={d}\n", .{r.restarts});
             return 0;
         },
-        .brain_status_ok => |r| {
+        .houtou_status_ok => |r| {
             printOut(out, "want_running={s}\n", .{if (r.want_running) "y" else "n"});
             if (r.url) |u| {
                 printOut(out, "url={s}\n", .{u});

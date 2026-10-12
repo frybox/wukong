@@ -8,7 +8,7 @@
 #     路径；
 #   - 直接 curl 验证真实推理指纹：应答 model 字段 = 传入 GGUF 路径、非流式含
 #     choices、流式含 data: 帧与 [DONE]（真模型吐词，非 mock 固定应答）；
-#   - 任务 --brain=<真实地址> → health 已接入；5M 玩具模型不吐决策 JSON →
+#   - 任务 --houtou=<真实地址> → health 已接入；5M 玩具模型不吐决策 JSON →
 #     parseDecision 失败回退参考决策，步骤真实执行、instance_exit 0；
 #   - 监督：杀 llama-server → daemon 崩溃检测自动重启（restarts 递增、新 pid、
 #     恢复 healthy）；kill-server 回收脑进程；
@@ -18,14 +18,14 @@
 # 前置：本机须有 llama-server 可执行与 GGUF 模型（无 → 打印 SKIP 退出 0，
 # 门禁保持绿色；有 → 真实推理全量断言）。随包 fixture 依赖 llama-server 可
 # 自行解析依赖（本机构建链 RUNPATH 指向构建目录仍存在即成立）。
-# 用法: bash wukong_real_brain.sh [wukong] [llama-server] [model]
+# 用法: bash wukong_houtou_real.sh [wukong] [llama-server] [model]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 W="${1:-$REPO/zig-out/bin/wukong}"
-LLAMASERVER="${2:-${WUKONG_LLAMASERVER:-/home/jzjian/research/trainfer/llama.cpp/build-wukong/bin/llama-server}}"
+LLAMASERVER="${2:-${WUKONG_HOUTOU_BIN:-/home/jzjian/research/trainfer/llama.cpp/build-wukong/bin/llama-server}}"
 MODEL="${3:-${WUKONG_REAL_MODEL:-/home/jzjian/research/trainfer/llamafile/models/TinyLLama-v0.1-5M-F16.gguf}}"
 PORT=18110
-WORK=/tmp/wukong_real_brain
+WORK=/tmp/wukong_houtou_real
 rm -rf "$WORK"; mkdir -p "$WORK"
 
 if [[ -z "$LLAMASERVER" || -z "$MODEL" || ! -x "$LLAMASERVER" || ! -f "$MODEL" ]]; then
@@ -39,7 +39,7 @@ BUNDLED="$REPO/zig-out/bin/llama-server"
 cp -f "$LLAMASERVER" "$BUNDLED" 2>/dev/null || { echo "SKIP: 无法安装随包 llama-server 到 $BUNDLED"; exit 0; }
 chmod +x "$BUNDLED" 2>/dev/null
 # LLAMASERVER 已消费进 fixture；serve 不再注入 env → 走随包解析
-unset WUKONG_LLAMASERVER
+unset WUKONG_HOUTOU_BIN
 
 # 隔离运行目录（不与其他 e2e 共用的缺省 daemon 冲突）
 export XDG_RUNTIME_DIR="$WORK/runtime"
@@ -110,8 +110,8 @@ check "2d 流式含 data: 帧" "data: {" "$(cat "$WORK/stream.txt")"
 check "2e 流式含 [DONE] 收尾帧" "data: [DONE]" "$(cat "$WORK/stream.txt")"
 
 echo "== 3. LLM 决策路径：真实推理接入 + 参考决策兜底执行 =="
-EV=$(spawn_and_wait flow --brain=http://127.0.0.1:$PORT/v1 --brain-model=TinyLLama-v0.1-5M-F16 --goal "$(printf 'echo alpha\necho beta')")
-check "3a health 通过 → 本地脑已接入" "output 本地脑已接入" "$(cat "$EV")"
+EV=$(spawn_and_wait flow --houtou=http://127.0.0.1:$PORT/v1 --houtou-model=TinyLLama-v0.1-5M-F16 --goal "$(printf 'echo alpha\necho beta')")
+check "3a health 通过 → houtou已接入" "output houtou已接入" "$(cat "$EV")"
 check "3b 步骤由参考决策兜底执行（共 2 次 tool_call）" "2" "$(count_of "$EV" 'tool_call run_shell')"
 check "3c 步骤输出 alpha" "output alpha" "$(cat "$EV")"
 check "3d 步骤输出 beta" "output beta" "$(cat "$EV")"

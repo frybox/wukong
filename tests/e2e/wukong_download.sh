@@ -8,15 +8,15 @@
 #     删掉重下、坏 sha 源 → 下一源、源 1 不可达 → 源 2、无源/未知 id → exit 3；
 #   - serve --model <id>：id 缺失先自动下载，llama-server 自 ~/.wukong/bin/
 #     解析（WUKONG_HOME 隔离），真实后端 health 就绪。
-# 下载源 = wukong-brain-mock --files 文件端点（真 HTTP Range 200/206/416）；
+# 下载源 = wukong-mock-houtou --files 文件端点（真 HTTP Range 200/206/416）；
 # 模型资产 = 本机 TinyLLama GGUF（无 → SKIP 退出 0，门禁保持绿色）。
 # 用法: bash wukong_download.sh [wukong] [mock] [gguf]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 W="${1:-$REPO/zig-out/bin/wukong}"
-MOCK="${2:-$REPO/zig-out/bin/wukong-brain-mock}"
+MOCK="${2:-$REPO/zig-out/bin/wukong-mock-houtou}"
 GGUF="${3:-${WUKONG_REAL_MODEL:-/home/jzjian/research/trainfer/llamafile/models/TinyLLama-v0.1-5M-F16.gguf}}"
-LLAMASERVER="${WUKONG_LLAMASERVER:-/home/jzjian/research/trainfer/llama.cpp/build-wukong/bin/llama-server}"
+LLAMASERVER="${WUKONG_HOUTOU_BIN:-/home/jzjian/research/trainfer/llama.cpp/build-wukong/bin/llama-server}"
 PORT=18777
 WORK=/tmp/wukong_download
 rm -rf "$WORK"; mkdir -p "$WORK/models" "$WORK/files" "$WORK/home/bin"

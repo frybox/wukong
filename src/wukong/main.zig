@@ -329,14 +329,14 @@ fn taskCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
 
     if (std.mem.eql(u8, sub, "spawn")) {
         // 语法：spawn <name...> [--session <id-or-name>] [--cmd <命令...> | --goal <目标...>]
-        // [--mcp-server <spec>] [--brain <url>] [--brain-model <名>] [--sandbox <seccomp>]
+        // [--mcp-server <spec>] [--houtou <url>] [--houtou-model <名>] [--sandbox <seccomp>]
         // [--mem-limit-mb <MB>] [--cpu-limit-secs <秒>]。name 取到首个
-        // --session/--cmd/--goal/--mcp-server/--brain/--sandbox/--mem-limit-mb/--cpu-limit-secs
+        // --session/--cmd/--goal/--mcp-server/--houtou/--sandbox/--mem-limit-mb/--cpu-limit-secs
         // 为止；--cmd/--goal 之后的剩余参数以
         // 空格拼接（--goal 为换行分隔步骤列表，多步经引号包裹的单个参数传入）。--cmd 与
         // --goal 互斥：--cmd 单步快捷、--goal 多步 plan（M2.5 ⑩）。--mcp-server 指定 MCP
-        // server（FR-4.3，bash -lc 执行）。--brain 指定脑端点 base_url（FR-2：缺省 →
-        // 参考决策；置值 → LLM 决策经真实 HTTP+SSE，支持本地或远程主机），--brain-model
+        // server（FR-4.3，bash -lc 执行）。--houtou 指定脑端点 base_url（FR-2：缺省 →
+        // 参考决策；置值 → LLM 决策经真实 HTTP+SSE，支持本地或远程主机），--houtou-model
         // 指定模型名（缺省 → 实例默认模型，mock 回显证明透传）。--sandbox 指定沙箱模式
         // （FR-7：当前仅 seccomp，实例启动即应用），--mem-limit-mb/--cpu-limit-secs
         // 指定资源上限。
@@ -348,8 +348,8 @@ fn taskCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
         defer goal_parts.deinit(root.gpa);
         var session_ref: ?[]const u8 = null;
         var mcp_ref: ?[]const u8 = null;
-        var brain_ref: ?[]const u8 = null;
-        var brain_model_ref: ?[]const u8 = null;
+        var houtou_ref: ?[]const u8 = null;
+        var houtou_model_ref: ?[]const u8 = null;
         var sandbox_ref: ?[]const u8 = null;
         var mem_limit_mb: ?u64 = null;
         var cpu_limit_secs: ?u64 = null;
@@ -394,32 +394,32 @@ fn taskCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
                 }
                 continue;
             }
-            // --brain-model 需在 --brain 之前判定（前者是后者前缀）
-            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--brain-model")) {
-                brain_model_ref = it.next() orelse {
+            // --houtou-model 需在 --houtou 之前判定（前者是后者前缀）
+            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--houtou-model")) {
+                houtou_model_ref = it.next() orelse {
                     usage(lang);
                     return 2;
                 };
                 continue;
             }
-            if (!in_cmd and !in_goal and std.mem.startsWith(u8, p, "--brain-model=")) {
-                brain_model_ref = p["--brain-model=".len..];
-                if (brain_model_ref.?.len == 0) {
+            if (!in_cmd and !in_goal and std.mem.startsWith(u8, p, "--houtou-model=")) {
+                houtou_model_ref = p["--houtou-model=".len..];
+                if (houtou_model_ref.?.len == 0) {
                     usage(lang);
                     return 2;
                 }
                 continue;
             }
-            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--brain")) {
-                brain_ref = it.next() orelse {
+            if (!in_cmd and !in_goal and std.mem.eql(u8, p, "--houtou")) {
+                houtou_ref = it.next() orelse {
                     usage(lang);
                     return 2;
                 };
                 continue;
             }
-            if (!in_cmd and !in_goal and std.mem.startsWith(u8, p, "--brain=")) {
-                brain_ref = p["--brain=".len..];
-                if (brain_ref.?.len == 0) {
+            if (!in_cmd and !in_goal and std.mem.startsWith(u8, p, "--houtou=")) {
+                houtou_ref = p["--houtou=".len..];
+                if (houtou_ref.?.len == 0) {
                     usage(lang);
                     return 2;
                 }
@@ -526,7 +526,7 @@ fn taskCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
                 return 2;
             }
         }
-        return client.run(root, .{ .task_spawn = .{ .name = name, .cmd = cmd, .goal = goal, .session = session_ref, .mcp = mcp_ref, .brain = brain_ref, .brain_model = brain_model_ref, .sandbox = sandbox_ref, .mem_limit_mb = mem_limit_mb, .cpu_limit_secs = cpu_limit_secs } }, lang);
+        return client.run(root, .{ .task_spawn = .{ .name = name, .cmd = cmd, .goal = goal, .session = session_ref, .mcp = mcp_ref, .houtou = houtou_ref, .houtou_model = houtou_model_ref, .sandbox = sandbox_ref, .mem_limit_mb = mem_limit_mb, .cpu_limit_secs = cpu_limit_secs } }, lang);
     }
     if (std.mem.eql(u8, sub, "list")) {
         return client.run(root, .task_list, lang);
@@ -577,9 +577,9 @@ fn taskCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
     return 2;
 }
 
-/// `wukong model serve|status`：本地脑托管（FR-2，M1c）。
+/// `wukong model serve|status`：houtou托管（FR-2，M1c）。
 /// serve [--bin <可执行>] [--port <端口>] [--crash-after <N>]：拉起并托管本地
-/// 脑（缺省 bin → daemon 同目录 wukong-brain-mock；缺省 port → 脑自选临时
+/// 脑（缺省 bin → daemon 同目录 wukong-mock-houtou；缺省 port → 脑自选临时
 /// 端口并经 --port-file 回写，daemon 动态学习）。status：查询托管状态。
 fn modelCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
     var it = root.minimal.args.iterate();
@@ -777,9 +777,9 @@ test {
     _ = @import("tools.zig");
     _ = @import("jsonrpc.zig");
     _ = @import("mcp.zig");
-    // brain.zig 测试（含真 HTTP+SSE 往返）须显式接入，否则 `zig build test`
+    // houtou.zig 测试（含真 HTTP+SSE 往返）须显式接入，否则 `zig build test`
     // 惰性分析不覆盖，解析类回归会漏网（实测：\r 未剥导致 health 解析失败）。
-    _ = @import("brain.zig");
+    _ = @import("houtou.zig");
     // instance.zig 的 decideStep 测试（LLM 决策全链路 / 脑不可达兜底 / SIGTERM 直退）
     // 同样依赖惰性分析显式接入——顶层 import 在 test 构建中不会强制分析其测试块。
     _ = @import("instance.zig");

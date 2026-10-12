@@ -1,12 +1,12 @@
-//! wukong brain spike — 本地脑客户端端到端验证
+//! wukong houtou spike — houtou客户端端到端验证
 //!
 //! 三个模式（对应 产品方向 §6.7 判据 b / 工作计划 阶段 0.5）：
 //!
-//!   brain-spike            # selftest：进程内 mock OpenAI SSE 服务端
+//!   houtou-spike            # selftest：进程内 mock OpenAI SSE 服务端
 //!                         #   + std.http.Client 流式消费，逐 token 打印
-//!   brain-spike acp-server # ACP server 角色：stdin/stdout JSONL，复用
+//!   houtou-spike acp-server # ACP server 角色：stdin/stdout JSONL，复用
 //!                         #   jsonrpc.zig 核心响应 initialize/session/*
-//!   brain-spike mcp-demo   # MCP client 角色：同一 jsonrpc.zig 核心 +
+//!   houtou-spike mcp-demo   # MCP client 角色：同一 jsonrpc.zig 核心 +
 //!                         #   std.http.Client 向 mock MCP server 发
 //!                         #   initialize / tools/list 并配对响应
 //!
@@ -124,7 +124,7 @@ fn runSelftest(io: std.Io, alloc: std.mem.Allocator) !void {
 
         // data 帧：{"choices":[{"delta":{"content":"…"}}}
         // 注意：SSE 数据帧是普通 JSON，不是 JSON-RPC —— 与 JSON-RPC 核心的
-        // 分工正好对应：brain 链路（SSE 流）与协议链路（ACP/MCP）各司其职。
+        // 分工正好对应：houtou 链路（SSE 流）与协议链路（ACP/MCP）各司其职。
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const frame = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), payload, .{}) catch {

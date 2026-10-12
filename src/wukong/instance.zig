@@ -6,7 +6,7 @@
 // 真实执行——每步 = thinking（步骤推理）+ tool_call + 经 JSONL 驱动兄弟
 // 二进制 haomao 的 run_shell（bash -lc <cmd>）+ output（stdout+stderr 合并），
 // 退出码回喂决策层（agent_loop.decide：失败中止/完成），instance_exit 携带
-// 最终工具码。决策点隔离在 agent_loop.zig（M2.5 参考决策；本地脑落地后换
+// 最终工具码。决策点隔离在 agent_loop.zig（M2.5 参考决策；houtou落地后换
 // LLM 决策，loop 骨架与事件流形态不动）。
 // 事件经上行 socketpair 流回 daemon（instance_proto 行帧）。
 // 孤儿纪律：本骨架自终止（写失败即退；工具失败也发 instance_exit 再退）；
@@ -24,7 +24,7 @@ const ipc = @import("instance_proto.zig");
 const platform = @import("platform.zig");
 const haomao_driver = @import("haomao_driver.zig");
 const agent_loop = @import("agent_loop.zig");
-const brain = @import("brain.zig");
+const houtou = @import("houtou.zig");
 const tools = @import("tools.zig");
 const mcp = @import("mcp.zig");
 const sandbox = @import("sandbox.zig");
@@ -32,10 +32,10 @@ const net = Io.net;
 
 const event_interval_ms = 200; // 事件间睡眠：让 daemon 侧 running 态可观测
 const default_cmd = "echo hi"; // --cmd 缺省时的示例命令（M2.5 ③ 默认）
-/// --brain-model 缺省时的模型名（FR-2 本地脑；mock 回显证明透传）。
-const default_brain_model = "qwen3-4b-instruct";
-/// 本地脑健康检查/决策读的限时（毫秒；脑无响应 → 超时回退参考决策）。
-const brain_read_ms: i64 = 2000;
+/// --houtou-model 缺省时的模型名（FR-2 houtou；mock 回显证明透传）。
+const default_houtou_model = "qwen3-4b-instruct";
+/// houtou健康检查/决策读的限时（毫秒；脑无响应 → 超时回退参考决策）。
+const houtou_read_ms: i64 = 2000;
 const SO = std.json.Stringify.Options{ .emit_null_optional_fields = false };
 
 /// SIGTERM 中断标志：handler 置位（信号安全：原子 store），主流程/驱动层读取。
@@ -64,8 +64,8 @@ pub fn run(root: *const std.process.Init) u8 {
     const goal = parseGoal(root.minimal.args, a);
     const cmd = parseCmd(root.minimal.args, a);
     const mcp_spec = parseMcp(root.minimal.args, a);
-    const brain_url = parseBrain(root.minimal.args, a);
-    const brain_model = parseBrainModel(root.minimal.args, a) orelse default_brain_model;
+    const houtou_url = parseHoutou(root.minimal.args, a);
+    const houtou_model = parseHoutouModel(root.minimal.args, a) orelse default_houtou_model;
     const sandbox_mode = parseSandbox(root.minimal.args, a);
     const mem_limit_mb = parseMemLimitMb(root.minimal.args, a);
     const cpu_limit_secs = parseCpuLimitSecs(root.minimal.args, a);
@@ -160,26 +160,26 @@ pub fn run(root: *const std.process.Init) u8 {
         mcp_client = setupMcpTools(&fw, a, io, spec, &reg, &g_interrupt);
     }
 
-    // 本地脑（FR-2）：--brain=<url> 置值 → 建薄客户端，健康检查通过则启用 LLM
+    // houtou（FR-2）：--houtou=<url> 置值 → 建薄客户端，健康检查通过则启用 LLM
     // 决策（HTTP+SSE 驱动），否则发 output 告知并回退参考决策（agent_loop.decide）。
     // 决策点（decideStep）内每次 chat 失败同样回退参考决策；SIGTERM 中断直退。
     const task_label = if (task_id) |tid|
         std.fmt.allocPrint(a, "task-{d}", .{tid}) catch "wukong-task"
     else
         "wukong-task";
-    var brain_client: ?brain.Client = null;
-    if (brain_url) |url| {
-        brain_client = brain.Client.init(io, a, url, .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(brain_read_ms), .clock = .awake } }) catch null;
-        if (brain_client) |*bc| {
+    var houtou_client: ?houtou.Client = null;
+    if (houtou_url) |url| {
+        houtou_client = houtou.Client.init(io, a, url, .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(houtou_read_ms), .clock = .awake } }) catch null;
+        if (houtou_client) |*bc| {
             bc.interrupt = &g_interrupt;
             const healthy = bc.health(a) catch false;
             if (healthy) {
-                _ = sendEvent(&fw, a, .{ .output = .{ .text = "本地脑已接入" } });
+                _ = sendEvent(&fw, a, .{ .output = .{ .text = "houtou已接入" } });
             } else {
-                _ = sendEvent(&fw, a, .{ .output = .{ .text = "本地脑不可用（health 失败），回退参考决策" } });
+                _ = sendEvent(&fw, a, .{ .output = .{ .text = "houtou不可用（health 失败），回退参考决策" } });
             }
         } else {
-            _ = sendEvent(&fw, a, .{ .output = .{ .text = "本地脑地址无效，回退参考决策" } });
+            _ = sendEvent(&fw, a, .{ .output = .{ .text = "houtou地址无效，回退参考决策" } });
         }
     }
 
@@ -188,7 +188,7 @@ pub fn run(root: *const std.process.Init) u8 {
     var final_code: u32 = 0;
     outer: while (true) {
         if (interrupted()) return exitInterrupted(&fw, a, 143);
-        const outcome = decideStep(a, brain_client, brain_model, task_label, plan, step_idx, last_code);
+        const outcome = decideStep(a, houtou_client, houtou_model, task_label, plan, step_idx, last_code);
         if (outcome == .interrupted) return exitInterrupted(&fw, a, 143);
         const action = outcome.action;
         switch (action) {
@@ -296,12 +296,12 @@ const DecideOutcome = union(enum) {
     interrupted: void,
 };
 
-/// 决策点：--brain 已配且健康 → LLM 决策（真实 HTTP+SSE：决策状态 JSON → chat →
+/// 决策点：--houtou 已配且健康 → LLM 决策（真实 HTTP+SSE：决策状态 JSON → chat →
 /// parseDecision）；任一环失败（不可达/超时/非法决策）→ 回落参考决策
-/// agent_loop.decide（FR-2 兜底，决策协议与 mock_brain.zig 一致）。SIGTERM 直退。
+/// agent_loop.decide（FR-2 兜底，决策协议与 mock_houtou.zig 一致）。SIGTERM 直退。
 fn decideStep(
     a: std.mem.Allocator,
-    client: ?brain.Client,
+    client: ?houtou.Client,
     model: []const u8,
     task: []const u8,
     plan: agent_loop.Plan,
@@ -312,7 +312,7 @@ fn decideStep(
         const state = buildDecisionState(a, plan, step_idx, last_code, task) catch
             return .{ .action = agent_loop.decide(plan, step_idx, last_code) };
         defer a.free(state);
-        const messages = [_]brain.Message{
+        const messages = [_]houtou.Message{
             .{ .role = "system", .content = "你是 wukong 的本地决策脑。根据任务状态 JSON 输出下一步动作 JSON，勿加多余文本。" },
             .{ .role = "user", .content = state },
         };
@@ -321,7 +321,7 @@ fn decideStep(
             return .{ .action = agent_loop.decide(plan, step_idx, last_code) };
         };
         defer a.free(content);
-        const d = brain.parseDecision(a, content) catch
+        const d = houtou.parseDecision(a, content) catch
             return .{ .action = agent_loop.decide(plan, step_idx, last_code) };
         if (interrupted()) return .interrupted;
         return .{ .action = d.action };
@@ -329,7 +329,7 @@ fn decideStep(
     return .{ .action = agent_loop.decide(plan, step_idx, last_code) };
 }
 
-/// 决策状态 JSON（brain.zig ↔ mock_brain.zig 决策协议）：
+/// 决策状态 JSON（houtou.zig ↔ mock_houtou.zig 决策协议）：
 /// {"plan":[{"shell":..}|{"tool":{..}}],"step_idx":N,"last_code":X,"task":".."}。
 /// last_code 为 null（尚无已执行步骤）时省略该字段。
 fn buildDecisionState(a: std.mem.Allocator, plan: agent_loop.Plan, step_idx: usize, last_code: ?u32, task: []const u8) ![]const u8 {
@@ -428,24 +428,24 @@ fn parseMcp(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
     return null;
 }
 
-/// 解析 `--brain=<url>`（本地脑 base_url，FR-2）；缺省 → null（参考决策）。
-fn parseBrain(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
+/// 解析 `--houtou=<url>`（houtou base_url，FR-2）；缺省 → null（参考决策）。
+fn parseHoutou(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
     var it = args.iterate();
     _ = it.next(); // argv[0]
     while (it.next()) |arg| {
-        const prefix = "--brain=";
+        const prefix = "--houtou=";
         if (std.mem.startsWith(u8, arg, prefix)) return arg[prefix.len..];
     }
     _ = a;
     return null;
 }
 
-/// 解析 `--brain-model=<名>`（本地脑模型名透传）；缺省 → null（调用方用默认）。
-fn parseBrainModel(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
+/// 解析 `--houtou-model=<名>`（houtou模型名透传）；缺省 → null（调用方用默认）。
+fn parseHoutouModel(args: std.process.Args, a: std.mem.Allocator) ?[]const u8 {
     var it = args.iterate();
     _ = it.next(); // argv[0]
     while (it.next()) |arg| {
-        const prefix = "--brain-model=";
+        const prefix = "--houtou-model=";
         if (std.mem.startsWith(u8, arg, prefix)) return arg[prefix.len..];
     }
     _ = a;
@@ -560,13 +560,13 @@ fn makePlan(a: std.mem.Allocator, goal: ?[]const u8, cmd: ?[]const u8) !agent_lo
 test {
     _ = @import("instance_proto.zig");
     _ = @import("agent_loop.zig");
-    _ = @import("brain.zig");
+    _ = @import("houtou.zig");
 }
 
 const testing = std.testing;
-const mock = @import("mock_brain.zig");
+const mock = @import("mock_houtou.zig");
 
-/// 测试限时：与 brain.zig msTimeout 同构——须用 std.Io 的 Duration 构造
+/// 测试限时：与 houtou.zig msTimeout 同构——须用 std.Io 的 Duration 构造
 /// （testing.io 的 Duration 类型不同，内联 .fromMilliseconds 会类型推断错）。
 fn testTimeout(ms: i64) Io.Timeout {
     return .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(ms), .clock = .awake } };
@@ -596,7 +596,7 @@ test "decideStep：LLM 决策驱动步骤（mock 往返，chat 计数证明真�
     const server = try mock.Server.start(testing.io, a, .{});
     defer server.stop();
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.port});
-    const client = brain.Client.init(testing.io, a, url, testTimeout(2000)) catch unreachable;
+    const client = houtou.Client.init(testing.io, a, url, testTimeout(2000)) catch unreachable;
 
     const p = try agent_loop.parsePlan(a, "echo one\necho two");
     const before = server.chat_count.load(.monotonic);
@@ -629,7 +629,7 @@ test "decideStep：脑不可达 → 回落参考决策" {
     const dead_port = dead.port;
     dead.stop();
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{dead_port});
-    const client = brain.Client.init(testing.io, a, url, testTimeout(500)) catch unreachable;
+    const client = houtou.Client.init(testing.io, a, url, testTimeout(500)) catch unreachable;
 
     const p = try agent_loop.parsePlan(a, "echo one\necho two");
     const o = decideStep(a, client, "qwen3-4b-instruct", "task-7", p, 0, null);
@@ -647,7 +647,7 @@ test "decideStep：SIGTERM（中断标志已置）→ .interrupted 直退（不�
     const server = try mock.Server.start(testing.io, a, .{});
     defer server.stop();
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.port});
-    var client = brain.Client.init(testing.io, a, url, testTimeout(2000)) catch unreachable;
+    var client = houtou.Client.init(testing.io, a, url, testTimeout(2000)) catch unreachable;
     var flag = std.atomic.Value(bool).init(true);
     client.interrupt = &flag;
 

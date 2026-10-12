@@ -17,7 +17,7 @@
 - Zig：0.16.0（`~/software/zig-x86_64-linux-0.16.0/zig`，版本锁定对冲 std 漂移）
 - TUI 依赖：libvaxis 0.6.0（`build.zig.zon` 锁定 commit `c060d31`）；md4c
   （vendor 于 `tui/c-src/md4c/`，MIT，2 个 C 文件零第三方依赖）
-- brain 依赖：零第三方（`std.http.Client` + `std.json`）
+- houtou 依赖：零第三方（`std.http.Client` + `std.json`）
 
 ## TUI spike（`tui/`）
 
@@ -119,7 +119,7 @@ fence 内 gutter 持续推进）→ 按键回归（space/c/tab/t/k/j/g/G/q、
 （默认）会把新建 detached 会话（`-x/-y`）的窗口改成客户端尺寸
 （本机曾 100x30→179x45），复现时留意这层"计划外 resize"。
 
-## brain spike（`brain/`）
+## houtou spike（`houtou/`）
 
 零第三方依赖，三模式：
 
@@ -141,7 +141,7 @@ Pending id 配对、标准错误码），ACP server 侧与 MCP client 侧共用�
 | 验证项 | Linux x86_64 | Windows x64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|
 | 构建（`--release=small`） | ✅ | ✅ | ✅ | ✅ |
-| 交互/功能实测 | ✅ TUI 全项；brain 三模式 | ◐ exe 启动不崩；acp-server 全通（wine） | — 无真机 | — 无真机 |
+| 交互/功能实测 | ✅ TUI 全项；houtou 三模式 | ◐ exe 启动不崩；acp-server 全通（wine） | — 无真机 | — 无真机 |
 | 网络 IO 实测 | ✅ | ◐ wine 无法验（见发现 4） | — | — |
 
 交叉编译全部从本 Linux host 单点产出（`zig build --release=small -Dtarget=...`）。
@@ -153,7 +153,7 @@ Pending id 配对、标准错误码），ACP server 侧与 MCP client 侧共用�
 | tui-spike（含完整 libvaxis） | 478,312 B | 724,480 B | 435,256 B | 395,207 B |
 | tui-spike + markdown（md4c+高亮） | 508,032 B | 867,840 B | 523,608 B | 476,818 B |
 | tui-spike + diff/行号/思考 | 522,000 B | 882,688 B | 540,920 B | 489,275 B |
-| brain-spike（HTTP+JSON+JSON-RPC） | 600,520 B | 884,736 B | 563,624 B | 554,977 B |
+| houtou-spike（HTTP+JSON+JSON-RPC） | 600,520 B | 884,736 B | 563,624 B | 554,977 B |
 
 diff/行号/思考增量（vs markdown 版）：Linux +14.0KB · Windows +14.8KB ·
 macOS arm64 +17.3KB · macOS x64 +12.5KB——四平台 0.48–0.88MB，NFR-1 方向
@@ -221,15 +221,15 @@ zig build test                              # 24/24（md4c 桥 + 高亮 + diff/g
 # 三平台交叉
 for t in x86_64-windows aarch64-macos x86_64-macos; do zig build --release=small -Dtarget=$t; done
 
-# brain（三模式）
-cd brain && zig build test                 # jsonrpc 9/9
-./zig-out/bin/brain-spike selftest         # SSE 流式 28 token
-./zig-out/bin/brain-spike acp-server       # stdin/stdout JSONL（ACP）
-./zig-out/bin/brain-spike mcp-demo         # MCP client initialize/tools/list
+# houtou（三模式）
+cd houtou && zig build test                 # jsonrpc 9/9
+./zig-out/bin/houtou-spike selftest         # SSE 流式 28 token
+./zig-out/bin/houtou-spike acp-server       # stdin/stdout JSONL（ACP）
+./zig-out/bin/houtou-spike mcp-demo         # MCP client initialize/tools/list
 ```
 
-诊断工具留档：`brain/src/sockdiag.zig`（纯 std.Io.net 的 Windows/wine AFD
-探针）、`brain/src/minrepro.zig`、`brain/src/findscalar_repro.zig`（排查 SSE
+诊断工具留档：`houtou/src/sockdiag.zig`（纯 std.Io.net 的 Windows/wine AFD
+探针）、`houtou/src/minrepro.zig`、`houtou/src/findscalar_repro.zig`（排查 SSE
 挂死时的逐层排除证据），均不进 build graph。
 
 ## 后续

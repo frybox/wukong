@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
     // 产物结构（2026-10 整理）：`zig build` 只装两个产物 —— wukong 与 houtou。
     //   src/wukong/  → wukong（含 exec/ 下 haomao 执行核心，编译进同一二进制）
     //   src/houtou/  → houtou（本地推理引擎）
-    // bench / brain-mock 是测试件，不随安装分发，按需 `zig build build-bench`
+    // bench / houtou-mock 是测试件，不随安装分发，按需 `zig build build-bench`
     // / `build-mock` 构建（tests/gate.sh 与 CI 负责在跑测试前构建）。
     // ---------------------------------------------------------------------
 
@@ -91,19 +91,19 @@ pub fn build(b: *std.Build) void {
     });
     b.step("build-bench", "构建 wukong-bench（测试件，不安装）").dependOn(&b.addInstallArtifact(bench, .{}).step);
 
-    // 本地脑 mock（阶段 3 FR-2 验证底座）：真协议形态的 OpenAI 兼容 SSE server。
+    // houtou mock（阶段 3 FR-2 验证底座）：真协议形态的 OpenAI 兼容 SSE server。
     // 测试件，不安装：`zig build build-mock` 构建；e2e / llama-server 托管验证用
-    // （测试内嵌时经 @import 直接 import mock_brain.zig，不依赖本产物）。
-    const mock_brain = b.addExecutable(.{
-        .name = "wukong-brain-mock",
+    // （测试内嵌时经 @import 直接 import mock_houtou.zig，不依赖本产物）。
+    const mock_houtou = b.addExecutable(.{
+        .name = "wukong-mock-houtou",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/wukong/mock_brain.zig"),
+            .root_source_file = b.path("src/wukong/mock_houtou.zig"),
             .target = target,
             .optimize = optimize,
             .strip = strip,
         }),
     });
-    b.step("build-mock", "构建 wukong-brain-mock（测试件，不安装）").dependOn(&b.addInstallArtifact(mock_brain, .{}).step);
+    b.step("build-mock", "构建 wukong-mock-houtou（测试件，不安装）").dependOn(&b.addInstallArtifact(mock_houtou, .{}).step);
 
     const run_bench = b.addRunArtifact(bench);
     run_bench.step.dependOn(b.getInstallStep());
@@ -121,7 +121,7 @@ pub fn build(b: *std.Build) void {
     // 独立子项目（架构设计 §14.2）：与 wukong 并列、wukong 不 import；
     // 本轮为 CPU 变体桩实现（src/houtou/main.zig），真引擎到时替换 main.zig。
     // 产物 zig-out/bin/houtou —— daemon 经符号链接 ~/.wukong/bin/houtou 启动
-    // （符号链接分发由 wukong 侧硬件判断/下载流程落地，见 daemon.zig resolveBrainServer）。
+    // （符号链接分发由 wukong 侧硬件判断/下载流程落地，见 daemon.zig resolveHoutouServer）。
     const houtou = b.addExecutable(.{
         .name = "houtou",
         .root_module = b.createModule(.{

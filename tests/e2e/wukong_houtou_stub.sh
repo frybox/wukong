@@ -2,9 +2,9 @@
 # wukong FR-2 猴头（houtou）推理引擎符号链接启动 e2e（架构设计 §14.3/§14.4/§14.8）：
 #   - 符号链接分发：WUKONG_HOME 隔离下建 bin/houtou → zig-out/bin/houtou 符号链接，
 #     `model serve --model <路径> --port <端口>`（无 --bin、无 env）由 daemon
-#     resolveBrainServer 自解析符号链接派生（argv：--host/--port/-m/-c）；
+#     resolveHoutouServer 自解析符号链接派生（argv：--host/--port/-m/-c）；
 #   - 握手：health 就绪；model status 可见运行/健康/模型路径；
-#   - 决策路径：任务 --brain=<地址> 经真实 HTTP+SSE 拿决策 JSON，finish 收尾；
+#   - 决策路径：任务 --houtou=<地址> 经真实 HTTP+SSE 拿决策 JSON，finish 收尾；
 #   - 回收：kill-server 回收 daemon 与猴头进程。
 # 前置：zig build 已产出 zig-out/bin/houtou（CPU 变体桩，零运行时 .so）。
 # 用法: bash wukong_houtou_stub.sh [wukong]
@@ -88,9 +88,9 @@ check "2b 流式含 data: 帧" "data: {" "$(cat "$WORK/stream.txt")"
 check "2c 流式含 [DONE] 收尾帧" "data: [DONE]" "$(cat "$WORK/stream.txt")"
 check "2d 决策 JSON 含 action.type=finish" "finish" "$(cat "$WORK/stream.txt")"
 
-echo "== 3. LLM 决策路径：任务 --brain 经猴头拿决策（finish 收尾）=="
-EV=$(spawn_and_wait flow --brain=http://127.0.0.1:$PORT/v1 --goal "$(printf 'echo alpha')")
-check "3a health 通过 → 本地脑已接入" "本地脑已接入" "$(cat "$WORK/ev_flow.txt")"
+echo "== 3. LLM 决策路径：任务 --houtou 经猴头拿决策（finish 收尾）=="
+EV=$(spawn_and_wait flow --houtou=http://127.0.0.1:$PORT/v1 --goal "$(printf 'echo alpha')")
+check "3a health 通过 → houtou已接入" "houtou已接入" "$(cat "$WORK/ev_flow.txt")"
 check "3b 以 instance_exit code=0 收尾" "instance_exit code=0" "$(tail -1 "$WORK/ev_flow.txt")"
 
 echo "== 4. 符号链接指向错误目标 → 仍经符号链接解析（更新即生效，daemon 零改动）=="

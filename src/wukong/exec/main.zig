@@ -98,7 +98,7 @@ fn serve(root: *const std.process.Init, emitter: *executor.Emitter) u8 {
 }
 
 /// stdin 行循环：takeDelimiter 按行阻塞交付（readSliceShort 是"填满或 EOF"
-/// 语义，会把整条输入推迟到驱动方关 stdin 才处理——见 brain spike 注释）。
+/// 语义，会把整条输入推迟到驱动方关 stdin 才处理——见 houtou spike 注释）。
 /// 缓冲容量 = 1 MiB + 1：恰好容纳最长合法行 + '\n'，超界由 StreamTooLong 报告（§2）。
 /// 空行忽略（§2），读错误按 EOF 收尾。
 fn loop(s: *Server) u8 {

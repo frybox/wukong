@@ -1,6 +1,6 @@
-// wukong 本地脑 —— 薄 OpenAI 兼容客户端（架构设计 §13.4，FR-2）
+// wukong houtou —— 薄 OpenAI 兼容客户端（架构设计 §13.4，FR-2）
 //
-// 与本地脑（llama-server 的 OpenAI 兼容端点，或本仓库 mock wukong-brain-mock）对话：
+// 与houtou（llama-server 的 OpenAI 兼容端点，或本仓库 mock wukong-mock-houtou）对话：
 //   health()          GET  {base}/health        → 200 即健康（llama-server 判定）
 //   chat()            POST {base}/v1/chat/completions (stream=true) SSE 逐帧消费，累积 content
 //   parseDecision()   把 LLM 回复的决策 JSON 文本解析为 LlmDecision{thinking, action}
@@ -11,7 +11,7 @@
 // SIGTERM 期间 → error.Interrupted（决策点早退）。不做 TLS/重定向/keep-alive：
 // 脑端点可为本地或远程主机，明文 HTTP（FR-9.2 判定；TLS 由用户负责，如 SSH tunnel）。
 //
-// 决策协议（与 mock_brain.zig 一致）：
+// 决策协议（与 mock_houtou.zig 一致）：
 //   user content  = JSON 状态 {"plan":[...],"step_idx":N,"last_code":X,"task":"<名>"}
 //   LLM content   = JSON {"thinking":"...","action":{"type":"finish"|"abort"|
 //                    "run_shell","cmd":...|"run_tool","name":...,"args_json":...}}
@@ -119,7 +119,7 @@ const HttpReader = struct {
     }
 };
 
-/// 本地脑客户端：host/port + 限时配置（解析自 base_url，如 http://127.0.0.1:8080/v1）。
+/// houtou客户端：host/port + 限时配置（解析自 base_url，如 http://127.0.0.1:8080/v1）。
 pub const Client = struct {
     io: Io,
     allocator: std.mem.Allocator,
@@ -371,11 +371,11 @@ pub fn parseDecision(a: std.mem.Allocator, content: []const u8) !LlmDecision {
 }
 
 // ============================================================
-// 测试（mock 服务端 = mock_brain.zig 的进程内 Server，真协议形态）
+// 测试（mock 服务端 = mock_houtou.zig 的进程内 Server，真协议形态）
 // ============================================================
 
 const testing = std.testing;
-const mock = @import("mock_brain.zig");
+const mock = @import("mock_houtou.zig");
 
 fn msTimeout(ms: i64) Io.Timeout {
     return .{ .duration = .{ .raw = Io.Duration.fromMilliseconds(ms), .clock = .awake } };
@@ -430,7 +430,7 @@ test "chat：SSE 累积 content + parseDecision 全链路（mock 镜像参考决
     var client = try testClient(a, url, 3000);
 
     // 用户消息 = 决策状态（plan 一步 shell + last_code=0）
-    const state = "{\"plan\":[{\"shell\":\"echo hi\"}],\"step_idx\":0,\"last_code\":0,\"task\":\"brain-test\"}";
+    const state = "{\"plan\":[{\"shell\":\"echo hi\"}],\"step_idx\":0,\"last_code\":0,\"task\":\"houtou-test\"}";
     const content = try client.chat(a, "qwen3-4b-instruct", &.{
         .{ .role = "system", .content = "决策协议" },
         .{ .role = "user", .content = state },

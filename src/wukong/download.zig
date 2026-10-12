@@ -10,7 +10,7 @@
 //   - 多源 fallback：按 sources 顺序逐个尝试，全部失败 → error.DownloadFailed。
 //   - 原子落盘：.part 校验通过后才 rename 成 <id>.gguf。
 //
-// 传输层：自包含受限 HTTP/1.1 GET 客户端（裸 socket + 限时读，镜像 brain.zig），
+// 传输层：自包含受限 HTTP/1.1 GET 客户端（裸 socket + 限时读，镜像 houtou.zig），
 // 仅支持明文 http://（FR-9.2：TLS 由用户负责，如 SSH tunnel）、单连接、Connection: close。
 // 不做重定向（下载 URL 应直接可下；重定向留待办）。
 //
@@ -372,7 +372,7 @@ fn deleteFile(path: []const u8) !void {
 }
 
 // ============================================================
-// 行缓冲 reader（镜像 brain.zig，去掉 chunked/keep-alive，仅 GET 流读）
+// 行缓冲 reader（镜像 houtou.zig，去掉 chunked/keep-alive，仅 GET 流读）
 // ============================================================
 
 const Reader = struct {

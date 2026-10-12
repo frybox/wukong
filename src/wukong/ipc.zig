@@ -35,10 +35,10 @@ pub const Request = union(enum) {
         parent_task_id: ?u64,
         /// MCP server 接入（FR-4.3）：bash -lc 执行的命令/路径，缺省 → 不接。
         mcp: ?[]const u8,
-        /// 本地脑 base_url（FR-2）：缺省 → 实例用参考决策；置值 → LLM 决策（HTTP+SSE）。
-        brain: ?[]const u8 = null,
-        /// 本地脑模型名（--brain-model 透传；缺省 → 实例默认模型）。
-        brain_model: ?[]const u8 = null,
+        /// houtou base_url（FR-2）：缺省 → 实例用参考决策；置值 → LLM 决策（HTTP+SSE）。
+        houtou: ?[]const u8 = null,
+        /// houtou模型名（--houtou-model 透传；缺省 → 实例默认模型）。
+        houtou_model: ?[]const u8 = null,
         /// 沙箱（FR-7 阶段 4）：--sandbox 模式（当前仅 "seccomp"），缺省 → 不装过滤器。
         sandbox: ?[]const u8 = null,
         /// 资源上限：RLIMIT_AS（MB）/ RLIMIT_CPU（秒），缺省 → 不设。
@@ -52,14 +52,14 @@ pub const Request = union(enum) {
     session_create: struct { id: u64, name: []const u8 },
     attach: struct { id: u64, session_id: u64, since: u64 },
     detach: struct { id: u64 },
-    /// 本地脑托管（FR-2）：spawn / 收养校验 / 动态端口学习（daemon 侧监管）。
-    /// bin 缺省 → wukong-brain-mock（兄弟可执行）；port 缺省 → 动态端口学习；
+    /// houtou托管（FR-2）：spawn / 收养校验 / 动态端口学习（daemon 侧监管）。
+    /// bin 缺省 → wukong-mock-houtou（兄弟可执行）；port 缺省 → 动态端口学习；
     /// crash_after 仅 mock 透传（崩溃重启验证）。
     /// model 非空 → 真实 llama-server 后端（FR-2 扩展）：模型路径 + n_ctx 上下文
     /// 长度（0 → daemon 缺省）；llama-server 为随包可执行（daemon 从 wukong 同目录
     /// 解析，bin 不接）、须显式固定端口（无 --port-file → 按固定端口健康探测）、
     /// crash_after 不适用（真实后端无崩溃注入概念）。
-    brain_serve: struct {
+    houtou_serve: struct {
         id: u64,
         bin: ?[]const u8 = null,
         port: ?u16 = null,
@@ -67,8 +67,8 @@ pub const Request = union(enum) {
         model: ?[]const u8 = null,
         n_ctx: u64 = 0,
     },
-    /// 本地脑状态查询（FR-2）：want_running / url / pid / healthy / restarts。
-    brain_status: struct { id: u64 },
+    /// houtou状态查询（FR-2）：want_running / url / pid / healthy / restarts。
+    houtou_status: struct { id: u64 },
     /// 模型目录查询（FR-2.2 分级配脑）：daemon 返回内置模型表。
     model_list: struct { id: u64 },
     /// 分级配脑推荐（FR-2.2）：daemon 探测硬件档位 → 推荐模型/量化。
@@ -116,8 +116,8 @@ pub const SessionSummary = struct {
     events: u64,
 };
 
-/// 本地脑托管应答（brain_serve_ok；pid：>0=daemon 派生、-1=收养外部、0=无）。
-pub const BrainServeOk = struct {
+/// houtou托管应答（houtou_serve_ok；pid：>0=daemon 派生、-1=收养外部、0=无）。
+pub const HoutouServeOk = struct {
     id: u64,
     /// 可达 base_url（动态端口未就绪 → "-"）。
     url: []const u8,
@@ -127,8 +127,8 @@ pub const BrainServeOk = struct {
     restarts: u64,
 };
 
-/// 本地脑状态（brain_status_ok；want_running：托管目标是否置位）。
-pub const BrainStatusOk = struct {
+/// houtou状态（houtou_status_ok；want_running：托管目标是否置位）。
+pub const HoutouStatusOk = struct {
     id: u64,
     want_running: bool,
     /// 可达 base_url（未托管/未就绪 → null）。
@@ -183,10 +183,10 @@ pub const Response = union(enum) {
     session_created: struct { id: u64, session_id: u64 },
     attach_ok: struct { id: u64, session_id: u64 },
     detach_ok: struct { id: u64, session_id: u64 },
-    /// 本地脑托管应答（FR-2）。
-    brain_serve_ok: BrainServeOk,
-    /// 本地脑状态应答（FR-2）。
-    brain_status_ok: BrainStatusOk,
+    /// houtou托管应答（FR-2）。
+    houtou_serve_ok: HoutouServeOk,
+    /// houtou状态应答（FR-2）。
+    houtou_status_ok: HoutouStatusOk,
     /// 模型目录应答（FR-2.2 分级配脑）。
     model_list_ok: struct { id: u64, models: []ModelSummary },
     /// 分级配脑推荐应答（FR-2.2）。
@@ -257,13 +257,13 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
             if (v != .string) return error.InvalidParams else v.string
         else
             null;
-        // brain 可选（FR-2 本地脑 base_url）：缺省/非法类型 → InvalidParams
-        const brain: ?[]const u8 = if (obj.get("brain")) |v|
+        // houtou 可选（FR-2 houtou base_url）：缺省/非法类型 → InvalidParams
+        const houtou: ?[]const u8 = if (obj.get("houtou")) |v|
             if (v != .string) return error.InvalidParams else v.string
         else
             null;
-        // brain_model 可选（模型名透传）：语义同 brain（缺省 → 实例默认模型）
-        const brain_model: ?[]const u8 = if (obj.get("brain_model")) |v|
+        // houtou_model 可选（模型名透传）：语义同 houtou（缺省 → 实例默认模型）
+        const houtou_model: ?[]const u8 = if (obj.get("houtou_model")) |v|
             if (v != .string) return error.InvalidParams else v.string
         else
             null;
@@ -282,7 +282,7 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
             if (v == .null) null else try intField(v, u64)
         else
             null;
-        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .goal = goal, .session_id = session_id, .parent_task_id = parent_task_id, .mcp = mcp, .brain = brain, .brain_model = brain_model, .sandbox = sandbox, .mem_limit_mb = mem_limit_mb, .cpu_limit_secs = cpu_limit_secs } };
+        return .{ .task_spawn = .{ .id = try reqId(obj), .name = try strField(obj, "name"), .cmd = cmd, .goal = goal, .session_id = session_id, .parent_task_id = parent_task_id, .mcp = mcp, .houtou = houtou, .houtou_model = houtou_model, .sandbox = sandbox, .mem_limit_mb = mem_limit_mb, .cpu_limit_secs = cpu_limit_secs } };
     }
     if (std.mem.eql(u8, type_name, "task_list")) {
         return .{ .task_list = .{ .id = try reqId(obj) } };
@@ -313,8 +313,8 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
     if (std.mem.eql(u8, type_name, "detach")) {
         return .{ .detach = .{ .id = try reqId(obj) } };
     }
-    if (std.mem.eql(u8, type_name, "brain_serve")) {
-        // bin 可选（缺省 → wukong-brain-mock 兄弟可执行）；显式 null 等同缺省
+    if (std.mem.eql(u8, type_name, "houtou_serve")) {
+        // bin 可选（缺省 → wukong-mock-houtou 兄弟可执行）；显式 null 等同缺省
         const bin: ?[]const u8 = if (obj.get("bin")) |v|
             if (v == .null) null else if (v != .string) return error.InvalidParams else v.string
         else
@@ -339,10 +339,10 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
             try intField(v, u64)
         else
             0;
-        return .{ .brain_serve = .{ .id = try reqId(obj), .bin = bin, .port = port, .crash_after = crash_after, .model = model, .n_ctx = n_ctx } };
+        return .{ .houtou_serve = .{ .id = try reqId(obj), .bin = bin, .port = port, .crash_after = crash_after, .model = model, .n_ctx = n_ctx } };
     }
-    if (std.mem.eql(u8, type_name, "brain_status")) {
-        return .{ .brain_status = .{ .id = try reqId(obj) } };
+    if (std.mem.eql(u8, type_name, "houtou_status")) {
+        return .{ .houtou_status = .{ .id = try reqId(obj) } };
     }
     if (std.mem.eql(u8, type_name, "model_list")) {
         return .{ .model_list = .{ .id = try reqId(obj) } };
@@ -523,8 +523,8 @@ pub fn parseResponse(a: std.mem.Allocator, line: []const u8) Error!Response {
             .session_id = try intField(obj.get("session_id") orelse return error.InvalidParams, u64),
         } };
     }
-    if (std.mem.eql(u8, type_name, "brain_serve_ok")) {
-        return .{ .brain_serve_ok = .{
+    if (std.mem.eql(u8, type_name, "houtou_serve_ok")) {
+        return .{ .houtou_serve_ok = .{
             .id = try reqId(obj),
             .url = try strField(obj, "url"),
             .pid = try pidField(obj),
@@ -532,8 +532,8 @@ pub fn parseResponse(a: std.mem.Allocator, line: []const u8) Error!Response {
             .restarts = try intField(obj.get("restarts") orelse return error.InvalidParams, u64),
         } };
     }
-    if (std.mem.eql(u8, type_name, "brain_status_ok")) {
-        return .{ .brain_status_ok = .{
+    if (std.mem.eql(u8, type_name, "houtou_status_ok")) {
+        return .{ .houtou_status_ok = .{
             .id = try reqId(obj),
             .want_running = try boolField(obj, "want_running"),
             // url 可选（未托管/未就绪 → null）；显式 null 等同缺省
@@ -625,7 +625,7 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         }, SO),
         .info => |i| std.json.Stringify.valueAlloc(a, .{ .type = "info", .id = i.id }, SO),
         .kill_server => |k| std.json.Stringify.valueAlloc(a, .{ .type = "kill_server", .id = k.id }, SO),
-        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = t.session_id, .parent_task_id = t.parent_task_id, .mcp = t.mcp, .brain = t.brain, .brain_model = t.brain_model, .sandbox = t.sandbox, .mem_limit_mb = t.mem_limit_mb, .cpu_limit_secs = t.cpu_limit_secs }, SO),
+        .task_spawn => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_spawn", .id = t.id, .name = t.name, .cmd = t.cmd, .goal = t.goal, .session_id = t.session_id, .parent_task_id = t.parent_task_id, .mcp = t.mcp, .houtou = t.houtou, .houtou_model = t.houtou_model, .sandbox = t.sandbox, .mem_limit_mb = t.mem_limit_mb, .cpu_limit_secs = t.cpu_limit_secs }, SO),
         .task_list => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_list", .id = t.id }, SO),
         .task_events => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_events", .id = t.id, .task_id = t.task_id, .since = t.since }, SO),
         .task_kill => |t| std.json.Stringify.valueAlloc(a, .{ .type = "task_kill", .id = t.id, .task_id = t.task_id }, SO),
@@ -633,8 +633,8 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         .session_create => |s| std.json.Stringify.valueAlloc(a, .{ .type = "session_create", .id = s.id, .name = s.name }, SO),
         .attach => |t| std.json.Stringify.valueAlloc(a, .{ .type = "attach", .id = t.id, .session_id = t.session_id, .since = t.since }, SO),
         .detach => |d| std.json.Stringify.valueAlloc(a, .{ .type = "detach", .id = d.id }, SO),
-        .brain_serve => |b| std.json.Stringify.valueAlloc(a, .{ .type = "brain_serve", .id = b.id, .bin = b.bin, .port = b.port, .crash_after = b.crash_after, .model = b.model, .n_ctx = b.n_ctx }, SO),
-        .brain_status => |s| std.json.Stringify.valueAlloc(a, .{ .type = "brain_status", .id = s.id }, SO),
+        .houtou_serve => |b| std.json.Stringify.valueAlloc(a, .{ .type = "houtou_serve", .id = b.id, .bin = b.bin, .port = b.port, .crash_after = b.crash_after, .model = b.model, .n_ctx = b.n_ctx }, SO),
+        .houtou_status => |s| std.json.Stringify.valueAlloc(a, .{ .type = "houtou_status", .id = s.id }, SO),
         .model_list => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_list", .id = m.id }, SO),
         .model_recommend => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_recommend", .id = m.id }, SO),
     };
@@ -664,8 +664,8 @@ pub fn responseLine(a: std.mem.Allocator, resp: Response) ![]u8 {
         .session_created => |s| std.json.Stringify.valueAlloc(a, .{ .type = "session_created", .id = s.id, .session_id = s.session_id }, SO),
         .attach_ok => |s| std.json.Stringify.valueAlloc(a, .{ .type = "attach_ok", .id = s.id, .session_id = s.session_id }, SO),
         .detach_ok => |s| std.json.Stringify.valueAlloc(a, .{ .type = "detach_ok", .id = s.id, .session_id = s.session_id }, SO),
-        .brain_serve_ok => |b| std.json.Stringify.valueAlloc(a, .{ .type = "brain_serve_ok", .id = b.id, .url = b.url, .pid = b.pid, .healthy = b.healthy, .restarts = b.restarts }, SO),
-        .brain_status_ok => |b| std.json.Stringify.valueAlloc(a, .{ .type = "brain_status_ok", .id = b.id, .want_running = b.want_running, .url = b.url, .pid = b.pid, .healthy = b.healthy, .restarts = b.restarts, .model = b.model }, SO),
+        .houtou_serve_ok => |b| std.json.Stringify.valueAlloc(a, .{ .type = "houtou_serve_ok", .id = b.id, .url = b.url, .pid = b.pid, .healthy = b.healthy, .restarts = b.restarts }, SO),
+        .houtou_status_ok => |b| std.json.Stringify.valueAlloc(a, .{ .type = "houtou_status_ok", .id = b.id, .want_running = b.want_running, .url = b.url, .pid = b.pid, .healthy = b.healthy, .restarts = b.restarts, .model = b.model }, SO),
         .model_list_ok => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_list_ok", .id = m.id, .models = m.models }, SO),
         .model_recommend_ok => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_recommend_ok", .id = m.id, .tier = m.tier, .tier_display = m.tier_display, .ram_mb = m.ram_mb, .vram_mb = m.vram_mb, .model = m.model, .quant = m.quant, .size_mb = m.size_mb, .reason = m.reason }, SO),
         .replay_done => |s| std.json.Stringify.valueAlloc(a, .{ .type = "replay_done", .id = s.id, .session_id = s.session_id }, SO),
@@ -808,17 +808,17 @@ test "parseRequest：task_spawn/list/events/kill + 缺字段报错" {
     try testing.expectEqualStrings("mock_mcp.sh", s5.task_spawn.mcp.?);
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"mcp\":42}"));
 
-    // brain 可选（FR-2 本地脑）：缺省 → null；置值/缺 model → null/回环
-    try testing.expect(s.task_spawn.brain == null);
-    try testing.expect(s.task_spawn.brain_model == null);
-    const s6 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":12,\"name\":\"demo\",\"brain\":\"http://127.0.0.1:8080/v1\",\"brain_model\":\"qwen3-4b-instruct\"}");
-    try testing.expectEqualStrings("http://127.0.0.1:8080/v1", s6.task_spawn.brain.?);
-    try testing.expectEqualStrings("qwen3-4b-instruct", s6.task_spawn.brain_model.?);
-    const s7 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":13,\"name\":\"demo\",\"brain\":\"http://127.0.0.1:9000\"}");
-    try testing.expectEqualStrings("http://127.0.0.1:9000", s7.task_spawn.brain.?);
-    try testing.expect(s7.task_spawn.brain_model == null); // model 缺省 → null
-    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"brain\":42}"));
-    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"brain_model\":42}"));
+    // houtou 可选（FR-2 houtou）：缺省 → null；置值/缺 model → null/回环
+    try testing.expect(s.task_spawn.houtou == null);
+    try testing.expect(s.task_spawn.houtou_model == null);
+    const s6 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":12,\"name\":\"demo\",\"houtou\":\"http://127.0.0.1:8080/v1\",\"houtou_model\":\"qwen3-4b-instruct\"}");
+    try testing.expectEqualStrings("http://127.0.0.1:8080/v1", s6.task_spawn.houtou.?);
+    try testing.expectEqualStrings("qwen3-4b-instruct", s6.task_spawn.houtou_model.?);
+    const s7 = try parseRequest(a, "{\"type\":\"task_spawn\",\"id\":13,\"name\":\"demo\",\"houtou\":\"http://127.0.0.1:9000\"}");
+    try testing.expectEqualStrings("http://127.0.0.1:9000", s7.task_spawn.houtou.?);
+    try testing.expect(s7.task_spawn.houtou_model == null); // model 缺省 → null
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"houtou\":42}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"task_spawn\",\"id\":3,\"name\":\"demo\",\"houtou_model\":42}"));
 
     // sandbox/mem_limit_mb/cpu_limit_secs 可选（FR-7 沙箱 + 资源上限）：缺省 → null
     try testing.expect(s.task_spawn.sandbox == null);
@@ -866,7 +866,7 @@ test "requestLine/parseRequest 往返（task_*）" {
         .{ .task_spawn = .{ .id = 1, .name = "demo", .cmd = null, .goal = null, .session_id = null, .parent_task_id = null, .mcp = null } },
         .{ .task_spawn = .{ .id = 2, .name = "demo", .cmd = "echo hi", .goal = null, .session_id = 5, .parent_task_id = 9, .mcp = "mock_mcp.sh" } },
         .{ .task_spawn = .{ .id = 10, .name = "multi", .cmd = null, .goal = "echo one\necho two", .session_id = null, .parent_task_id = null, .mcp = null } },
-        .{ .task_spawn = .{ .id = 11, .name = "brain", .cmd = null, .goal = null, .session_id = null, .parent_task_id = null, .mcp = null, .brain = "http://127.0.0.1:8080/v1", .brain_model = "qwen3-4b-instruct" } },
+        .{ .task_spawn = .{ .id = 11, .name = "houtou", .cmd = null, .goal = null, .session_id = null, .parent_task_id = null, .mcp = null, .houtou = "http://127.0.0.1:8080/v1", .houtou_model = "qwen3-4b-instruct" } },
         .{ .task_spawn = .{ .id = 12, .name = "sbox", .cmd = null, .goal = null, .session_id = null, .parent_task_id = null, .mcp = null, .sandbox = "seccomp", .mem_limit_mb = 256, .cpu_limit_secs = 5 } },
         .{ .task_list = .{ .id = 3 } },
         .{ .task_events = .{ .id = 4, .task_id = 9, .since = 4 } },
@@ -875,9 +875,9 @@ test "requestLine/parseRequest 往返（task_*）" {
         .{ .session_create = .{ .id = 7, .name = "dev" } },
         .{ .attach = .{ .id = 8, .session_id = 5, .since = 0 } },
         .{ .detach = .{ .id = 9 } },
-        .{ .brain_serve = .{ .id = 12 } },
-        .{ .brain_serve = .{ .id = 13, .bin = "/tmp/brain", .port = 8080, .crash_after = 5 } },
-        .{ .brain_status = .{ .id = 14 } },
+        .{ .houtou_serve = .{ .id = 12 } },
+        .{ .houtou_serve = .{ .id = 13, .bin = "/tmp/houtou", .port = 8080, .crash_after = 5 } },
+        .{ .houtou_status = .{ .id = 14 } },
         .{ .model_list = .{ .id = 15 } },
         .{ .model_recommend = .{ .id = 16 } },
     };
@@ -922,52 +922,52 @@ test "parseRequest：session_list/create/attach/detach + task_spawn session_id" 
     try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"session_create\",\"id\":2}"));
 }
 
-test "parseRequest：brain_serve/brain_status" {
+test "parseRequest：houtou_serve/houtou_status" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     // bin/port/crash_after 全部缺省 → null（动态端口 + 默认 mock 二进制）
-    const s = try parseRequest(a, "{\"type\":\"brain_serve\",\"id\":1}");
-    try testing.expect(s == .brain_serve);
-    try testing.expectEqual(@as(u64, 1), s.brain_serve.id);
-    try testing.expect(s.brain_serve.bin == null);
-    try testing.expect(s.brain_serve.port == null);
-    try testing.expect(s.brain_serve.crash_after == null);
+    const s = try parseRequest(a, "{\"type\":\"houtou_serve\",\"id\":1}");
+    try testing.expect(s == .houtou_serve);
+    try testing.expectEqual(@as(u64, 1), s.houtou_serve.id);
+    try testing.expect(s.houtou_serve.bin == null);
+    try testing.expect(s.houtou_serve.port == null);
+    try testing.expect(s.houtou_serve.crash_after == null);
 
     // 显式置值
-    const s2 = try parseRequest(a, "{\"type\":\"brain_serve\",\"id\":2,\"bin\":\"/tmp/b\",\"port\":8080,\"crash_after\":5}");
-    try testing.expectEqualStrings("/tmp/b", s2.brain_serve.bin.?);
-    try testing.expectEqual(@as(?u16, 8080), s2.brain_serve.port);
-    try testing.expectEqual(@as(?u64, 5), s2.brain_serve.crash_after);
+    const s2 = try parseRequest(a, "{\"type\":\"houtou_serve\",\"id\":2,\"bin\":\"/tmp/b\",\"port\":8080,\"crash_after\":5}");
+    try testing.expectEqualStrings("/tmp/b", s2.houtou_serve.bin.?);
+    try testing.expectEqual(@as(?u16, 8080), s2.houtou_serve.port);
+    try testing.expectEqual(@as(?u64, 5), s2.houtou_serve.crash_after);
 
     // 显式 null 等同缺省
-    const s3 = try parseRequest(a, "{\"type\":\"brain_serve\",\"id\":3,\"bin\":null,\"port\":null,\"crash_after\":null}");
-    try testing.expect(s3.brain_serve.bin == null);
-    try testing.expect(s3.brain_serve.port == null);
-    try testing.expect(s3.brain_serve.crash_after == null);
+    const s3 = try parseRequest(a, "{\"type\":\"houtou_serve\",\"id\":3,\"bin\":null,\"port\":null,\"crash_after\":null}");
+    try testing.expect(s3.houtou_serve.bin == null);
+    try testing.expect(s3.houtou_serve.port == null);
+    try testing.expect(s3.houtou_serve.crash_after == null);
 
     // 真实 llama-server 后端（FR-2 扩展）：model 非空即真实（随包解析，不接
     // bin），n_ctx/port 透传
-    const s4 = try parseRequest(a, "{\"type\":\"brain_serve\",\"id\":4,\"port\":18100,\"model\":\"/m/tiny.gguf\",\"n_ctx\":2048}");
-    try testing.expect(s4.brain_serve.bin == null);
-    try testing.expectEqualStrings("/m/tiny.gguf", s4.brain_serve.model.?);
-    try testing.expectEqual(@as(u64, 2048), s4.brain_serve.n_ctx);
-    try testing.expectEqual(@as(?u16, 18100), s4.brain_serve.port);
+    const s4 = try parseRequest(a, "{\"type\":\"houtou_serve\",\"id\":4,\"port\":18100,\"model\":\"/m/tiny.gguf\",\"n_ctx\":2048}");
+    try testing.expect(s4.houtou_serve.bin == null);
+    try testing.expectEqualStrings("/m/tiny.gguf", s4.houtou_serve.model.?);
+    try testing.expectEqual(@as(u64, 2048), s4.houtou_serve.n_ctx);
+    try testing.expectEqual(@as(?u16, 18100), s4.houtou_serve.port);
 
     // 缺省：model=null / n_ctx=0
-    try testing.expect(s3.brain_serve.model == null);
-    try testing.expectEqual(@as(u64, 0), s3.brain_serve.n_ctx);
+    try testing.expect(s3.houtou_serve.model == null);
+    try testing.expectEqual(@as(u64, 0), s3.houtou_serve.n_ctx);
 
     // 类型错误 → InvalidParams
-    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"brain_serve\",\"id\":3,\"bin\":42}"));
-    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"brain_serve\",\"id\":3,\"port\":-1}"));
-    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"brain_serve\",\"id\":3,\"n_ctx\":-1}"));
-    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"brain_serve\",\"id\":3,\"model\":42}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"houtou_serve\",\"id\":3,\"bin\":42}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"houtou_serve\",\"id\":3,\"port\":-1}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"houtou_serve\",\"id\":3,\"n_ctx\":-1}"));
+    try testing.expectError(error.InvalidParams, parseRequest(a, "{\"type\":\"houtou_serve\",\"id\":3,\"model\":42}"));
 
-    const st = try parseRequest(a, "{\"type\":\"brain_status\",\"id\":4}");
-    try testing.expect(st == .brain_status);
-    try testing.expectEqual(@as(u64, 4), st.brain_status.id);
+    const st = try parseRequest(a, "{\"type\":\"houtou_status\",\"id\":4}");
+    try testing.expect(st == .houtou_status);
+    try testing.expectEqual(@as(u64, 4), st.houtou_status.id);
 }
 
 test "parseRequest：model_list/model_recommend" {
@@ -984,37 +984,37 @@ test "parseRequest：model_list/model_recommend" {
     try testing.expectEqual(@as(u64, 2), mr.model_recommend.id);
 }
 
-test "parseResponse：brain_serve_ok/brain_status_ok" {
+test "parseResponse：houtou_serve_ok/houtou_status_ok" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const s = try parseResponse(a, "{\"type\":\"brain_serve_ok\",\"id\":1,\"url\":\"http://127.0.0.1:8080/v1\",\"pid\":42,\"healthy\":true,\"restarts\":2}");
-    try testing.expect(s == .brain_serve_ok);
-    try testing.expectEqual(@as(u64, 1), s.brain_serve_ok.id);
-    try testing.expectEqualStrings("http://127.0.0.1:8080/v1", s.brain_serve_ok.url);
-    try testing.expectEqual(@as(i64, 42), s.brain_serve_ok.pid);
-    try testing.expect(s.brain_serve_ok.healthy);
-    try testing.expectEqual(@as(u64, 2), s.brain_serve_ok.restarts);
+    const s = try parseResponse(a, "{\"type\":\"houtou_serve_ok\",\"id\":1,\"url\":\"http://127.0.0.1:8080/v1\",\"pid\":42,\"healthy\":true,\"restarts\":2}");
+    try testing.expect(s == .houtou_serve_ok);
+    try testing.expectEqual(@as(u64, 1), s.houtou_serve_ok.id);
+    try testing.expectEqualStrings("http://127.0.0.1:8080/v1", s.houtou_serve_ok.url);
+    try testing.expectEqual(@as(i64, 42), s.houtou_serve_ok.pid);
+    try testing.expect(s.houtou_serve_ok.healthy);
+    try testing.expectEqual(@as(u64, 2), s.houtou_serve_ok.restarts);
 
     // url 缺省 → null（未托管/动态端口未就绪）；pid=-1 收养哨兵
-    const st = try parseResponse(a, "{\"type\":\"brain_status_ok\",\"id\":2,\"want_running\":false,\"pid\":-1,\"healthy\":false,\"restarts\":0}");
-    try testing.expect(st == .brain_status_ok);
-    try testing.expect(!st.brain_status_ok.want_running);
-    try testing.expect(st.brain_status_ok.url == null);
-    try testing.expectEqual(@as(i64, -1), st.brain_status_ok.pid);
-    try testing.expect(st.brain_status_ok.model == null); // mock 无模型
+    const st = try parseResponse(a, "{\"type\":\"houtou_status_ok\",\"id\":2,\"want_running\":false,\"pid\":-1,\"healthy\":false,\"restarts\":0}");
+    try testing.expect(st == .houtou_status_ok);
+    try testing.expect(!st.houtou_status_ok.want_running);
+    try testing.expect(st.houtou_status_ok.url == null);
+    try testing.expectEqual(@as(i64, -1), st.houtou_status_ok.pid);
+    try testing.expect(st.houtou_status_ok.model == null); // mock 无模型
 
     // 真实后端：model 携带 GGUF 路径
-    const st2 = try parseResponse(a, "{\"type\":\"brain_status_ok\",\"id\":3,\"want_running\":true,\"url\":\"http://127.0.0.1:18100/v1\",\"pid\":7,\"healthy\":true,\"restarts\":0,\"model\":\"/m/tiny.gguf\"}");
-    try testing.expect(st2.brain_status_ok.want_running);
-    try testing.expectEqualStrings("/m/tiny.gguf", st2.brain_status_ok.model.?);
-    try testing.expectEqualStrings("http://127.0.0.1:18100/v1", st2.brain_status_ok.url.?);
+    const st2 = try parseResponse(a, "{\"type\":\"houtou_status_ok\",\"id\":3,\"want_running\":true,\"url\":\"http://127.0.0.1:18100/v1\",\"pid\":7,\"healthy\":true,\"restarts\":0,\"model\":\"/m/tiny.gguf\"}");
+    try testing.expect(st2.houtou_status_ok.want_running);
+    try testing.expectEqualStrings("/m/tiny.gguf", st2.houtou_status_ok.model.?);
+    try testing.expectEqualStrings("http://127.0.0.1:18100/v1", st2.houtou_status_ok.url.?);
 
     // 缺失必需字段 → InvalidParams
-    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"brain_serve_ok\",\"id\":1,\"url\":\"x\",\"pid\":1,\"healthy\":true}"));
-    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"brain_status_ok\",\"id\":2,\"want_running\":false,\"pid\":0,\"healthy\":false}"));
-    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"brain_status_ok\",\"id\":2,\"want_running\":false,\"pid\":0,\"healthy\":false,\"model\":42}"));
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"houtou_serve_ok\",\"id\":1,\"url\":\"x\",\"pid\":1,\"healthy\":true}"));
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"houtou_status_ok\",\"id\":2,\"want_running\":false,\"pid\":0,\"healthy\":false}"));
+    try testing.expectError(error.InvalidParams, parseResponse(a, "{\"type\":\"houtou_status_ok\",\"id\":2,\"want_running\":false,\"pid\":0,\"healthy\":false,\"model\":42}"));
 }
 
 test "parseResponse：model_list_ok/model_recommend_ok" {
@@ -1104,8 +1104,8 @@ test "responseLine/parseResponse 往返（session/attach）" {
         .{ .session_created = .{ .id = 2, .session_id = 3 } },
         .{ .attach_ok = .{ .id = 3, .session_id = 5 } },
         .{ .detach_ok = .{ .id = 4, .session_id = 5 } },
-        .{ .brain_serve_ok = .{ .id = 6, .url = "http://127.0.0.1:8080/v1", .pid = 42, .healthy = true, .restarts = 1 } },
-        .{ .brain_status_ok = .{ .id = 7, .want_running = true, .url = null, .pid = 0, .healthy = false, .restarts = 0 } },
+        .{ .houtou_serve_ok = .{ .id = 6, .url = "http://127.0.0.1:8080/v1", .pid = 42, .healthy = true, .restarts = 1 } },
+        .{ .houtou_status_ok = .{ .id = 7, .want_running = true, .url = null, .pid = 0, .healthy = false, .restarts = 0 } },
         .{ .model_list_ok = .{ .id = 8, .models = &models } },
         .{ .model_recommend_ok = .{ .id = 9, .tier = "std", .tier_display = "标准", .ram_mb = 12288, .vram_mb = 0, .model = "qwen3-4b-instruct", .quant = "Q4_K_M", .size_mb = 2500, .reason = "内存 8–16GB（CPU 推理）：标准档" } },
         .{ .replay_done = .{ .id = 5, .session_id = 5 } },

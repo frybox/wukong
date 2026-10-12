@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # wukong 提交门（gating 启动门）：全量回归入口。
-# 顺序执行：build → 单元测试 → 全部 e2e（lifecycle/nested/agent_loop/tools_mcp/brain/
-# real_brain/haomao pty/tui/i18n/sandbox/ledger/fd）→ crash 注入 → bench。任一环节失败 → 门红（exit 1），并打印
+# 顺序执行：build → 单元测试 → 全部 e2e（lifecycle/nested/agent_loop/tools_mcp/houtou/
+# houtou_real/haomao pty/tui/i18n/sandbox/ledger/fd）→ crash 注入 → bench。任一环节失败 → 门红（exit 1），并打印
 # 失败清单。
 # 用法: bash tests/gate.sh [wukong 路径] [mock 路径]
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 ZIG="${ZIG:-/home/jzjian/software/zig-x86_64-linux-0.16.0/zig}"
 W="${1:-$REPO/zig-out/bin/wukong}"
-MOCK="${2:-$REPO/zig-out/bin/wukong-brain-mock}"
+MOCK="${2:-$REPO/zig-out/bin/wukong-mock-houtou}"
 
 RED='\033[31m'; GREEN='\033[32m'; NC='\033[0m'
 pass() { echo -e "  ${GREEN}ok${NC}    $1"; }
@@ -36,8 +36,8 @@ if (cd "$REPO" && "$ZIG" build) > "$REPO/.zig-gate-build.log" 2>&1; then
 else
   bad "zig build（详见 .zig-gate-build.log）"
 fi
-# bench / brain-mock 是测试件，不随 `zig build` 安装（2026-10 整理）：
-# 显式构建，供下方 e2e brain/download 与 bench 套件使用。
+# bench / houtou-mock 是测试件，不随 `zig build` 安装（2026-10 整理）：
+# 显式构建，供下方 e2e houtou/download 与 bench 套件使用。
 if (cd "$REPO" && "$ZIG" build build-mock) >> "$REPO/.zig-gate-build.log" 2>&1; then
   ok "zig build build-mock"
 else
@@ -55,8 +55,8 @@ run_suite "e2e lifecycle"    bash "$REPO/tests/e2e/wukong_lifecycle.sh" "$W"
 run_suite "e2e nested"       bash "$REPO/tests/e2e/wukong_nested.sh" "$W"
 run_suite "e2e agent_loop"   bash "$REPO/tests/e2e/wukong_agent_loop.sh" "$W"
 run_suite "e2e tools_mcp"    bash "$REPO/tests/e2e/wukong_tools_mcp.sh" "$W"
-run_suite "e2e brain (FR-2)" bash "$REPO/tests/e2e/wukong_brain.sh" "$W" "$MOCK"
-run_suite "e2e real_brain (FR-2)" bash "$REPO/tests/e2e/wukong_real_brain.sh" "$W"
+run_suite "e2e houtou (FR-2)" bash "$REPO/tests/e2e/wukong_houtou.sh" "$W" "$MOCK"
+run_suite "e2e houtou_real (FR-2)" bash "$REPO/tests/e2e/wukong_houtou_real.sh" "$W"
 run_suite "e2e download (FR-2.1)" bash "$REPO/tests/e2e/wukong_download.sh" "$W" "$MOCK"
 run_suite "e2e haomao pty"   bash "$REPO/tests/e2e/haomao_pty.sh"
 run_suite "e2e tui (FR-3)"   bash "$REPO/tests/e2e/wukong_tui.sh" "$W"
