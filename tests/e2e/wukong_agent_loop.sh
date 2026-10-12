@@ -2,7 +2,7 @@
 # wukong M2.5 ⑩ 真实 agent loop e2e：任务目标（--goal 换行步骤 / --cmd 单步）
 # → 实例内逐步骤执行（thinking → tool_call → 真实执行 → output）→ 参考决策
 # （agent_loop.decide：成功续步 / 失败中止 / 步骤耗尽完成）。
-# 覆盖工作计划 line 106（任务拓扑落地）子项"实例内跑 agent loop"：
+# 覆盖工作计划 阶段 2.5（任务拓扑落地）子项"实例内跑 agent loop"：
 #   - 多步 plan 成功：每步一个真实 run_shell 工具调用，事件流逐步骤体现，instance_exit 0；
 #   - 任一步失败 → 中止：后续步骤不执行，instance_exit 携带失败码；
 #   - --cmd 单步回归（与 M2.5 ③ 行为一致）；

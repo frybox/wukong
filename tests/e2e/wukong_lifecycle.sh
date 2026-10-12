@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # wukong M2.5 line 102 daemon 生命周期 e2e：client-first 拉起 + 运行目录
 # 属性（0700/属本 uid/文件） + XDG 优先与 /tmp 回退 + exit-empty 自动回收。
-# 覆盖工作计划 line 102（daemon 生命周期）子项：
+# 覆盖工作计划 阶段 2.5（daemon 生命周期）子项：
 #   - exit-empty：client 断开且无任务 → 2s 宽限后 daemon 自行退出；
 #   - 运行目录：冷启动时 client 先 ensureRuntimeDir（0700、属本 uid），
 #     socket 与锁文件落位于目录内；

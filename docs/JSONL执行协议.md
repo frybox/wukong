@@ -1,7 +1,7 @@
 # JSONL 执行协议规范（haomao 内部执行组件驱动契约）
 
 > 配套文档：产品方向（第 6 节、6.8）、需求（FR-4.2 / FR-5 / FR-8）、架构设计、数据飞轮数据契约
-> 文档状态：v11 — 2026-09-11 移除 zig/ 目录层级：Zig 工程扁平化到仓库根（build.zig / src/ / c-src/ / haomao_blackbox.sh 上移一层），CI/测试/文档路径同步；单语言单工程后不再需要双目录对称结构（见产品方向 6.9）。v0（M1 实装目标）— 2026-08-23 立，同日追记：**wukong 侧的参考驱动方自 M2.5 起是 daemon fork 的 agent 实例子进程**（每任务一个；实例 spawn haomao 托管工具/命令任务，dogfooding 常态化——产品方向 6.4/6.5、架构设计第 13 节）；haomao（JSONL 壳）与 wukong（agent 实例驱动路径）共享本规范与由其派生的黑盒用例。**2026-09-02 定位修订（产品方向 6.8）：haomao 是 wukong 的内部执行组件（非独立产品），本协议性质改注为内部契约——无对外兼容承诺；版本握手 / lockstep / N/N-1 兼容窗口等工程纪律保留（成本为零），演进纪律自本版生效。**
+> 文档状态：v11 — 2026-09-11 移除 zig/ 目录层级：Zig 工程扁平化到仓库根（build.zig / src/ / c-src/ / haomao_blackbox.sh 上移一层；`haomao_blackbox.sh` = 仓库根**测试脚本**，非产品可执行程序），CI/测试/文档路径同步；单语言单工程后不再需要双目录对称结构（见产品方向 6.9）。v0（M1 实装目标）— 2026-08-23 立，同日追记：**wukong 侧的参考驱动方自 M2.5 起是 daemon fork 的 agent 实例子进程**（每任务一个；实例 spawn haomao 托管工具/命令任务，dogfooding 常态化——产品方向 6.4/6.5、架构设计第 13 节）；haomao（JSONL 壳）与 wukong（agent 实例驱动路径）共享本规范与由其派生的黑盒用例。**2026-09-02 定位修订（产品方向 6.8）：haomao 是 wukong 的内部执行组件（非独立产品），本协议性质改注为内部契约——无对外兼容承诺；版本握手 / lockstep / N/N-1 兼容窗口等工程纪律保留（成本为零），演进纪律自本版生效。**
 > 状态：**草案，随 M1 实装校订**。M1 期间版本号冻结前允许非 additive 修订（外部无依赖者）；若将来升格为公共契约（出现真实外部采用者）转 additive-only。
 
 ## 1. 定位
@@ -11,6 +11,12 @@ haomao（内部执行组件）的驱动协议：驱动方（wukong 的 agent 实
 - 无 shell：协议只接受 `argv` 数组，从不隐式调用 shell。需要管道 / 通配时由驱动方显式传 `["bash","-lc","a | b"]`（bash 是管辖下的普通程序，不是执行通道）。
 - 结构化优先：死因、击杀原因、耗时都是机器可判读的字段，不靠解析文本。
 - 一实例一任务树：一个 haomao 实例同一时刻至多一个活动任务（见 §7）；规模化 = 多实例，不是单实例多路复用。
+
+**口径限定（2026-10-11 补注，对齐项目目标要求 2/3/5/6）：**
+
+- **本协议是 wukong 内部执行角色（haomao）与驱动方之间的驱动契约**，不是两个可执行程序之间的对外协议。执行角色由**同一个 `wukong` 二进制**以 `--internal-haomao` 复入承担（分派点 `src/wukong/main.zig:232`；进程路径取 `platform.siblingExePath("wukong")`，见 `src/wukong/haomao_driver.zig:78`；`src/wukong/instance.zig:144` 注记「自身即 haomao 宿主」），**不是独立可执行程序**——整个产品只有 `wukong` 与 `houtou` 两个可执行程序（`build.zig` 只 install 二者，另装 `models.toml`；`bench` / `mock_brain` 为开发/测试产物，不安装）。
+- **默认驱动方 = daemon fork 的 agent 实例子进程**（每任务一个），不是客户端进程、也不是 daemon 本身；client 经 daemon 与 agent 实例交互，agent 实例在实例内跑 agent loop 并**直连 `houtou`**（不经 daemon）。
+- **生命周期限定（防与「client 退出」误读）**：本协议的 `driver_gone` / 驱动方消失语义只适用于「驱动方 = agent 实例（或测试脚本）」这一层。**client 的退出 / detach 不属于驱动方消失**——client 正常退出由 daemon 关闭对应 agent 实例；client detach 或异常退出时 agent 实例继续执行、可再次 attach（见 `架构设计.md` 生命周期节）。
 
 ## 2. 传输与帧
 
@@ -149,6 +155,7 @@ haomao（内部执行组件）的驱动协议：驱动方（wukong 的 agent 实
 ### 8.4 驱动方消失与无 orphan 保证
 
 - 活动任务期间 stdin EOF，或 haomao 自身收到 SIGTERM/SIGINT：haomao 立即对活动树升级击杀（TERM→grace→KILL），尽力发出最终 `exited(kill_reason:"driver_gone")` 后退出。**驱动方死不能留下活树**——这是 NFR-3「无无限 orphan」的机制化。
+- **适用层限定**：本节语义以「驱动方 = agent 实例（或测试脚本）」为前提。**client 正常退出不算驱动方消失**（由 daemon 关闭对应 agent 实例）；**client detach / 异常退出也不算**——此时 agent 实例继续执行、可再次 attach，驱动方（agent 实例）仍在（见 `架构设计.md` 生命周期节）。
 - 空闲时 stdin EOF = 干净结束，退出码 0。
 
 ## 9. 错误模型与退出码

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# wukong FR-2 本地脑 e2e：mock llama-server（真 HTTP+SSE）驱动 agent loop 真实执行。
-# 覆盖工作计划 line 124「本地脑落地（FR-2）」（llama-server 托管 + 分级配脑 +
-# wukong model 管理 + 薄 OpenAI 兼容客户端）与 line 109 待办「本地脑/LLM 决策
+# wukong FR-2 houtou e2e：mock llama-server（真 HTTP+SSE）驱动 agent loop 真实执行。
+# 覆盖工作计划 阶段 3 ③「本地推理落地（FR-2）」（llama-server 托管 + 分级配脑 +
+# wukong model 管理 + 薄 OpenAI 兼容客户端）与 line 109 待办「houtou/LLM 决策
 # （agent_loop.decide 换 LLM，输入不变、loop 骨架不动）」：
 #   - model serve 托管 mock 脑（health 就绪）+ model status 可见运行/健康；
 #   - 任务 --brain=<url> --brain-model=<名> → 实例逐决策点经真实 HTTP+SSE 与脑
@@ -75,7 +75,7 @@ check "1f 状态给出脑地址" "http://127.0.0.1:" "$BRAIN_URL"
 
 echo "== 2. LLM 决策驱动 shell 步骤（daemon 托管脑，真实 HTTP+SSE）=="
 EV=$(spawn_and_wait flow --brain="$BRAIN_URL" --brain-model=qwen3-4b-instruct --goal "$(printf 'echo alpha\necho beta')")
-check "2a 健康检查通过 → 本地脑已接入" "output 本地脑已接入" "$(cat "$EV")"
+check "2a 健康检查通过 → houtou已接入" "output houtou已接入" "$(cat "$EV")"
 check "2b 每步一个 tool_call（共 2）" "2" "$(count_of "$EV" 'tool_call run_shell')"
 check "2c 步骤输出 alpha" "output alpha" "$(cat "$EV")"
 check "2d 步骤输出 beta" "output beta" "$(cat "$EV")"
@@ -119,7 +119,7 @@ TMP_PID=$!
 sleep 0.5
 kill "$TMP_PID" 2>/dev/null; wait "$TMP_PID" 2>/dev/null
 EV=$(spawn_and_wait fallback --brain=http://127.0.0.1:18233 --brain-model=qwen3-4b-instruct --goal "$(printf 'echo fallback-ok')")
-check "5a 发回退告知事件" "output 本地脑不可用（health 失败），回退参考决策" "$(cat "$EV")"
+check "5a 发回退告知事件" "output houtou不可用（health 失败），回退参考决策" "$(cat "$EV")"
 check "5b 参考决策仍驱动步骤（1 次 tool_call）" "1" "$(count_of "$EV" 'tool_call run_shell')"
 check "5c 步骤真实输出" "output fallback-ok" "$(cat "$EV")"
 check "5d 以 instance_exit code=0 收尾" "instance_exit code=0" "$(tail -1 "$EV")"

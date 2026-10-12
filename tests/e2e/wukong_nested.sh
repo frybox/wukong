@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# wukong 阶段 3 ① nested wukong 递归执行与资源记账 e2e（FR-5.6，工作计划 line 126）：
+# wukong 阶段 3 ① nested wukong 递归执行与资源记账 e2e（FR-5.6，工作计划 阶段 3 ①）：
 #   - A→B→C 递归：任务命令内跑 wukong task spawn 自动继承会话 + 父任务归属
 #     （WUKONG env 第 4 字段 task id → nested client 自动带 parent_task_id）；
 #   - 归属与记账：B.parent=A、C.parent=B；A.children=1、A.descendants=2、

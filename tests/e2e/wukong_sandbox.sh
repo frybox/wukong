@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# wukong FR-7 沙箱 e2e（阶段 4，工作计划 line 138/139）：
+# wukong FR-7 沙箱 e2e（阶段 4，工作计划 阶段 4）：
 #   - seccomp 隔离：危险 syscall（unshare）差分探针——同一 python 探针，无沙箱时
 #     unshare(CLONE_NEWUSER) 成功并打印 rc=0；--sandbox seccomp 下进程被 SIGSYS
 #     击杀、无任何输出（过滤器随 fork/exec 覆盖整棵执行树）；
