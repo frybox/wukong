@@ -6,24 +6,28 @@
 #   - model download <id>：整下载落盘 ~/.wukong/models/<id>.gguf（sha256 一致）、
 #     重复跑报"已就绪"、断点续传（.part 前缀 + Range 206）、落盘文件损坏 →
 #     删掉重下、坏 sha 源 → 下一源、源 1 不可达 → 源 2、无源/未知 id → exit 3；
-#   - serve --model <id>：id 缺失先自动下载，llama-server 自 ~/.wukong/bin/
-#     解析（WUKONG_HOME 隔离），真实后端 health 就绪。
+#   - serve --model <id>：id 缺失先自动下载，自研猴头 houtou 自 ~/.wukong/bin/
+#     解析（WUKONG_HOME 隔离），真实后端 health 就绪（不依赖 llama-server 之类
+#     外部可执行，猴头只有自研 houtou 一种后端）。
 # 下载源 = wukong-mock-houtou --files 文件端点（真 HTTP Range 200/206/416）；
-# 模型资产 = 本机 TinyLLama GGUF（无 → SKIP 退出 0，门禁保持绿色）。
+# 模型资产 = 本地 GGUF fixture（$WUKONG_REAL_MODEL 指定真实资产；无则生成合成
+# GGUF 桩 —— 下载链路只校验字节 + sha256，不解析权重，门禁不依赖外部资产）。
 # 用法: bash wukong_download.sh [wukong] [mock] [gguf]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 W="${1:-$REPO/zig-out/bin/wukong}"
 MOCK="${2:-$REPO/zig-out/bin/wukong-mock-houtou}"
-GGUF="${3:-${WUKONG_REAL_MODEL:-/home/jzjian/research/trainfer/llamafile/models/TinyLLama-v0.1-5M-F16.gguf}}"
-LLAMASERVER="${WUKONG_HOUTOU_BIN:-/home/jzjian/research/trainfer/llama.cpp/build-wukong/bin/llama-server}"
+GGUF="${3:-${WUKONG_REAL_MODEL:-}}"
 PORT=18777
 WORK=/tmp/wukong_download
-rm -rf "$WORK"; mkdir -p "$WORK/models" "$WORK/files" "$WORK/home/bin"
+rm -rf "$WORK"; mkdir -p "$WORK/models" "$WORK/files" "$WORK/home/bin" "$WORK/fixtures"
 
 if [[ -z "$GGUF" || ! -f "$GGUF" ]]; then
-  echo "SKIP: 本机无 GGUF 模型资产（GGUF='$GGUF'）；下载链路需本地模型文件当 mock 源。"
-  exit 0
+  # 无本地 GGUF 资产 → 生成合成 GGUF 桩（下载链路只校验字节 + sha256，不解析权重），
+  # 门禁不依赖外部模型资产。
+  GGUF="$WORK/fixtures/tm.gguf"
+  head -c 1048576 /dev/urandom > "$GGUF"
+  echo "NOTE: 无本地 GGUF 资产（GGUF='$GGUF'），用合成桩（1 MiB）驱动下载链路断言。" >&2
 fi
 
 # mock 文件端点：files 目录放一份待下载 GGUF（改名 tm.gguf）
@@ -43,7 +47,7 @@ version = 2
 
 [[models]]
 id = "tiny"
-name = "TinyLLama 5M (mock source)"
+name = "Tiny fixture 1M (mock source)"
 [[models.sources]]
 url = "http://127.0.0.1:$PORT/file/tm.gguf"
 sha256 = "$SHA"
@@ -95,7 +99,7 @@ done
 cleanup() {
   $W kill-server 2>/dev/null
   kill "$MPID" 2>/dev/null
-  pkill -x llama-server 2>/dev/null
+  pkill -x houtou 2>/dev/null
   wait 2>/dev/null
 }
 trap cleanup EXIT
@@ -144,26 +148,27 @@ eq "5a 无源模型 exit 3" "3" "$RC"
 "$W" model download nosuch >/dev/null 2>&1; RC=$?
 eq "5b 未知 id exit 3" "3" "$RC"
 
-echo "== 6. serve --model <id> 自动下载 + llama-server 自 ~/.wukong/bin/ 解析 =="
-if [[ -x "$LLAMASERVER" ]]; then
-  cp -f "$LLAMASERVER" "$WUKONG_HOME/bin/llama-server" 2>/dev/null
-  chmod +x "$WUKONG_HOME/bin/llama-server" 2>/dev/null
+echo "== 6. serve --model <id> 自动下载 + 自研猴头 houtou 解析 =="
+HOUTOU_BIN="${WUKONG_HOUTOU_BIN:-$REPO/zig-out/bin/houtou}"
+if [[ -x "$HOUTOU_BIN" ]]; then
+  cp -f "$HOUTOU_BIN" "$WUKONG_HOME/bin/houtou" 2>/dev/null
+  chmod +x "$WUKONG_HOME/bin/houtou" 2>/dev/null
   rm -f "$WUKONG_HOME/models/tiny.gguf"   # 强制走自动下载
   OUT=$("$W" model serve --model tiny --port 18778 2>&1); RC=$?
   eq "6a serve --model <id> exit 0" "0" "$RC"
   eq "6b 自动下载落盘" "yes" "$([[ -f $WUKONG_HOME/models/tiny.gguf ]] && echo yes || echo no)"
   has "6c 托管 healthy" "healthy=y" "$OUT"
-  # llama-server 进程确从 WUKONG_HOME/bin 解析（argv 首参 = 该路径）
-  LSPID=$(pgrep -f "llama-server --host" | head -1)
-  if [[ -n "$LSPID" ]]; then
-    LPATH=$(tr '\0' ' ' < /proc/$LSPID/cmdline 2>/dev/null | awk '{print $1}')
-    eq "6d llama-server 取自 ~/.wukong/bin/" "$WUKONG_HOME/bin/llama-server" "$LPATH"
+  # 自研猴头进程确从 WUKONG_HOME/bin 解析（argv 首参 = 该路径）
+  HPID=$(pgrep -f "houtou --host" | head -1)
+  if [[ -n "$HPID" ]]; then
+    HPATH=$(tr '\0' ' ' < /proc/$HPID/cmdline 2>/dev/null | awk '{print $1}')
+    eq "6d 自研猴头取自 ~/.wukong/bin/houtou" "$WUKONG_HOME/bin/houtou" "$HPATH"
   else
-    bad "6d llama-server 进程未找到"
+    bad "6d 自研猴头进程未找到"
   fi
   $W kill-server 2>/dev/null
 else
-  echo "  skip  6: 本机无 llama-server（真实后端编排断言）" >&2
+  echo "  skip  6: 无 zig-out/bin/houtou（真实后端编排断言）" >&2
 fi
 
 echo ""

@@ -1,8 +1,11 @@
-# models.toml —— 分级配脑产品内数据文件（v2）
+# models.toml —— 分级配脑产品内数据文件（v3）
 #
-# 用途：daemon 按机器硬件选模型档位、TUI 展示模型、事件归因（tier/model 字段取值来源）；
+# 用途：daemon 按机器硬件选模型档位、TUI 展示模型、事件归因（tier 字段取值来源）；
 #       v2 起 wukong 运行时真读本文件的 [[models.sources]]，供
 #       `wukong model download <id>` / `model serve --model <id>` 自动下载（FR-2.1，M3）。
+#       v3 起增加**模态标签 + 常驻集合**，表达"单脑多模型"（一个 houtou 进程内常驻
+#       多个模型段，全部分身共用同一个大脑）——见 docs/产品方向.md §2 硬件基座洞察条
+#       与 §8.9、docs/句柄协议.md §15 单脑多模型条。
 # 契约见 docs/数据飞轮数据契约.md §7。
 #
 # 约定：
@@ -10,42 +13,61 @@
 #   - model.context 为"契约里可安全使用的窗口上限"（已乘 0.8 安全系数）。
 #   - tool_call = false 的模型仅作思考增强，不直接调用工具。
 #   - verified 为该模型条目通过真实来源验证的日期（对齐 docs/research/模型与训练/模型侧关键事实验证.md）。
+#   - status = "verified" | "candidate"：candidate = 条目**未联网核实**（规格/体积为估算），
+#     sources 为空、不可下载；candidate 只用于表达"常驻集合"的形状，不得进入推荐链。
+#   - modality（必填，v3）：模型模态，取值 llm / image / video / ocr / speech。
+#     只有 modality = "llm" 的条目可作思考脑（`model serve --model`）；其余模态由引擎
+#     作为常驻段装载，句柄协议按 slot 指名（docs/句柄协议.md §15）。
+#   - artifact（必填，v3）：落盘工件类型，gguf / safetensors / bin / onnx。
+#     ⚠ 已知缺口：`model download` 落盘链当前**硬编码 .gguf 后缀**（src/wukong/main.zig:166），
+#     非 gguf 工件的落盘命名需后续实装（见契约 §7 落地要点）。
+#   - size_mb（v3，建议填）：该工件的约略体积（MB），用于常驻集合的容量预算。
+#     统一内存机器上，常驻集合的 Σsize_mb + KV 预算必须 ≤ 池容量（带宽是瓶颈，见 §8.9）。
+#   - tier.resident（v3，可选）：该档位下大脑**常驻**的模型 id 集合（全部分身共用）。
+#     约定：resident ⊆ models ∪ 已登记条目；resident[0] 缺省视为 tier.recommended（默认思考脑槽位）。
+#     未声明 resident = 该档位只有 recommended 常驻（v2 行为，向后兼容）。
 #   - sources：下载源数组（顺序即 fallback 优先级）。url 明文 http(s)（wukong 不做 TLS，
 #     FR-9.2：TLS 由用户负责，如 SSH tunnel / 自备镜像）。sha256 为 64 位小写 hex；
 #     下载后校验，不符即弃换下一源。size 为字节数（可选，进度显示用）。
 #     url 为空 = 待联网整理（wukong 跳过该源）；无可用源的模型不可下载。
-#     下载落盘 ~/.wukong/models/<id>.gguf（WUKONG_MODELS_DIR / WUKONG_HOME 可覆盖）。
+#     下载落盘 ~/.wukong/models/<id>.<artifact 后缀>（WUKONG_MODELS_DIR / WUKONG_HOME 可覆盖）。
 #   - 本文件路径解析：env WUKONG_MODELS_TOML 优先，否则 wukong 可执行同目录兄弟文件
 #     （zig build 安装时随包放入）。
 
 [meta]
-version = 2
+version = 3
 
 # ---- 硬件档位 ----
+# min_vram_gb 在**统一内存机器**（DGX Spark / RTX Spark 类：ARM CPU + Blackwell GPU +
+# 大统一内存）上按"统一内存池容量"解释，不是独立显存预算（架构设计.md §14.5.2 第 6 项）。
 
 [[tiers]]
 name = "16g"
 min_vram_gb = 12
 recommended = "qwen3-4b"
 models = ["qwen3-4b"]
+resident = ["qwen3-4b"]
 
 [[tiers]]
 name = "24g"
 min_vram_gb = 20
 recommended = "qwen35-4b"
 models = ["qwen35-4b", "qwen3-4b", "qwen3-8b"]
+resident = ["qwen35-4b", "trocr-base-handwritten"]
 
 [[tiers]]
 name = "32g"
 min_vram_gb = 28
 recommended = "qwen3-8b"
 models = ["qwen3-8b", "qwen35-4b"]
+resident = ["qwen3-8b", "trocr-base-handwritten", "whisper-tiny"]
 
 [[tiers]]
 name = "48g+"
 min_vram_gb = 40
 recommended = "qwen35-4b"
 models = ["qwen35-4b", "qwen3-8b", "glm-z1-9b"]
+resident = ["qwen3-8b", "sd-turbo", "trocr-base-handwritten", "whisper-tiny"]
 
 # ---- 模型清单 ----
 
@@ -59,6 +81,10 @@ tool_call = true
 locale = ["zh", "en"]
 license = "qwen"
 verified = "2026-08-24"
+status = "verified"
+modality = "llm"
+artifact = "gguf"
+size_mb = 2500
 
 [[models]]
 id = "qwen3-4b"
@@ -70,6 +96,10 @@ tool_call = true
 locale = ["zh", "en"]
 license = "qwen"
 verified = "2026-08-24"
+status = "verified"
+modality = "llm"
+artifact = "gguf"
+size_mb = 2500
 
 [[models]]
 id = "qwen3-8b"
@@ -81,6 +111,10 @@ tool_call = true
 locale = ["zh", "en"]
 license = "qwen"
 verified = "2026-08-24"
+status = "verified"
+modality = "llm"
+artifact = "gguf"
+size_mb = 4900
 
 [[models]]
 id = "glm-z1-9b"
@@ -92,6 +126,59 @@ tool_call = false
 locale = ["zh", "en"]
 license = "glm"
 verified = "2026-08-24"
+status = "verified"
+modality = "llm"
+artifact = "gguf"
+size_mb = 5500
+
+# ---- 非 LLM 常驻段（v3 新增，candidate：规格未联网核实，体积为估算，不可下载）----
+# 作用：让"单脑多模型"在契约里可表达；实装由引擎按 slot 装载（句柄协议.md §15）。
+# 真实源 URL/sha256 待联网整理后把 status 改为 verified 并填 sources。
+
+[[models]]
+id = "sd-turbo"
+hf_id = "StabilityAI/sd-turbo"
+params_b = 0
+quant = "n/a"
+context = 0
+tool_call = false
+locale = []
+license = "sd-turbo-1.0"
+verified = "unverified"
+status = "candidate"
+modality = "image"
+artifact = "safetensors"
+size_mb = 3400
+
+[[models]]
+id = "trocr-base-handwritten"
+hf_id = "Microsoft/trocr-base-handwritten"
+params_b = 0
+quant = "n/a"
+context = 0
+tool_call = false
+locale = []
+license = "mit"
+verified = "unverified"
+status = "candidate"
+modality = "ocr"
+artifact = "safetensors"
+size_mb = 1300
+
+[[models]]
+id = "whisper-tiny"
+hf_id = "openai/whisper-tiny"
+params_b = 0
+quant = "n/a"
+context = 0
+tool_call = false
+locale = ["zh", "en"]
+license = "mit"
+verified = "unverified"
+status = "candidate"
+modality = "speech"
+artifact = "gguf"
+size_mb = 150
 
 # ---- 下载源（v2，FR-2.1）----
 # 真实源 URL/sha256 待联网整理（本沙箱无外网，离线无法验证真实文件哈希）：

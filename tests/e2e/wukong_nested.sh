@@ -7,7 +7,7 @@
 #   - task tree：按父链缩进渲染 A/B/C；
 #   - 嵌套 info：任务命令内 wukong info 输出 nested_session/nested_task；
 #   - 运行期记账：B 运行中 A.subtree_running=1，B 终结后回 0；
-#   - kill 语义：kill 父任务不影响独立运行的子任务（kill 不级联）；
+#   - kill 语义：kill 父任务级联杀死所有子任务（子树随父死，13.4b）；
 #   - daemon kill：嵌套链进程随 destroy-all 回收，无孤儿。
 # 用法: bash wukong_nested.sh [wukong 路径]
 set -u
@@ -122,7 +122,7 @@ $W task events "$A3" > "$WORK/ev_ainfo.txt" 2>&1
 check "3b 嵌套 client 识别会话" "nested_session=1" "$(cat "$WORK/ev_ainfo.txt")"
 check "3c 嵌套 client 识别父任务" "nested_task=$A3" "$(cat "$WORK/ev_ainfo.txt")"
 
-echo "== 4. 运行期记账 + kill 父不影响子 =="
+echo "== 4. 运行期记账 + kill 父级联杀子 =="
 A4=$(spawn_id Asleep --cmd "$W task spawn Bsleep --cmd 'sleep 30'; sleep 30")
 check "4a Asleep 已派生" "0" "$([ -n "$A4" ]; echo $?)"
 B4=""
@@ -143,11 +143,10 @@ check "4e A.descendants 已含 B" "1" "$(task_col "$A4" 11)"
 $W task kill "$A4" > /dev/null 2>&1
 wait_task_done "$A4" || bad "4f kill A 后 A 收口"
 check "4g A 已 exited" "y" "$(task_col "$A4" 7)"
-check "4h kill A 不级联：B 仍 running" "running" "$(task_col "$B4" 3)"
-check "4i A 终结但 B 仍计入 A.subtree_running=1" "1" "$(task_col "$A4" 12)"
-$W task kill "$B4" > /dev/null 2>&1
-wait_task_done "$B4" || bad "4j kill B 后 B 收口"
-check "4k B 终结后 A.subtree_running 归 0" "0" "$(task_col "$A4" 12)"
+# kill A 级联杀 B（13.4b 子树随父死）
+wait_task_done "$B4" || bad "4h kill A 级联杀 B，B 应收口"
+check "4i B 已 exited（级联）" "y" "$(task_col "$B4" 7)"
+check "4j A.subtree_running 归 0" "0" "$(task_col "$A4" 12)"
 
 echo "== 5. daemon kill：嵌套链无孤儿 =="
 A5=$(spawn_id A5 --cmd "$W task spawn B5 --cmd 'sleep 60'; sleep 60")

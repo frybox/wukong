@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# wukong FR-2 houtou e2e：mock llama-server（真 HTTP+SSE）驱动 agent loop 真实执行。
-# 覆盖工作计划 阶段 3 ③「本地推理落地（FR-2）」（llama-server 托管 + 分级配脑 +
+# wukong FR-2 houtou e2e：测试替身 wukong-mock-houtou（真 HTTP+SSE，协议形状与自研
+# 猴头 houtou 一致，不依赖 llama-server）驱动 agent loop 真实执行。
+# 覆盖工作计划 阶段 3 ③「本地推理落地（FR-2）」（自研猴头托管 + 分级配脑 +
 # wukong model 管理 + 薄 OpenAI 兼容客户端）与本 e2e 同批待办「houtou/LLM 决策
 # （agent_loop.decide 换 LLM，输入不变、loop 骨架不动）」：
 #   - model serve 托管 mock 脑（health 就绪）+ model status 可见运行/健康；
@@ -10,6 +11,8 @@
 #     模型名透传（--houtou-model 逐帧回显）；
 #   - 工具步骤（@write_file/@read_file）同样由 LLM 决策驱动真实执行（文件落盘）；
 #   - 脑不可达 → health 失败回退参考决策，任务照常完成（FR-2 兜底）。
+#   - 无收养语义（2026-10 定形）：外部自管引擎占端口 → daemon 不收养，自拉自己的
+#     进程（pid>0），外部进程不受影响仍存活。
 # 用法: bash wukong_houtou.sh [wukong 路径] [mock 路径]
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -141,8 +144,37 @@ check "6b 远程脑驱动 shell 步骤" "output remote-ok" "$(cat "$EV")"
 check "6c 远程脑有真实 chat 决策（mock log）" 'run_shell","cmd":"echo remote-ok"' "$(cat "$WORK/remote_mock.log")"
 kill "$REMOTE_PID" 2>/dev/null; wait "$REMOTE_PID" 2>/dev/null
 
+echo "== 7. 无收养语义：外部自管 mock 占端口 → daemon 不收养，自拉自己的进程 =="
+# 定形口径：daemon 只管理自己 spawn 的猴头进程，不支持用户自管引擎。外部 mock
+# 先占 18235，daemon serve --port 18235 必须自拉自己的子进程（pid>0 且 ≠ 外部
+# pid，父进程为 wukong daemon），status 里不出现 -1 收养哨兵，且外部 mock 进程
+# 不受影响仍存活。
+$W kill-server > /dev/null 2>&1   # 干净 daemon（避免 1-6 的幂等 serve 掩盖 --port）
+kill_mock
+sleep 0.5
+"$MOCK" --port=18235 > "$WORK/ext_mock_stdout.txt" 2>&1 &
+EXT_PID=$!
+sleep 0.5
+if ! kill -0 "$EXT_PID" 2>/dev/null; then
+  bad "7x 外部自管 mock（18235）启动失败：" "$(cat "$WORK/ext_mock_stdout.txt")"
+else
+  ok "7x 外部自管 mock（18235）监听成功（pid=$EXT_PID）"
+fi
+$W model serve --port=18235 > "$WORK/serve_ext.txt" 2>&1
+$W model status > "$WORK/status_ext.txt" 2>&1
+DPID=$(sed -n 's/^pid=//p' "$WORK/status_ext.txt")
+HAS_ADOPT=$(grep -qiE 'adopt|收养' "$WORK/serve_ext.txt" "$WORK/status_ext.txt" && echo yes || echo no)
+check "7a serve/status 输出无 adopt/收养 字样" "no" "$HAS_ADOPT"
+check "7b status pid 不是 -1 收养哨兵" "0" "$([ "$DPID" != "-1" ]; echo $?)"
+check "7c status pid 是 daemon 派生（>0）且 ≠ 外部 pid" "0" "$([ "$DPID" -gt 0 ] && [ "$DPID" != "$EXT_PID" ]; echo $?)"
+check "7d daemon 派生 pid 真实存活（kill -0）" "0" "$(kill -0 "$DPID" 2>/dev/null; echo $?)"
+check "7e 该 pid 的父进程是 wukong daemon（自拉而非收养）" "wukong" "$(ps -o comm= -p "$(ps -o ppid= -p "$DPID" | tr -d ' ')")"
+check "7f 外部 mock 进程未被杀，仍存活" "0" "$(kill -0 "$EXT_PID" 2>/dev/null; echo $?)"
+kill "$EXT_PID" 2>/dev/null; wait "$EXT_PID" 2>/dev/null
+
 $W kill-server > /dev/null 2>&1
 kill_mock
 echo ""
 echo "== 汇总：PASS=$PASS FAIL=$FAIL =="
 exit $(( FAIL > 0 ? 1 : 0 ))
+

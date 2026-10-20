@@ -75,9 +75,14 @@ pub const Hardware = struct {
     vram_mb: u64,
 };
 
-/// 分级推荐结果（模型名 / 量化 / 约略体积 / 分级依据文案）。
+/// 分级推荐结果（档位键 / 中文档名 / 模型名 / 量化 / 约略体积 / 分级依据文案）。
+///
+/// tier_label 是**事件里的 tier 字段取值**（数据契约 §7：tier.name 即事件 tier 字段）。
+/// 有 models.toml 时 tier_label = tier.name（如 "24g"）；无 models.toml 时回退内置
+/// Tier.label()（"std" 等，向后兼容）。
 pub const Recommendation = struct {
-    tier: Tier,
+    tier_label: []const u8,
+    tier_display: []const u8,
     model: []const u8,
     quant: []const u8,
     size_mb: u32,
@@ -112,38 +117,265 @@ pub fn tierFor(h: Hardware) Tier {
     return t;
 }
 
-/// 档位 → 推荐模型与量化（纯函数；reason 为中文分级依据）。
+// ============================================================
+// FR-2.2 档位口径统一（models.toml tiers → 事件 tier 字段）
+// ============================================================
+
+/// models.toml 的一个模型条目（v3 口径：模态 + 工件 + 体积 + 核实状态）。
+pub const ModelSpec = struct {
+    id: []const u8,
+    /// 模态：llm / image / video / ocr / speech（只有 llm 可作思考脑）。
+    modality: []const u8 = "llm",
+    /// 落盘工件类型：gguf / safetensors / bin / onnx。
+    artifact: []const u8 = "gguf",
+    /// 约略体积（MB）；0 = 未登记。
+    size_mb: u32 = 0,
+    /// verified / candidate（candidate = 未联网核实，不得进入推荐链）。
+    status: []const u8 = "verified",
+};
+
+/// models.toml 的一个硬件档位。`name` 即事件里的 tier 字段（契约 §7）。
+pub const TierSpec = struct {
+    name: []const u8,
+    /// 档位门槛（GB）。统一内存机器上按"统一内存池容量"解释（架构设计.md §14.5.2 第 6 项）。
+    min_vram_gb: u64,
+    /// 默认思考脑槽位。
+    recommended: []const u8,
+    /// 该档位可用模型集合。
+    models: []const []const u8 = &.{},
+    /// 大脑常驻集合（全部分身共用）；空 = 只有 recommended 常驻（v2 行为）。
+    resident: []const []const u8 = &.{},
+};
+
+/// models.toml 的档位表 + 模型目录（arena 自持；用完 deinit）。
+pub const ModelCatalog = struct {
+    arena: *std.heap.ArenaAllocator,
+    /// 按 min_vram_gb 升序。
+    tiers: []const TierSpec,
+    specs: []const ModelSpec,
+
+    /// 按 id 查约略体积（无条目 → 0）。
+    pub fn sizeOf(self: *const ModelCatalog, id: []const u8) u32 {
+        for (self.specs) |s| {
+            if (std.mem.eql(u8, s.id, id)) return s.size_mb;
+        }
+        return 0;
+    }
+    pub fn deinit(self: *ModelCatalog) void {
+        const arena = self.arena;
+        arena.deinit();
+        std.heap.page_allocator.destroy(arena);
+    }
+};
+
+/// 常驻集合（空 → 回退 recommended，v2 行为）。
+pub fn residentOf(t: *const TierSpec) []const []const u8 {
+    if (t.resident.len > 0) return t.resident;
+    return &[_][]const u8{ t.recommended };
+}
+
+/// 档位预算（GB）：内存为主；显存 ≥8GB（GPU 卸载推理）时取内存与显存的较大者。
+/// 统一内存机器上内存即池容量，同一规则适用。
+pub fn tierBudget(h: Hardware) u64 {
+    const ram_gb = h.ram_mb / 1024;
+    const vram_gb = h.vram_mb / 1024;
+    return if (h.vram_mb >= vram_boost_min) @max(ram_gb, vram_gb) else ram_gb;
+}
+
+/// 取满足 min_vram_gb ≤ 预算的最高档位（tiers 需升序；全不满足 → null）。
+pub fn tierSpecFor(tiers: []const TierSpec, budget_gb: u64) ?*const TierSpec {
+    var best: ?*const TierSpec = null;
+    for (tiers, 0..) |t, i| {
+        if (t.min_vram_gb <= budget_gb) best = &tiers[i];
+    }
+    return best;
+}
+
+/// 档位中文显示名（tier.name 为 "16g"/"48g+" 等 → "16GB档"；结果由 a 持有）。
+pub fn tierSpecDisplay(a: std.mem.Allocator, name: []const u8) []const u8 {
+    var n: usize = 0;
+    for (name) |ch| {
+        if (ch == 'g' or ch == 'G' or ch == '+') break;
+        n += 1;
+    }
+    if (n == 0) return "未知档";
+    return std.fmt.allocPrint(a, "{s}GB档", .{name[0..n]}) catch "未知档";
+}
+
+/// 解析 models.toml 文本 → ModelCatalog（arena 自持；纯函数可单测）。
+pub fn parseModelCatalog(text: []const u8) !*ModelCatalog {
+    var arena = try std.heap.page_allocator.create(std.heap.ArenaAllocator);
+    arena.* = .init(std.heap.page_allocator);
+    errdefer {
+        arena.deinit();
+        std.heap.page_allocator.destroy(arena);
+    }
+    const aa = arena.allocator();
+    var doc = try toml.parse(aa, text);
+    defer doc.deinit();
+
+    var tiers = std.ArrayList(TierSpec).empty;
+    if (doc.get("tiers")) |tv| {
+        if (tv.kind == .table_array) {
+            for (tv.table_arr.?.items) |item| {
+                const tt = item.table orelse continue;
+                const name_v = tt.get("name") orelse continue;
+                const name_s = name_v.asString() orelse continue;
+                var min_gb: u64 = 0;
+                if (tt.get("min_vram_gb")) |mv| {
+                    if (mv.asInt()) |iv| min_gb = if (iv < 0) 0 else @as(usize, @intCast(iv));
+                }
+                const rec_s = if (tt.get("recommended")) |rv| (rv.asString() orelse "") else "";
+                const models = strSlice(aa, tt.get("models"));
+                const resident = strSlice(aa, tt.get("resident"));
+                try tiers.append(aa, .{
+                    .name = try aa.dupe(u8, name_s),
+                    .min_vram_gb = min_gb,
+                    .recommended = try aa.dupe(u8, rec_s),
+                    .models = models,
+                    .resident = resident,
+                });
+            }
+        }
+    }
+    var specs = std.ArrayList(ModelSpec).empty;
+    if (doc.get("models")) |mv| {
+        if (mv.kind == .table_array) {
+            for (mv.table_arr.?.items) |item| {
+                const mt = item.table orelse continue;
+                const id_s = if (mt.get("id")) |iv| (iv.asString() orelse continue) else continue;
+                var sp: ModelSpec = .{ .id = try aa.dupe(u8, id_s) };
+                if (mt.get("modality")) |v| {
+                    if (v.asString()) |s| sp.modality = try aa.dupe(u8, s);
+                }
+                if (mt.get("artifact")) |v| {
+                    if (v.asString()) |s| sp.artifact = try aa.dupe(u8, s);
+                }
+                if (mt.get("status")) |v| {
+                    if (v.asString()) |s| sp.status = try aa.dupe(u8, s);
+                }
+                if (mt.get("size_mb")) |v| {
+                    if (v.asInt()) |iv| sp.size_mb = if (iv < 0) 0 else @as(u32, @intCast(iv));
+                }
+                try specs.append(aa, sp);
+            }
+        }
+    }
+    const cat = try aa.create(ModelCatalog);
+    cat.* = .{
+        .arena = arena,
+        .tiers = try tiers.toOwnedSlice(aa),
+        .specs = try specs.toOwnedSlice(aa),
+    };
+    sortTiers(cat.tiers);
+    return cat;
+}
+
+/// 按 min_vram_gb 升序（稳定，插入排序——档位数量小）。
+fn sortTiers(tiers: []const TierSpec) void {
+    const t = @constCast(tiers);
+    var i: usize = 1;
+    while (i < t.len) {
+        var j = i;
+        while (j > 0 and t[j - 1].min_vram_gb > t[j].min_vram_gb) {
+            const tmp = t[j - 1];
+            t[j - 1] = t[j];
+            t[j] = tmp;
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+/// 取字符串数组并 dupe 进 arena（缺失/非数组 → 空切片）。
+fn strSlice(aa: std.mem.Allocator, v: ?*const toml.Value) []const []const u8 {
+    const v0 = v orelse return &.{};
+    if (v0.kind != .string_array) return &.{};
+    const arr = v0.str_arr.?;
+    const out = aa.alloc([]const u8, arr.len) catch return &.{};
+    for (arr, 0..) |s, i| out[i] = aa.dupe(u8, s) catch "";
+    return out;
+}
+
+/// 读 models.toml 并解析为档位表（缺失 → null）。
+pub fn loadModelCatalog(a: std.mem.Allocator, models_toml_override: ?[]const u8) !?*ModelCatalog {
+    const path = try modelsTomlPath(a, models_toml_override) orelse return null;
+    const text = try platform.readFileAlloc(a, path, 1 << 20);
+    return parseModelCatalog(text);
+}
+
+/// 档位 → 推荐模型（models.toml 口径优先）。
+/// 规则：tier.name 作 tier_label；recommended 为 candidate 时回退 models 里首个
+/// verified + llm 条目；目录不可用时回退内置 Tier 口径（向后兼容）。
+pub fn recommendFromTier(cat: *const ModelCatalog, t: *const TierSpec, budget_gb: u64) Recommendation {
+    const aa = cat.arena.allocator();
+    var model = t.recommended;
+    var ok = false;
+    for (cat.specs) |s| {
+        if (std.mem.eql(u8, s.id, model) and std.mem.eql(u8, s.status, "verified") and std.mem.eql(u8, s.modality, "llm")) {
+            ok = true;
+            break;
+        }
+    }
+    if (!ok) {
+        model = "";
+        for (t.models) |mid| {
+            for (cat.specs) |s| {
+                if (std.mem.eql(u8, s.id, mid) and std.mem.eql(u8, s.status, "verified") and std.mem.eql(u8, s.modality, "llm")) {
+                    model = mid;
+                    ok = true;
+                    break;
+                }
+            }
+            if (ok) break;
+        }
+    }
+    if (model.len == 0) model = "qwen3-4b-instruct";
+    const resident = residentOf(t);
+    const reason = std.fmt.allocPrint(aa, "预算 {d}GB（内存/显存取大）→ 档位 {s}（min_vram_gb={d}）；常驻 {d} 段（全部分身共用同一大脑）", .{ budget_gb, t.name, t.min_vram_gb, resident.len }) catch "分级依据";
+    return .{
+        .tier_label = t.name,
+        .tier_display = tierSpecDisplay(aa, t.name),
+        .model = model,
+        .quant = "Q4_K_M",
+        .size_mb = cat.sizeOf(model),
+        .reason = reason,
+    };
+}
+
+/// 档位 → 推荐模型与量化（纯函数；内置回退口径，reason 为中文分级依据）。
 pub fn recommendFor(h: Hardware) Recommendation {
     const t = tierFor(h);
-    return switch (t) {
+    const Inner = struct { model: []const u8, size_mb: u32, reason: []const u8 };
+    const r: Inner = switch (t) {
         .basic => .{
-            .tier = t,
             .model = "qwen3-0.6b-instruct",
-            .quant = "Q4_K_M",
             .size_mb = 500,
             .reason = "内存不足 8GB（CPU 推理）：推荐轻量模型，Q4_K_M 约 0.5GB，留足运行余量",
         },
         .std => .{
-            .tier = t,
             .model = "qwen3-4b-instruct",
-            .quant = "Q4_K_M",
             .size_mb = 2500,
             .reason = "内存 8–16GB（CPU 推理）：标准档，Q4_K_M 约 2.5GB，兼顾质量与余量",
         },
         .strong => .{
-            .tier = t,
             .model = "qwen3-8b-instruct",
-            .quant = "Q4_K_M",
             .size_mb = 4900,
             .reason = "内存 16–32GB（CPU 推理）：增强档，Q4_K_M 约 4.9GB",
         },
         .max => .{
-            .tier = t,
             .model = "qwen3-14b-instruct",
-            .quant = "Q4_K_M",
             .size_mb = 9100,
             .reason = "内存 >=32GB（CPU 推理）：旗舰档，Q4_K_M 约 9.1GB，可再上 32b",
         },
+    };
+    return .{
+        .tier_label = t.label(),
+        .tier_display = t.display(),
+        .model = r.model,
+        .quant = "Q4_K_M",
+        .size_mb = r.size_mb,
+        .reason = r.reason,
     };
 }
 
@@ -430,23 +662,162 @@ test "tierFor：显存加分（升档、封顶 max）" {
     try testing.expectEqual(Tier.basic, tierFor(.{ .ram_mb = 4 * 1024, .vram_mb = 4 * 1024 }));
 }
 
-test "recommendFor：档位 → 模型/量化" {
+test "recommendFor：档位 → 模型/量化（内置回退口径）" {
     const r0 = recommendFor(.{ .ram_mb = 1024, .vram_mb = 0 });
-    try testing.expectEqualStrings("basic", r0.tier.label());
+    try testing.expectEqualStrings("basic", r0.tier_label);
     try testing.expectEqualStrings("qwen3-0.6b-instruct", r0.model);
     try testing.expectEqualStrings("Q4_K_M", r0.quant);
 
     const r1 = recommendFor(.{ .ram_mb = 12 * 1024, .vram_mb = 0 });
-    try testing.expectEqualStrings("std", r1.tier.label());
+    try testing.expectEqualStrings("std", r1.tier_label);
     try testing.expectEqualStrings("qwen3-4b-instruct", r1.model); // mock 默认模型居 std 档
 
     const r2 = recommendFor(.{ .ram_mb = 24 * 1024, .vram_mb = 0 });
-    try testing.expectEqualStrings("strong", r2.tier.label());
+    try testing.expectEqualStrings("strong", r2.tier_label);
     try testing.expectEqualStrings("qwen3-8b-instruct", r2.model);
 
     const r3 = recommendFor(.{ .ram_mb = 64 * 1024, .vram_mb = 0 });
-    try testing.expectEqualStrings("max", r3.tier.label());
+    try testing.expectEqualStrings("max", r3.tier_label);
     try testing.expectEqualStrings("qwen3-14b-instruct", r3.model);
+}
+
+test "tierBudget：内存为主，显存 ≥8GB 取大" {
+    try testing.expectEqual(@as(u64, 1), tierBudget(.{ .ram_mb = 1024, .vram_mb = 0 }));
+    try testing.expectEqual(@as(u64, 12), tierBudget(.{ .ram_mb = 12 * 1024, .vram_mb = 0 }));
+    // 显存不足阈值 → 不取大
+    try testing.expectEqual(@as(u64, 4), tierBudget(.{ .ram_mb = 4 * 1024, .vram_mb = 4 * 1024 }));
+    // 显存达标 → 取大（GPU 卸载 / 统一内存口径）
+    try testing.expectEqual(@as(u64, 128), tierBudget(.{ .ram_mb = 32 * 1024, .vram_mb = 128 * 1024 }));
+}
+
+test "tierSpecFor：按 min_vram_gb 取最高满足档位" {
+    const tiers = [_]TierSpec{
+        .{ .name = "16g", .min_vram_gb = 12, .recommended = "qwen3-4b" },
+        .{ .name = "24g", .min_vram_gb = 20, .recommended = "qwen35-4b" },
+        .{ .name = "32g", .min_vram_gb = 28, .recommended = "qwen3-8b" },
+        .{ .name = "48g+", .min_vram_gb = 40, .recommended = "qwen35-4b" },
+    };
+    try testing.expectEqualStrings("16g", tierSpecFor(&tiers, 12).?.name);
+    try testing.expectEqualStrings("16g", tierSpecFor(&tiers, 19).?.name);
+    try testing.expectEqualStrings("24g", tierSpecFor(&tiers, 20).?.name);
+    try testing.expectEqualStrings("48g+", tierSpecFor(&tiers, 128).?.name);
+    try testing.expect(tierSpecFor(&tiers, 11) == null); // 全不满足
+}
+
+test "residentOf：空常驻集合回退 recommended" {
+    const t1 = TierSpec{ .name = "24g", .min_vram_gb = 20, .recommended = "qwen35-4b" };
+    try testing.expectEqual(@as(usize, 1), residentOf(&t1).len);
+    try testing.expectEqualStrings("qwen35-4b", residentOf(&t1)[0]);
+
+    const t2 = TierSpec{
+        .name = "32g",
+        .min_vram_gb = 28,
+        .recommended = "qwen3-8b",
+        .resident = &.{ "qwen3-8b", "trocr-base-handwritten", "whisper-tiny" },
+    };
+    try testing.expectEqual(@as(usize, 3), residentOf(&t2).len);
+    try testing.expectEqualStrings("whisper-tiny", residentOf(&t2)[2]);
+}
+
+test "parseModelCatalog：档位/模态/体积/常驻 + 乱序档位升序" {
+    const text =
+        \\[meta]
+        \\version = 3
+        \\[[tiers]]
+        \\name = "32g"
+        \\min_vram_gb = 28
+        \\recommended = "qwen3-8b"
+        \\models = ["qwen3-8b", "qwen35-4b"]
+        \\resident = ["qwen3-8b", "whisper-tiny"]
+        \\[[tiers]]
+        \\name = "16g"
+        \\min_vram_gb = 12
+        \\recommended = "qwen3-4b"
+        \\models = ["qwen3-4b"]
+        \\[[models]]
+        \\id = "qwen3-8b"
+        \\modality = "llm"
+        \\artifact = "gguf"
+        \\size_mb = 4900
+        \\status = "verified"
+        \\[[models]]
+        \\id = "whisper-tiny"
+        \\modality = "speech"
+        \\artifact = "gguf"
+        \\size_mb = 150
+        \\status = "candidate"
+    ;
+    const cat = try parseModelCatalog(text);
+    defer cat.deinit();
+    try testing.expectEqual(@as(usize, 2), cat.tiers.len);
+    // 乱序输入 → 按 min_vram_gb 升序
+    try testing.expectEqualStrings("16g", cat.tiers[0].name);
+    try testing.expectEqualStrings("32g", cat.tiers[1].name);
+    try testing.expectEqual(@as(u32, 4900), cat.sizeOf("qwen3-8b"));
+    try testing.expectEqual(@as(u32, 0), cat.sizeOf("nope"));
+    try testing.expectEqual(@as(usize, 2), residentOf(&cat.tiers[1]).len);
+
+    // 32GB 预算 → 32g 档，tier_label = tier.name（事件 tier 字段口径）
+    const rec = recommendFromTier(cat, tierSpecFor(cat.tiers, 32).?, 32);
+    try testing.expectEqualStrings("32g", rec.tier_label);
+    try testing.expectEqualStrings("32GB档", rec.tier_display);
+    try testing.expectEqualStrings("qwen3-8b", rec.model);
+    try testing.expectEqual(@as(u32, 4900), rec.size_mb);
+
+    // 16GB 预算 → 16g 档（qwen3-4b 未登记 → 回退内置默认模型名）
+    const r16 = recommendFromTier(cat, tierSpecFor(cat.tiers, 16).?, 16);
+    try testing.expectEqualStrings("16g", r16.tier_label);
+    try testing.expectEqualStrings("qwen3-4b-instruct", r16.model);
+}
+
+test "parseModelCatalog：candidate 的 recommended 回退到 verified llm" {
+    const text =
+        \\[[tiers]]
+        \\name = "24g"
+        \\min_vram_gb = 20
+        \\recommended = "sd-turbo"
+        \\models = ["sd-turbo", "qwen35-4b"]
+        \\[[models]]
+        \\id = "sd-turbo"
+        \\modality = "image"
+        \\status = "candidate"
+        \\size_mb = 3400
+        \\[[models]]
+        \\id = "qwen35-4b"
+        \\modality = "llm"
+        \\status = "verified"
+        \\size_mb = 2500
+    ;
+    const cat = try parseModelCatalog(text);
+    defer cat.deinit();
+    const rec = recommendFromTier(cat, &cat.tiers[0], 24);
+    try testing.expectEqualStrings("24g", rec.tier_label);
+    // 图像模型不可作思考脑 → 回退 models 里首个 verified llm
+    try testing.expectEqualStrings("qwen35-4b", rec.model);
+    try testing.expectEqual(@as(u32, 2500), rec.size_mb);
+}
+
+test "仓库 models.toml：档位口径与推荐链自洽" {
+    const text = try platform.readFileAlloc(testing.allocator, "models.toml", 1 << 20);
+    defer testing.allocator.free(text);
+    const cat = try parseModelCatalog(text);
+    defer cat.deinit();
+    try testing.expectEqual(@as(usize, 4), cat.tiers.len);
+    // 每档 recommended 必须是 verified + llm（不得推荐 candidate / 非 llm）
+    for (cat.tiers) |t| {
+        var found = false;
+        for (cat.specs) |s| {
+            if (std.mem.eql(u8, s.id, t.recommended) and std.mem.eql(u8, s.status, "verified") and std.mem.eql(u8, s.modality, "llm")) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
+    // 统一内存档位：128GB 预算应落 48g+，常驻 4 段
+    const rec = recommendFromTier(cat, tierSpecFor(cat.tiers, 128).?, 128);
+    try testing.expectEqualStrings("48g+", rec.tier_label);
+    try testing.expectEqual(@as(usize, 4), residentOf(tierSpecFor(cat.tiers, 128).?).len);
 }
 
 test "catalog：模型目录升序且含 mock 默认模型" {
