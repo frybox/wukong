@@ -34,6 +34,7 @@ const DaemonEvent = union(enum) {
     event: struct { seq: u64, text: []u8 },
     replay_done,
     detach_ok: u64, // session_id
+    session_close_ok: u64, // session_id
     disconnect, // EOF / 读错：daemon 关闭连接
     @"error": []u8, // daemon 错误帧 message
     protocol_error, // 无法识别的帧
@@ -81,6 +82,10 @@ const Reader = struct {
                     postDaemon(self.loop, &self.stopped, .{ .detach_ok = d.session_id });
                     return; // 已分离：reader 结束
                 },
+                .session_close_ok => |sc| {
+                    postDaemon(self.loop, &self.stopped, .{ .session_close_ok = sc.session_id });
+                    return; // 会话关闭：reader 结束
+                },
                 .@"error" => |e| {
                     const dup = self.gpa.dupe(u8, e.message) catch {
                         postDaemon(self.loop, &self.stopped, .disconnect);
@@ -113,6 +118,14 @@ fn sendDetach(fw: *net.Stream.Writer, a: std.mem.Allocator) void {
     fw.interface.flush() catch return;
 }
 
+/// 发送 session_close 帧（关闭会话下所有任务，触发 agent 实例退出）。
+fn sendSessionClose(fw: *net.Stream.Writer, a: std.mem.Allocator, session_id: u64) void {
+    const line = ipc.requestLine(a, .{ .session_close = .{ .id = 1, .session_id = session_id } }) catch return;
+    fw.interface.writeAll(line) catch return;
+    fw.interface.writeAll("\n") catch return;
+    fw.interface.flush() catch return;
+}
+
 // ============================================================
 // 渲染（App：事件缓冲 → markdown/高亮/流式）
 // ============================================================
@@ -139,6 +152,11 @@ const App = struct {
     md_last_us: u64 = 0,
     render_total: u64 = 0,
 
+    // 命令输入：以 '/' 开头的命令缓冲
+    cmd_buf: [32]u8 = undefined,
+    cmd_len: usize = 0,
+    in_cmd: bool = false, // 是否正在输入斜杠命令
+
     /// 追加一个事件的展示行到缓冲。行首 "#<seq> " 中 # 后紧跟数字非 ATX
     /// 标题（CommonMark 要求 # 后空白），按普通段落渲染；输出文本内含的
     /// markdown（fence/强调等）照常由 md4c 解析高亮。
@@ -150,6 +168,16 @@ const App = struct {
         self.buf.appendSlice(self.gpa, "\n") catch return;
         self.events += 1;
         self.seq = seq;
+    }
+
+    /// 处理斜杠命令。返回 true 表示命令已识别并执行（如 quit/exit）。
+    /// 当前支持的命令：/quit、/exit —— 触发 session_close 正常退出。
+    fn processCommand(self: *App) bool {
+        const cmd = self.cmd_buf[0..self.cmd_len];
+        if (std.mem.eql(u8, cmd, "/quit") or std.mem.eql(u8, cmd, "/exit")) {
+            return true; // 命令已识别，由调用方触发 session_close
+        }
+        return false; // 未知命令，忽略
     }
 
     fn render(self: *App) !void {
@@ -200,13 +228,22 @@ const App = struct {
             _ = bar.print(&.{.{ .text = text, .style = status_style }}, .{});
         }
 
-        // 底栏：快捷键提示
+        // 底栏：快捷键提示 或 命令输入
         {
             const bar = win.child(.{ .y_off = if (H >= 2) H - 1 else 0, .height = 1 });
-            _ = bar.print(&.{.{
-                .text = i18n.t(self.lang, "tui.help"),
-                .style = .{ .dim = true },
-            }}, .{});
+            if (self.in_cmd) {
+                // 显示当前命令输入
+                const cmd_text = std.fmt.allocPrint(falloc, "{s}", .{self.cmd_buf[0..self.cmd_len]}) catch "/";
+                _ = bar.print(&.{.{
+                    .text = cmd_text,
+                    .style = .{ .fg = .{ .index = 3 } }, // 黄色
+                }}, .{});
+            } else {
+                _ = bar.print(&.{.{
+                    .text = i18n.t(self.lang, "tui.help"),
+                    .style = .{ .dim = true },
+                }}, .{});
+            }
         }
 
         self.render_total += 1;
@@ -270,7 +307,17 @@ pub fn run(
 ) u8 {
     const io = fr.io;
 
-    // Tty.init 失败 = 无控制终端（CI/重定向）→ 走普通 stdout 报错返回。
+    // 能否驱动 TUI 的信号是「stdin 是 tty」：stdin 脱离终端（CI/重定向/管道）时收不到
+    // 按键，事件循环会空转等键。注意 Tty.init 打开的是 /dev/tty（控制终端），在 stdin
+    // 被重定向但进程组仍有控制终端时仍能成功——那种场景下进了事件循环只会死等键盘，
+    // 故以「stdin 是 tty」为准入门，Tty.init 失败仅兜底。
+    const stdin_is_tty = Io.File.isTty(Io.File.stdin(), io) catch false;
+    if (!stdin_is_tty) {
+        printErr(out, lang, "err.tui_no_tty", .{});
+        return 3;
+    }
+
+    // Tty.init 失败 = 无控制终端（兜底）→ 走普通 stdout 报错返回。
     var tty_write_buf: [64 * 1024]u8 = undefined;
     var tty = vaxis.Tty.init(io, &tty_write_buf) catch {
         printErr(out, lang, "err.tui_no_tty", .{});
@@ -315,6 +362,7 @@ pub fn run(
 
     var code: u8 = 0;
     var detached: bool = false;
+    var closed: bool = false; // session_close 已发送
     var err_msg: ?[]u8 = null;
     outer: while (true) {
         const event = loop.nextEvent() catch {
@@ -324,7 +372,46 @@ pub fn run(
         switch (event) {
             .key_press => |key| {
                 app.keys += 1;
-                if (key.matches('q', .{}) or key.matches(vaxis.Key.escape, .{})) {
+                // 命令模式：收集字符直到回车或 Escape
+                if (app.in_cmd) {
+                    if (key.matches(vaxis.Key.escape, .{})) {
+                        // Escape 取消命令
+                        app.in_cmd = false;
+                        app.cmd_len = 0;
+                    } else if (key.matches(vaxis.Key.enter, .{})) {
+                        // 回车执行命令
+                        if (app.processCommand()) {
+                            // /quit 或 /exit：触发 session_close 正常退出
+                            sendSessionClose(fw, gpa, session_id);
+                            closed = true;
+                        }
+                        app.in_cmd = false;
+                        app.cmd_len = 0;
+                    } else if (key.matches(vaxis.Key.backspace, .{}) or key.matches(vaxis.Key.delete, .{})) {
+                        // 退格删除字符
+                        if (app.cmd_len > 0) {
+                            app.cmd_len -= 1;
+                        }
+                        if (app.cmd_len == 0) {
+                            app.in_cmd = false; // 删除 '/' 后退出命令模式
+                        }
+                    } else if (key.text) |txt| {
+                        // 追加可打印字符
+                        for (txt) |c| {
+                            if (app.cmd_len < app.cmd_buf.len) {
+                                app.cmd_buf[app.cmd_len] = c;
+                                app.cmd_len += 1;
+                            }
+                        }
+                    }
+                    app.render() catch {};
+                    continue;
+                }
+                if (key.matches('q', .{ .ctrl = true })) {
+                    // Ctrl+Q: 正常退出（关闭会话下所有任务）
+                    sendSessionClose(fw, gpa, session_id);
+                    closed = true;
+                } else if (key.matches('q', .{}) or key.matches(vaxis.Key.escape, .{})) {
                     break :outer; // 分离退出（reader 由退出路径 shutdown 解除）
                 } else if (key.matches(' ', .{})) {
                     app.paused = !app.paused;
@@ -339,6 +426,11 @@ pub fn run(
                 } else if (key.matches('g', .{})) {
                     app.follow = false;
                     app.scroll = 0;
+                } else if (key.matches('/', .{})) {
+                    // '/' 进入命令模式
+                    app.in_cmd = true;
+                    app.cmd_len = 1;
+                    app.cmd_buf[0] = '/';
                 }
                 app.render() catch {};
             },
@@ -360,6 +452,13 @@ pub fn run(
                 .detach_ok => |sid| {
                     _ = sid;
                     detached = true; // daemon 已确认分离：退出路径不再重发 detach
+                    code = 0;
+                    break :outer;
+                },
+                .session_close_ok => |sid| {
+                    _ = sid;
+                    closed = true; // daemon 已确认关闭会话
+                    detached = true; // 也标记为已分离，避免退出时再发 detach
                     code = 0;
                     break :outer;
                 },

@@ -37,7 +37,7 @@ pub const destroy_kill_extra_ms: u64 = 200; // 强杀后再宽限 reaper 收尾
 pub const houtou_health_interval_ms: u64 = 1_000;
 pub const houtou_restart_backoff_ms: u64 = 200;
 pub const houtou_health_timeout_ms: u64 = 1_000;
-/// 真实 llama-server 后端（FR-2 扩展）：n_ctx 缺省上下文（llama-server -c）。
+/// 真实自研猴头后端（FR-2 扩展）：n_ctx 缺省上下文（自研 `houtou` -c）。
 pub const real_houtou_default_n_ctx: u64 = 2048;
 
 /// 连接/任务/轮询上限（单线程事件循环的静态配额，pollfd 数组定长）。
@@ -202,14 +202,13 @@ const State = struct {
 };
 
 /// 猴头托管状态（FR-2，M1c）。pid 语义：>0 = daemon 派生（监督：崩溃重启 /
-/// 阻塞 exit-empty / shutdown 回收）；-1 = 收养外部进程（经端口文件校验，不
-/// 监督、不阻塞 exit-empty、shutdown 不动）；0 = 无。端口语义：fixed_port =
+/// 阻塞 exit-empty / shutdown 回收）；0 = 无。端口语义：fixed_port =
 /// 用户指定；port = 当前已知端口（动态端口从 <dir>/houtou.port 学习）。
 /// bin 生命周期 = daemon 生命周期（gpa 所有；重新 serve 时替换释放）。
 const Monkey = struct {
     /// 托管目标置位（serve 成功后 true；给起重启 / 失败置 false）。
     want_running: bool = false,
-    /// 当前进程 pid（>0 派生 / -1 收养 / 0 无）。
+    /// 当前进程 pid（>0 派生 / 0 无）。
     pid: i64 = 0,
     /// 最近健康探测结果（GET /health 200 才置 true）。
     healthy: bool = false,
@@ -225,8 +224,8 @@ const Monkey = struct {
     port: ?u16 = null,
     /// mock 崩溃注入参数（累计 N 次 chat 后崩溃退出；正常模型无此概念）。
     crash_after: u64 = 0,
-    /// 真实 llama-server 后端（FR-2 扩展）：true = 以 llama-server argv 派生，
-    /// false = mock 后端。真实后端无 crash_after 概念。
+    /// 真实自研猴头后端（FR-2 扩展）：true = 以自研 `houtou` argv 派生，
+    /// false = mock 测试替身。真实后端无 crash_after 概念。
     real: bool = false,
     /// 真实后端 GGUF 模型路径（gpa 长生命周期；mock → null）。
     model: ?[]const u8 = null,
@@ -719,7 +718,19 @@ fn requestFrame(s: *State, c: *Conn, line: []const u8) bool {
                 appendErr(s, c, t.id, "task_not_found", "no such task");
                 return true;
             };
-            // 只发信号不 wait（收割归 reaperStep 的 waitpid，单线程内无竞态）。
+            // 级联杀子树：先收集子任务 id，再逐一发 SIGTERM（13.4b 子树随父死）。
+            var child_buf: [max_tasks]u64 = undefined;
+            const n_children = collectSubtree(s, t.task_id, &child_buf);
+            var i: usize = 0;
+            while (i < n_children) : (i += 1) {
+                const child_id = child_buf[i];
+                if (findTask(s, child_id)) |ct| {
+                    if (!ct.exited) {
+                        platform.killPid(ct.pid, .TERM) catch {};
+                    }
+                }
+            }
+            // 杀父任务本身
             if (!task.exited) {
                 platform.killPid(task.pid, .TERM) catch |e| {
                     appendErr(s, c, t.id, "kill_failed", @errorName(e));
@@ -771,7 +782,7 @@ fn requestFrame(s: *State, c: *Conn, line: []const u8) bool {
             return true;
         },
         .houtou_serve => |b| {
-            // 托管/收养猴头（FR-2）：阻塞等待就绪（动态端口学习 + 健康门）。
+            // 托管猴头（FR-2）：阻塞等待就绪（动态端口学习 + 健康门）。
             // 失败 → 行级报错（连接保留，client 可查 houtou_status）。
             const ok = serveMonkey(s, c.arena.allocator(), b.id, b.bin, b.port, b.crash_after, b.model, b.n_ctx) catch |e| {
                 appendErr(s, c, b.id, "houtou_serve_failed", @errorName(e));
@@ -818,15 +829,23 @@ fn requestFrame(s: *State, c: *Conn, line: []const u8) bool {
         },
         .model_recommend => |m| {
             // 分级配脑（FR-2.2）：daemon 探测硬件 → 推荐模型/量化。
+            // 档位口径以 models.toml 的 tiers 为准（tier.name = 事件 tier 字段）；
+            // models.toml 不可用时回退内置 Tier 口径（向后兼容）。
             const h = model_mod.detectHardware(a) catch |e| {
                 appendErr(s, c, m.id, "hardware_detect_failed", @errorName(e));
                 return true;
             };
-            const rec = model_mod.recommendFor(h);
+            const budget = model_mod.tierBudget(h);
+            const cat = model_mod.loadModelCatalog(a, s.environ.get("WUKONG_MODELS_TOML")) catch null;
+            defer if (cat) |c2| c2.deinit(); // rec 的字符串随 catalog arena 存活，序列化后释放
+            const rec = if (cat) |c2| blk: {
+                const t = model_mod.tierSpecFor(c2.tiers, budget) orelse break :blk model_mod.recommendFor(h);
+                break :blk model_mod.recommendFromTier(c2, t, budget);
+            } else model_mod.recommendFor(h);
             const resp = ipc.responseLine(a, .{ .model_recommend_ok = .{
                 .id = m.id,
-                .tier = rec.tier.label(),
-                .tier_display = rec.tier.display(),
+                .tier = rec.tier_label,
+                .tier_display = rec.tier_display,
                 .ram_mb = h.ram_mb,
                 .vram_mb = h.vram_mb,
                 .model = rec.model,
@@ -835,6 +854,25 @@ fn requestFrame(s: *State, c: *Conn, line: []const u8) bool {
                 .reason = rec.reason,
             } }) catch {
                 s.log.log("conn {d}: model_recommend_ok serialize failed", .{c.fd});
+                closeConn(s, c);
+                return false;
+            };
+            return appendSend(s, c, resp);
+        },
+        .session_close => |sc| {
+            // 关闭指定会话下所有运行中任务（可在 requests 态调用）
+            const session = findSession(s, sc.session_id) orelse {
+                appendErr(s, c, sc.id, "session_not_found", "no such session");
+                return true;
+            };
+            for (s.tasks.items) |task| {
+                if (task.session.id == sc.session_id and !task.exited and !task.finalized) {
+                    platform.killPid(task.pid, .TERM) catch {};
+                    s.log.log("session_close: task {d} SIGTERM", .{task.id});
+                }
+            }
+            const resp = ipc.responseLine(a, .{ .session_close_ok = .{ .id = sc.id, .session_id = session.id } }) catch {
+                s.log.log("conn {d}: session_close_ok serialize failed", .{c.fd});
                 closeConn(s, c);
                 return false;
             };
@@ -910,6 +948,24 @@ fn attachedFrame(s: *State, c: *Conn, line: []const u8) bool {
             c.phase = .requests;
             c.attach_session = null;
             return true;
+        },
+        .session_close => |sc| {
+            // 关闭指定会话下所有运行中任务，触发 agent 实例退出
+            for (s.tasks.items) |task| {
+                if (task.session.id == sc.session_id and !task.exited and !task.finalized) {
+                    platform.killPid(task.pid, .TERM) catch {};
+                    s.log.log("session_close: task {d} SIGTERM", .{task.id});
+                }
+            }
+            const resp = ipc.responseLine(a, .{ .session_close_ok = .{ .id = sc.id, .session_id = sc.session_id } }) catch {
+                s.log.log("conn {d}: session_close_ok serialize failed", .{c.fd});
+                closeConn(s, c);
+                return false;
+            };
+            if (!appendSend(s, c, resp)) return false;
+            // 断开连接，触发 client 侧退出
+            closeConn(s, c);
+            return false;
         },
         else => {
             appendErr(s, c, null, "in_attach", "only detach allowed while attached");
@@ -1368,8 +1424,9 @@ fn spawnTask(s: *State, name: []const u8, cmd: ?[]const u8, goal: ?[]const u8, s
 /// 解析真实后端的猴头推理引擎可执行（架构设计 §14.4 符号链接分发）：
 /// 优先 env WUKONG_HOUTOU（测试/开发覆盖），其次 ~/.wukong/bin/houtou
 /// （符号链接 → 真实文件，WUKONG_HOME 覆盖根目录；daemon 启动只读符号链接），
-/// 再退回旧名 ~/.wukong/bin/llama-server（兼容既有安装），再退回 wukong 同目录
-/// 兄弟可执行；均不可得 → HoutouServerMissing。返回路径归调用方（此处 s.gpa）。
+/// 再退回 wukong 同目录兄弟可执行；均不可得 → HoutouServerMissing。
+/// 猴头只有自研 `houtou` 一种后端，不接受 llama-server 之类的外部可执行。
+/// 返回路径归调用方（此处 s.gpa）。
 fn resolveMonkey(s: *State, a: std.mem.Allocator) ![]u8 {
     if (s.environ.get("WUKONG_HOUTOU")) |p| {
         if (p.len > 0) return a.dupe(u8, p);
@@ -1383,10 +1440,6 @@ fn resolveMonkey(s: *State, a: std.mem.Allocator) ![]u8 {
     const syml = try std.fs.path.join(a, &.{ bin_dir, "houtou" });
     if (platform.fileExists(syml)) return syml;
     a.free(syml);
-    // 兼容旧名 ~/.wukong/bin/llama-server。
-    const legacy = try std.fs.path.join(a, &.{ bin_dir, "llama-server" });
-    if (platform.fileExists(legacy)) return legacy;
-    a.free(legacy);
     const bundled = try platform.siblingExePath(a, "houtou");
     if (!platform.fileExists(bundled)) {
         a.free(bundled);
@@ -1452,48 +1505,26 @@ fn ensureEnvLedger(s: *State) void {
     s.log.log("env: 首启探测 → {s}（variant={s} tier={s}）", .{ env_path, env.selectVariant(), env.selectModelTier() });
 }
 
-/// 托管/收养猴头（houtou_serve）：幂等（已托管 → 等就绪返回当前状态）、
-/// 收养校验（端口文件 + 健康探测）、自拉（spawn + 就绪等待）。bin 为
+/// 托管猴头（houtou_serve）：幂等（已托管 → 等就绪返回当前状态）、自拉（spawn +
+/// 就绪等待）。bin 为
 /// 连接 arena 切片（随连接结束失效），此处 dupe 进 gpa 长生命周期。
-/// model 非空 → 真实 llama-server 后端（随包可执行，daemon 自 wukong 同目录
+/// model 非空 → 真实自研猴头后端（随包 `houtou` 可执行，daemon 自 wukong 同目录
 /// 解析、bin 不接）、GGUF 路径必需、n_ctx 上下文长度（0 → daemon 缺省）、
 /// crash_after 须为 null（mock 专属注入概念）、须固定端口（无端口文件机制）。
 fn serveMonkey(s: *State, a: std.mem.Allocator, id: u64, bin: ?[]const u8, port: ?u16, crash_after: ?u64, model: ?[]const u8, n_ctx: u64) !ipc.HoutouServeOk {
     const real = model != null;
-    // 幂等：已托管（含收养）→ 等就绪后返回当前状态（重复 serve 不改配置）。
+    // 幂等：已托管 → 等就绪后返回当前状态（重复 serve 不改配置）。
     if (s.monkey.want_running) {
         _ = waitMonkeyReady(s);
         return currentServeOk(s, a, id);
     }
-    // 收养校验：端口文件存在且端口匹配（未指定端口则任意）→ 健康探测 →
-    // 收养（pid=-1，外部进程；不监督不回收）。失败 → 删端口文件走自拉。
-    if (platform.readPortFile(s.paths.houtou_port)) |ep| {
-        if (port == null or port.? == ep) {
-            if (monkeyHealthyAt(s, ep)) {
-                s.monkey.want_running = true;
-                s.monkey.pid = -1;
-                s.monkey.healthy = true;
-                s.monkey.port = ep;
-                if (s.monkey.bin) |old| {
-                    s.gpa.free(old);
-                    s.monkey.bin = null;
-                }
-                s.monkey.fixed_port = null;
-                s.monkey.crash_after = 0;
-                s.monkey.real = false;
-                if (s.monkey.model) |old| s.gpa.free(old);
-                s.monkey.model = null;
-                s.monkey.n_ctx = 0;
-                s.monkey.restarts = 0;
-                s.monkey.restart_after = null;
-                s.monkey.last_health_at = Io.Timestamp.now(s.io, .awake);
-                s.log.log("houtou: adopted external pid port={d}", .{ep});
-                return currentServeOk(s, a, id);
-            }
-        }
-        platform.unlinkPath(s.paths.houtou_port);
-    } else |_| {}
-    // 自拉：mock 缺省 → 兄弟 wukong-mock-houtou；真实后端 → 随包 llama-server
+    // 无收养（2026-10 定形）：daemon 只管理自己 spawn 的猴头进程，不支持用户
+    // 自管引擎——不收养、不共享、不回收外部进程。端口被无关进程占用时两种
+    // 结果都走"不收养"：bind 冲突 → spawn 失败 → want_running=false 返回错误；
+    // 或（后端带 SO_REUSEPORT 时）spawn 成功但健康探测失败 → 重启退避 →
+    // max_restarts 放弃。两种路径都不杀外部进程、不自动换端口。端口文件只是
+    // 本 runtime 的内部状态记录（动态端口学习），不是外部引擎发现机制。
+    // 自拉：mock 缺省 → 兄弟 wukong-mock-houtou；真实后端 → 随包自研 `houtou`
     // （env WUKONG_HOUTOU_BIN 覆盖，否则 wukong 同目录兄弟可执行）→ 置托管目标 → spawn。
     const new_bin = if (real) try resolveMonkey(s, s.gpa) else if (bin) |b| try s.gpa.dupe(u8, b) else try platform.siblingExePath(s.gpa, "wukong-mock-houtou");
     if (s.monkey.bin) |old| s.gpa.free(old);
@@ -1529,7 +1560,7 @@ fn spawnMonkey(s: *State) !void {
     platform.unlinkPath(s.paths.houtou_port); // 陈旧端口文件清掉（spawn 后学习新的）
     const a = s.gpa;
     const bin = s.monkey.bin orelse return error.HoutouBinMissing;
-    // 真实 llama-server 后端：llama-server 无端口文件机制（固定端口直连）。
+    // 真实自研猴头后端：当前无端口文件机制（固定端口直连）。
     // argv：--host 127.0.0.1 --port <p> -m <model> -c <n_ctx>；就绪判定 =
     // waitMonkeyReady 对固定端口健康探测（spawn 后 port = fixed_port）。
     if (s.monkey.real) {
@@ -1605,7 +1636,7 @@ fn waitMonkeyReady(s: *State) bool {
     const start = Io.Timestamp.now(s.io, .awake);
     while (true) {
         if (s.shutdown.load(.acquire)) return false;
-        if (s.monkey.pid <= 0) return s.monkey.healthy; // 收养/无：以现有健康为准
+        if (s.monkey.pid == 0) return false; // 未托管：不健康
         if (s.monkey.port == null and platform.fileExists(s.paths.houtou_port)) {
             s.monkey.port = platform.readPortFile(s.paths.houtou_port) catch null;
         }
@@ -1656,7 +1687,7 @@ fn statusMonkey(s: *State, a: std.mem.Allocator, id: u64) ipc.HoutouStatusOk {
 }
 
 /// 猴头监督步进（reaperStep 末尾，每轮）：崩溃检测 + 健康轮询 + 自动重启。
-/// 只监督 daemon 派生（pid>0）；收养（pid=-1）只轮询健康。健康轮询 throttle
+/// 只监督 daemon 派生（pid>0）。健康轮询 throttle
 /// 到 houtou_health_interval_ms；崩溃后延迟 houtou_restart_backoff_ms 再拉起，
 /// restarts > max_restarts 放弃（want_running=false，等 exit-empty 收场）。
 /// shutdown 期间只收尸不重启（destroyStep 已 SIGTERM，退出回收归它）。
@@ -1681,16 +1712,6 @@ fn monkeyStep(s: *State) void {
             s.monkey.want_running = false;
             return;
         };
-        return;
-    }
-    if (s.monkey.pid == -1) {
-        // 收养：只轮询健康（外部进程生命周期不归我们管）。
-        if (msSince(s.monkey.last_health_at, now) >= houtou_health_interval_ms) {
-            s.monkey.last_health_at = now;
-            const was = s.monkey.healthy;
-            s.monkey.healthy = if (s.monkey.port) |p| monkeyHealthyAt(s, p) else false;
-            if (was != s.monkey.healthy) s.log.log("houtou: adopted healthy={}", .{s.monkey.healthy});
-        }
         return;
     }
     if (s.monkey.pid == 0) {
@@ -1771,6 +1792,36 @@ fn findTask(s: *State, task_id: u64) ?*Task {
         if (t.id == task_id) return t;
     }
     return null;
+}
+
+/// 收集以 parent_id 为根的子树中所有未终结任务（BFS，不含 parent_id 自身）。
+/// 结果存入 buf，返回实际数量。用于 kill 父时级联杀子。
+fn collectSubtree(s: *State, parent_id: u64, buf: []u64) usize {
+    var count: usize = 0;
+    var queue: [max_tasks]u64 = undefined;
+    var head: usize = 0;
+    var tail: usize = 0;
+    // 初始：父任务入队
+    queue[tail] = parent_id;
+    tail += 1;
+    while (head < tail) : (head += 1) {
+        const cur = queue[head];
+        // 遍历所有任务，找出 parent_id == cur 的
+        for (s.tasks.items) |t| {
+            if (t.parent_id == cur and !t.exited) {
+                // 加入结果和队列（继续向下搜索）
+                if (count < buf.len) {
+                    buf[count] = t.id;
+                    count += 1;
+                }
+                if (tail < queue.len) {
+                    queue[tail] = t.id;
+                    tail += 1;
+                }
+            }
+        }
+    }
+    return count;
 }
 
 /// 从台账恢复一个历史任务对象（M5 扩展：per-task 事件视图跨重启）。
@@ -2033,7 +2084,6 @@ fn checkExit(s: *State) void {
     if (s.ever_connected) {
         // exit-empty 闸门：active==0 且无运行任务；另有 daemon 派生的猴头
         // （want_running && pid>0）在监管中时不得空窗退出（FR-2：托管期常驻）。
-        // 收养的脑（pid=-1）不阻塞退出——外部进程生命周期不归我们管。
         if (s.active == 0 and s.running_tasks == 0 and !(s.monkey.want_running and s.monkey.pid > 0)) {
             const base = s.last_empty_at orelse now;
             s.last_empty_at = base;

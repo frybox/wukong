@@ -52,11 +52,13 @@ pub const Request = union(enum) {
     session_create: struct { id: u64, name: []const u8 },
     attach: struct { id: u64, session_id: u64, since: u64 },
     detach: struct { id: u64 },
-    /// houtou托管（FR-2）：spawn / 收养校验 / 动态端口学习（daemon 侧监管）。
+    /// 会话关闭：关闭指定会话下所有任务，触发 agent 实例退出（非 detach）。
+    session_close: struct { id: u64, session_id: u64 },
+    /// houtou托管（FR-2）：spawn / 动态端口学习（daemon 侧监管）。
     /// bin 缺省 → wukong-mock-houtou（兄弟可执行）；port 缺省 → 动态端口学习；
     /// crash_after 仅 mock 透传（崩溃重启验证）。
-    /// model 非空 → 真实 llama-server 后端（FR-2 扩展）：模型路径 + n_ctx 上下文
-    /// 长度（0 → daemon 缺省）；llama-server 为随包可执行（daemon 从 wukong 同目录
+    /// model 非空 → 真实自研猴头后端（FR-2 扩展）：模型路径 + n_ctx 上下文
+    /// 长度（0 → daemon 缺省）；随包 `houtou` 可执行（daemon 从 wukong 同目录
     /// 解析，bin 不接）、须显式固定端口（无 --port-file → 按固定端口健康探测）、
     /// crash_after 不适用（真实后端无崩溃注入概念）。
     houtou_serve: struct {
@@ -116,7 +118,7 @@ pub const SessionSummary = struct {
     events: u64,
 };
 
-/// houtou托管应答（houtou_serve_ok；pid：>0=daemon 派生、-1=收养外部、0=无）。
+/// houtou托管应答（houtou_serve_ok；pid：>0=daemon 派生、0=无）。
 pub const HoutouServeOk = struct {
     id: u64,
     /// 可达 base_url（动态端口未就绪 → "-"）。
@@ -183,6 +185,8 @@ pub const Response = union(enum) {
     session_created: struct { id: u64, session_id: u64 },
     attach_ok: struct { id: u64, session_id: u64 },
     detach_ok: struct { id: u64, session_id: u64 },
+    /// 会话关闭应答。
+    session_close_ok: struct { id: u64, session_id: u64 },
     /// houtou托管应答（FR-2）。
     houtou_serve_ok: HoutouServeOk,
     /// houtou状态应答（FR-2）。
@@ -313,6 +317,12 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
     if (std.mem.eql(u8, type_name, "detach")) {
         return .{ .detach = .{ .id = try reqId(obj) } };
     }
+    if (std.mem.eql(u8, type_name, "session_close")) {
+        return .{ .session_close = .{
+            .id = try reqId(obj),
+            .session_id = try intField(obj.get("session_id") orelse return error.InvalidParams, u64),
+        } };
+    }
     if (std.mem.eql(u8, type_name, "houtou_serve")) {
         // bin 可选（缺省 → wukong-mock-houtou 兄弟可执行）；显式 null 等同缺省
         const bin: ?[]const u8 = if (obj.get("bin")) |v|
@@ -329,7 +339,7 @@ pub fn parseRequest(a: std.mem.Allocator, line: []const u8) Error!Request {
             if (v == .null) null else try intField(v, u64)
         else
             null;
-        // model/n_ctx 可选（真实 llama-server 后端：model 非空即真实，n_ctx
+        // model/n_ctx 可选（真实自研猴头后端：model 非空即真实，n_ctx
         // 缺省 0 → daemon 缺省上下文）
         const model: ?[]const u8 = if (obj.get("model")) |v|
             if (v == .null) null else if (v != .string) return error.InvalidParams else v.string
@@ -633,6 +643,7 @@ pub fn requestLine(a: std.mem.Allocator, req: Request) ![]u8 {
         .session_create => |s| std.json.Stringify.valueAlloc(a, .{ .type = "session_create", .id = s.id, .name = s.name }, SO),
         .attach => |t| std.json.Stringify.valueAlloc(a, .{ .type = "attach", .id = t.id, .session_id = t.session_id, .since = t.since }, SO),
         .detach => |d| std.json.Stringify.valueAlloc(a, .{ .type = "detach", .id = d.id }, SO),
+        .session_close => |sc| std.json.Stringify.valueAlloc(a, .{ .type = "session_close", .id = sc.id, .session_id = sc.session_id }, SO),
         .houtou_serve => |b| std.json.Stringify.valueAlloc(a, .{ .type = "houtou_serve", .id = b.id, .bin = b.bin, .port = b.port, .crash_after = b.crash_after, .model = b.model, .n_ctx = b.n_ctx }, SO),
         .houtou_status => |s| std.json.Stringify.valueAlloc(a, .{ .type = "houtou_status", .id = s.id }, SO),
         .model_list => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_list", .id = m.id }, SO),
@@ -664,6 +675,7 @@ pub fn responseLine(a: std.mem.Allocator, resp: Response) ![]u8 {
         .session_created => |s| std.json.Stringify.valueAlloc(a, .{ .type = "session_created", .id = s.id, .session_id = s.session_id }, SO),
         .attach_ok => |s| std.json.Stringify.valueAlloc(a, .{ .type = "attach_ok", .id = s.id, .session_id = s.session_id }, SO),
         .detach_ok => |s| std.json.Stringify.valueAlloc(a, .{ .type = "detach_ok", .id = s.id, .session_id = s.session_id }, SO),
+        .session_close_ok => |s| std.json.Stringify.valueAlloc(a, .{ .type = "session_close_ok", .id = s.id, .session_id = s.session_id }, SO),
         .houtou_serve_ok => |b| std.json.Stringify.valueAlloc(a, .{ .type = "houtou_serve_ok", .id = b.id, .url = b.url, .pid = b.pid, .healthy = b.healthy, .restarts = b.restarts }, SO),
         .houtou_status_ok => |b| std.json.Stringify.valueAlloc(a, .{ .type = "houtou_status_ok", .id = b.id, .want_running = b.want_running, .url = b.url, .pid = b.pid, .healthy = b.healthy, .restarts = b.restarts, .model = b.model }, SO),
         .model_list_ok => |m| std.json.Stringify.valueAlloc(a, .{ .type = "model_list_ok", .id = m.id, .models = m.models }, SO),
@@ -947,7 +959,7 @@ test "parseRequest：houtou_serve/houtou_status" {
     try testing.expect(s3.houtou_serve.port == null);
     try testing.expect(s3.houtou_serve.crash_after == null);
 
-    // 真实 llama-server 后端（FR-2 扩展）：model 非空即真实（随包解析，不接
+    // 真实自研猴头后端（FR-2 扩展）：model 非空即真实（随包解析，不接
     // bin），n_ctx/port 透传
     const s4 = try parseRequest(a, "{\"type\":\"houtou_serve\",\"id\":4,\"port\":18100,\"model\":\"/m/tiny.gguf\",\"n_ctx\":2048}");
     try testing.expect(s4.houtou_serve.bin == null);
@@ -997,7 +1009,7 @@ test "parseResponse：houtou_serve_ok/houtou_status_ok" {
     try testing.expect(s.houtou_serve_ok.healthy);
     try testing.expectEqual(@as(u64, 2), s.houtou_serve_ok.restarts);
 
-    // url 缺省 → null（未托管/动态端口未就绪）；pid=-1 收养哨兵
+    // url 缺省 → null（未托管/动态端口未就绪）
     const st = try parseResponse(a, "{\"type\":\"houtou_status_ok\",\"id\":2,\"want_running\":false,\"pid\":-1,\"healthy\":false,\"restarts\":0}");
     try testing.expect(st == .houtou_status_ok);
     try testing.expect(!st.houtou_status_ok.want_running);
