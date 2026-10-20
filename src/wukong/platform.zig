@@ -27,7 +27,8 @@ pub const Ucred = extern struct {
 
 /// 运行期路径（§13.2：socket $XDG_RUNTIME_DIR/wukong.sock，回退
 /// /tmp/wukong-<uid>/wukong.sock，目录 0700；锁文件挂同目录；houtou端口
-/// 文件 <dir>/houtou.port 供托管校验/收养与动态端口学习，FR-2）。
+/// 文件 <dir>/houtou.port 供动态端口学习（本 runtime 内部状态记录，非外部
+/// 引擎发现机制），FR-2）。
 pub const Paths = struct {
     dir: []u8,
     socket: []u8,
@@ -132,8 +133,9 @@ pub fn fileExists(path: []const u8) bool {
     return std.os.linux.errno(rc) == .SUCCESS;
 }
 
-/// 读取端口文件 → 端口号（houtou动态端口学习/收养校验：<dir>/houtou.port，
-/// FR-2）。内容为十进制端口 + 可选空白；缺失/非法/0 → InvalidArgument。
+/// 读取端口文件 → 端口号（houtou动态端口学习（本 runtime 内部状态记录，非外部
+/// 引擎发现机制）：<dir>/houtou.port，FR-2）。内容为十进制端口 + 可选空白；
+/// 缺失/非法/0 → InvalidArgument。
 pub fn readPortFile(path: []const u8) anyerror!u16 {
     if (builtin.os.tag != .linux) return error.NotSupported;
     var pb: [std.fs.max_path_bytes]u8 = undefined;

@@ -92,7 +92,7 @@ pub fn build(b: *std.Build) void {
     b.step("build-bench", "构建 wukong-bench（测试件，不安装）").dependOn(&b.addInstallArtifact(bench, .{}).step);
 
     // houtou mock（阶段 3 FR-2 验证底座）：真协议形态的 OpenAI 兼容 SSE server。
-    // 测试件，不安装：`zig build build-mock` 构建；e2e / llama-server 托管验证用
+    // 测试件，不安装：`zig build build-mock` 构建；e2e / 真实猴头托管验证用
     // （测试内嵌时经 @import 直接 import mock_houtou.zig，不依赖本产物）。
     const mock_houtou = b.addExecutable(.{
         .name = "wukong-mock-houtou",

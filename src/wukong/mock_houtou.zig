@@ -1,6 +1,6 @@
 // wukong houtou mock —— 真协议形态的 OpenAI 兼容 mock server（阶段 3 FR-2 验证底座）
 //
-// 与 llama-server 的 OpenAI 兼容端点同协议形状：GET /health -> 200；
+// 与自研 `houtou` 的 OpenAI 兼容端点同协议形状：GET /health -> 200；
 // POST /v1/chat/completions (stream=true) -> text/event-stream，SSE 逐帧回
 // choices[0].delta.content，末帧 [DONE]。决策协议与 houtou.zig 一致：
 //   user content = 决策状态 JSON {"plan":[...],"step_idx":N,"last_code":X,"task":"..."}
@@ -12,9 +12,9 @@
 // 两种用途：
 //   1. 测试内嵌（import 本文件）：Server.start(io, a, options) 在进程内起
 //      监听线程，供 houtou.zig 客户端单测做真 HTTP+SSE 往返。
-//   2. 独立可执行（zig build 产物 wukong-mock-houtou）：供 e2e / llama-server
+//   2. 独立可执行（zig build 产物 wukong-mock-houtou）：供 e2e / 真实猴头
 //      托管验证——--port-file=<路径> 写出监听端口；--port=<端口> 固定监听端口
-//      （llama-server 托管验证用）；--crash-after=<N> 累计 N 次 chat 后以退出码
+//      （真实猴头托管验证用）；--crash-after=<N> 累计 N 次 chat 后以退出码
 //      1 崩溃（daemon 崩溃重启判定）；--model=<名> 透传模型名（thinking 回显
 //      证明）；--log-file=<路径> 每次 chat 追加一行 "<model>\t<决策 JSON>"
 //      （e2e 证明决策经真实 HTTP+SSE 往返）。常驻时挂起至 SIGTERM。
@@ -400,7 +400,7 @@ pub fn main(init: std.process.Init) !void {
     std.process.exit(run(&init));
 }
 
-/// 独立进程入口（e2e / llama-server 托管验证）：
+/// 独立进程入口（e2e / 真实猴头托管验证）：
 ///   --port-file=<路径> 写出监听端口；--port=<端口> 固定监听端口（托管验证用）；
 ///   --crash-after=<N> 累计 N 次 chat 后崩溃；--model=<名> 仅透传（thinking
 ///   回显证明）。常驻直至 SIGTERM。

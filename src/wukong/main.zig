@@ -697,8 +697,8 @@ fn modelCommand(root: *const std.process.Init, lang: i18n.Lang) u8 {
                 return 2;
             }
         }
-        // 真实 llama-server 后端（model_arg 非空即真实）：须显式固定端口（llama-server
-        // 无 --port-file，daemon 按固定端口健康探测）；llama-server 为随包可执行
+        // 真实自研猴头后端（model_arg 非空即真实）：须显式固定端口（自研猴头
+        // 无 --port-file，daemon 按固定端口健康探测）；随包 `houtou` 可执行
         // （daemon 自 wukong 同目录解析，不接受 --bin）；crash_after 为 mock 专属
         // 崩溃注入，真实后端不接受。mock 模式不接受 --model 之外的真实参数。
         if (model_arg != null) {

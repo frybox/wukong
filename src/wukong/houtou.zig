@@ -1,7 +1,7 @@
 // wukong houtou —— 薄 OpenAI 兼容客户端（架构设计 §13.4，FR-2）
 //
-// 与houtou（llama-server 的 OpenAI 兼容端点，或本仓库 mock wukong-mock-houtou）对话：
-//   health()          GET  {base}/health        → 200 即健康（llama-server 判定）
+// 与自研 `houtou` 的 OpenAI 兼容端点（或本仓库测试替身 wukong-mock-houtou）对话：
+//   health()          GET  {base}/health        → 200 即健康（自研猴头判定）
 //   chat()            POST {base}/v1/chat/completions (stream=true) SSE 逐帧消费，累积 content
 //   parseDecision()   把 LLM 回复的决策 JSON 文本解析为 LlmDecision{thinking, action}
 //

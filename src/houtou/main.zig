@@ -3,7 +3,7 @@
 // 工程形态（架构设计 §14.2/§14.3/§14.6）：src/houtou/ 独立子项目，与 src/wukong 并列，
 // 编译成 <OS>_<架构>_<后端> 变体。本文件是 CPU 变体（x86_64-linux-cpu）的
 // **桩实现**：假定真引擎已在此文件就位、到时替换；现在只复刻与 daemon 的
-// 接口契约（真实 llama-server 后端的 argv 形态 + OpenAI 兼容 SSE 面），
+// 接口契约（自研猴头后端的 argv 形态 + OpenAI 兼容 SSE 面），
 // 让 wukong「判断→符号链接→daemon 启动→握手→eval」整条链路可本地跑通。
 //
 // 接口契约（与 daemon.zig spawnHoutou 真实后端分支、houtou.zig 客户端一致）：
@@ -193,7 +193,7 @@ pub fn main(init: std.process.Init) !void {
     std.process.exit(run(&init));
 }
 
-/// 进程入口：llama-server 形态 argv（daemon 真实后端分支）。
+/// 进程入口：自研猴头 argv 面（--host/--port/-m/-c）（daemon 真实后端分支）。
 ///   --host <h> --port <p> -m <model> -c <n_ctx>
 /// 常驻直至 SIGTERM（daemon 退出回收路径击杀）。
 pub fn run(root: *const std.process.Init) u8 {
