@@ -33,8 +33,8 @@ pub const Sig = enum {
     USR2,
 
     pub fn fromName(s: []const u8) ?Sig {
-        inline for (@typeInfo(Sig).@"enum".fields) |f| {
-            if (std.mem.eql(u8, s, f.name)) return @field(Sig, f.name);
+        inline for (@typeInfo(Sig).@"enum".field_names) |fname| {
+            if (std.mem.eql(u8, s, fname[0..])) return @field(Sig, fname[0..]);
         }
         return null;
     }

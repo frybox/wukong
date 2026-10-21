@@ -12,7 +12,7 @@
 # 退出码 0 = 全部量测完成且过基线。
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-ZIG="${ZIG:-/home/jzjian/software/zig-x86_64-linux-0.16.0/zig}"
+ZIG="${ZIG:-/home/jzjian/software/zig-x86_64-linux-0.17.0/zig}"
 WORK=/tmp/wukong_m25d9_bench
 rm -rf "$WORK"; mkdir -p "$WORK"
 PASS=0; FAIL=0

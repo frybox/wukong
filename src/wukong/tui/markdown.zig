@@ -14,9 +14,11 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const highlight = @import("highlight.zig");
 
-pub const c = @cImport({
-    @cInclude("md4c.h");
-});
+// zig 0.17: @cImport 随 C translation 移出编译器（"C Translation Moving to External Package"）。
+// md4c 的 C 符号仍由 build.zig 的 addCSourceFiles 编译链接；此处 C 绑定改用
+// `zig translate-c c-src/md4c/md4c.h` 生成（ABI 由工具保证，勿手改）。
+// 重新生成：zig translate-c c-src/md4c/md4c.h > src/wukong/tui/md4c.zig
+pub const c = @import("md4c.zig");
 
 // ─────────────────────────── 数据模型 ───────────────────────────
 
@@ -156,7 +158,7 @@ pub fn parse(arena: std.mem.Allocator, src: []const u8) []const Block {
         .debug_log = null,
         .syntax = null,
     };
-    _ = c.md_parse(@ptrCast(src.ptr), @intCast(src.len), &parser, @ptrCast(&b));
+    _ = c.md_parse(@ptrCast(src.ptr), @intCast(src.len), @ptrCast(&parser), @ptrCast(&b));
     return b.doc.items;
 }
 
@@ -287,10 +289,10 @@ fn leaveSpanCb(st: c.MD_SPANTYPE, detail: ?*anyopaque, ud: ?*anyopaque) callconv
     return 0;
 }
 
-fn textCb(tt: c.MD_TEXTTYPE, data: ?[*]const u8, size: c.MD_SIZE, ud: ?*anyopaque) callconv(.c) c_int {
+fn textCb(tt: c.MD_TEXTTYPE, data: [*c]const u8, size: c.MD_SIZE, ud: ?*anyopaque) callconv(.c) c_int {
     const self: *Builder = @ptrCast(@alignCast(ud orelse return 0));
     if (self.oom) return 1;
-    const s = (data orelse return 0)[0..size];
+    const s = data[0..size];
     if (self.in_code) {
         self.code_buf.appendSlice(self.arena, s) catch {
             self.oom = true;

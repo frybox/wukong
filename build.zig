@@ -107,13 +107,13 @@ pub fn build(b: *std.Build) void {
 
     const run_bench = b.addRunArtifact(bench);
     run_bench.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_bench.addArgs(args);
+    run_bench.addPassthruArgs();
     const bench_step = b.step("bench", "运行 NFR-1 实例级往返延迟基准（直接 fork vs haomao JSONL）");
     bench_step.dependOn(&run_bench.step);
 
     const run_wukong = b.addRunArtifact(wukong);
     run_wukong.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_wukong.addArgs(args);
+    run_wukong.addPassthruArgs();
     const run_wukong_step = b.step("run-wukong", "运行 wukong");
     run_wukong_step.dependOn(&run_wukong.step);
 

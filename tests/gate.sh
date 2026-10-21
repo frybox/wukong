@@ -6,7 +6,7 @@
 # 用法: bash tests/gate.sh [wukong 路径] [mock 路径]
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-ZIG="${ZIG:-/home/jzjian/software/zig-x86_64-linux-0.16.0/zig}"
+ZIG="${ZIG:-/home/jzjian/software/zig-x86_64-linux-0.17.0/zig}"
 W="${1:-$REPO/zig-out/bin/wukong}"
 MOCK="${2:-$REPO/zig-out/bin/wukong-mock-houtou}"
 

@@ -253,7 +253,7 @@ pub const Client = struct {
                 const v = std.mem.trim(u8, l["content-length:".len..], " \t\r");
                 head.content_length = std.fmt.parseInt(usize, v, 10) catch return error.BadResponse;
             } else if (std.ascii.startsWithIgnoreCase(l, "transfer-encoding:")) {
-                if (std.ascii.indexOfIgnoreCase(l, "chunked") != null) head.chunked = true;
+                if (std.ascii.startsWithIgnoreCase(l, "chunked")) head.chunked = true;
             }
         }
         return .{ .status = status, .content_length = head.content_length, .chunked = head.chunked, .reader = reader };

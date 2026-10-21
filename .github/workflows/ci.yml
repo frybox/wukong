@@ -17,7 +17,7 @@ on:
   pull_request:
 
 env:
-  ZIG_VERSION: "0.16.0"
+  ZIG_VERSION: "0.17.0"
   # NFR-1 体积软量测参考值（2026-09-02 起为趋势指标，不作发布门）。
   # 2026-09-09 起 haomao 并入单一 wukong 可执行（产品方向 6.8 修订），
   # 独立 haomao 产物不再安装；单二进制体积以 wukong 本体量测（软指标）。

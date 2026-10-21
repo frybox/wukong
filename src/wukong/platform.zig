@@ -523,7 +523,7 @@ pub fn writeNb(fd: i32, data: []const u8) WriteResult {
 /// （signal 死亡折算 128+signo，与 shell 惯例一致）。ECHILD → null。
 pub fn reapNb(target_pid: i64) ?u32 {
     if (builtin.os.tag != .linux) return null;
-    var status: u32 = 0;
+    var status: i32 = 0; // 0.17: waitpid/wait4 的 status 由 u32 改 i32
     const rc = std.os.linux.waitpid(@intCast(target_pid), &status, std.os.linux.W.NOHANG);
     switch (std.os.linux.errno(rc)) {
         .SUCCESS => {},
@@ -531,9 +531,10 @@ pub fn reapNb(target_pid: i64) ?u32 {
         else => return null,
     }
     if (rc == 0) return null; // 仍存活
-    if (std.os.linux.W.IFEXITED(status)) return std.os.linux.W.EXITSTATUS(status);
-    if (std.os.linux.W.IFSIGNALED(status)) {
-        return 128 + @as(u32, @intFromEnum(std.os.linux.W.TERMSIG(status)));
+    const st: u32 = @bitCast(status); // W.* 宏入参仍为 u32
+    if (std.os.linux.W.IFEXITED(st)) return std.os.linux.W.EXITSTATUS(st);
+    if (std.os.linux.W.IFSIGNALED(st)) {
+        return 128 + @as(u32, @intFromEnum(std.os.linux.W.TERMSIG(st)));
     }
     return null;
 }
@@ -553,7 +554,7 @@ pub const ReapResult = struct {
 /// → null。CPU 换算：timeval{sec,usec} → 微秒 → 毫秒。
 pub fn reapNbRusage(target_pid: i64) ?ReapResult {
     if (builtin.os.tag != .linux) return null;
-    var status: u32 = 0;
+    var status: i32 = 0; // 0.17: wait4 的 status 由 u32 改 i32
     var usage: std.os.linux.rusage = undefined;
     const rc = std.os.linux.wait4(@intCast(target_pid), &status, std.os.linux.W.NOHANG, &usage);
     switch (std.os.linux.errno(rc)) {
@@ -561,10 +562,11 @@ pub fn reapNbRusage(target_pid: i64) ?ReapResult {
         else => return null, // ECHILD（已 reap / 不存在）按未退出处理
     }
     if (rc == 0) return null; // 仍存活
-    const code: u32 = if (std.os.linux.W.IFEXITED(status))
-        std.os.linux.W.EXITSTATUS(status)
-    else if (std.os.linux.W.IFSIGNALED(status))
-        128 + @as(u32, @intFromEnum(std.os.linux.W.TERMSIG(status)))
+    const st: u32 = @bitCast(status); // W.* 宏入参仍为 u32
+    const code: u32 = if (std.os.linux.W.IFEXITED(st))
+        std.os.linux.W.EXITSTATUS(st)
+    else if (std.os.linux.W.IFSIGNALED(st))
+        128 + @as(u32, @intFromEnum(std.os.linux.W.TERMSIG(st)))
     else
         return null;
     const utime_us = @as(i64, usage.utime.sec) * 1_000_000 + usage.utime.usec;

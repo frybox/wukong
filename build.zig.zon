@@ -6,12 +6,12 @@
         // 与 spikes/zig-spike/tui 同一版本同一缓存。zigimg/uucode 为
         // vaxis 的传递依赖，由 vaxis 自身 zon 声明（全局缓存命中）。
         .vaxis = .{
-            .url = "git+https://github.com/rockorager/libvaxis#c060d314930c5552b99a89278a6a695baf0352da",
-            .hash = "vaxis-0.6.0-BWNV_LC4CwBka_bJk8SOXqzCM-nyQH00jzdL0kUhGwRE",
+            .url = "git+https://github.com/rockorager/libvaxis#0a1f55da77dcf99d638cf409b0c439e1542996d5",
+            .hash = "vaxis-0.6.0-BWNV_K4WDQC9AopHvrPY98uwQwG2kATn91rbbjvTX-XR",
         },
     },
     .fingerprint = 0x11d3bda8dfcc497c,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     .paths = .{
         "build.zig",
         "build.zig.zon",
