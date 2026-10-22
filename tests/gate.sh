@@ -4,6 +4,7 @@
 # houtou_real/haomao pty/tui/i18n/sandbox/ledger/fd）→ crash 注入 → bench。任一环节失败 → 门红（exit 1），并打印
 # 失败清单。
 # 用法: bash tests/gate.sh [wukong 路径] [mock 路径]
+# 工具链钉：zig 0.17.0（与 build.zig.zon minimum_zig_version 一致）
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 ZIG="${ZIG:-/home/jzjian/software/zig-x86_64-linux-0.17.0/zig}"
