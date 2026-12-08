@@ -1,0 +1,26 @@
+Ruyi Core v0.1. A source file is exactly one M. The grammar is exhaustive. Parentheses are literal; | separates alternatives; * repeats the preceding symbol zero or more times; ? makes it optional. Lowercase words are reserved literals.
+
+M = (module N F*)
+F = (fn N (P*) T B)
+P = (N T)
+I = i32 | usize
+T = I | bool | (slice T)
+B = (block S*)
+S = (let N T E) | (var N T E) | (set N E) | (if E B B?) | (while E B) | (for N E B) | (return E)
+E = N | D | true | false | (int I D) | (add E E) | (gt E E) | (call N E*)
+
+Tokens are parentheses or maximal atoms delimited by parentheses, ASCII whitespace or file boundaries. Case matters. N matches [A-Za-z_][A-Za-z_0-9]* excluding reserved literals; D matches -?(0|[1-9][0-9]*), decimal. No comments.
+
+Functions have distinct module-local names. A call may target only the enclosing function or an earlier function. Its arguments match the declared parameter types in order and number; its type is the declared result. Evaluate operands left to right, pass values by value. Each call has fresh locals. The host selects the entry function and supplies typed arguments.
+
+Value names are separate from function names. Each binding must be fresh among visible values. Parameters are immutable, visible throughout the body. Each block introduces a scope and runs statements in order. let and var bind after evaluating their initializer; set replaces an existing var. Only var is mutable.
+
+Types match structurally and exactly. i32 ranges from -2^31 to 2^31-1; usize from 0 to 2^W-1 for target pointer width W in bits. A slice is a read-only view of an ordered sequence of elements of its declared type; copying a slice copies the view. The host keeps backing storage valid while views are in use.
+
+Check each E against its expected type if supplied. An initializer expects its declared type, set its target type, return the enclosing result type, each argument its parameter type. A name has its binding's type; true and false have type bool. Bare D requires an expected integer type. (int I D) has type I. In both forms the literal's value must fit its type.
+
+add takes two integers of the same type and returns their sum in that type; overflow traps and terminates execution. An expected integer result type determines its operand types; otherwise the first operand must type-check without an expectation and determines the second's type. gt returns bool, checks its first operand without an expectation, requires an integer, and expects the same type for its second operand; it tests strict greater-than.
+
+if evaluates a bool condition and executes the first block if true, otherwise the optional second block. while evaluates its bool condition, exits if false, otherwise runs its block and repeats. for evaluates its sequence once without an expected type; it must be a slice. For each element in order, bind N immutably to that element for that execution of B. Block locals are fresh on each entry. return immediately exits the current call with its operand's value.
+
+Static return rule: a statement guarantees return iff it is return or an if with two return-guaranteeing blocks. Such a statement must be last in its block. A block guarantees return iff its last statement guarantees return. Every function body must guarantee return. Check all blocks, including unselected branches.

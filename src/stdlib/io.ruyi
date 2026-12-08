@@ -1,0 +1,3 @@
+(module io
+  (fn read ((cap FileReadCap)) (result u8) (effects file.read)
+    (return (read_byte cap))))

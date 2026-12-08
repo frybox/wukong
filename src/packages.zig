@@ -1,0 +1,362 @@
+const std = @import("std");
+const sexpr = @import("sexpr.zig");
+const Node = sexpr.Node;
+const Text = []const u8;
+const Allocator = std.mem.Allocator;
+const Names = std.StringHashMapUnmanaged(void);
+const Symbols = std.StringHashMapUnmanaged(Text);
+
+extern "c" fn fopen([*:0]const u8, [*:0]const u8) ?*anyopaque;
+extern "c" fn fread([*]u8, usize, usize, *anyopaque) usize;
+extern "c" fn ferror(*anyopaque) c_int;
+extern "c" fn fclose(*anyopaque) c_int;
+
+const Pin = struct { path: Text, digest: Text, allows: Names };
+const Module = struct {
+    name: Text,
+    symbols: Symbols = .empty,
+    imports: std.StringHashMapUnmanaged(*Module) = .empty,
+    ready: bool = false,
+};
+
+fn same(x: Text, y: Text) bool {
+    return std.mem.eql(u8, x, y);
+}
+
+fn tag(n: Node, name: Text) bool {
+    return n.children.len != 0 and same(n.children[0].atom orelse return false, name);
+}
+
+const ident = sexpr.identifier;
+
+fn builtin(name: Text) ?Text {
+    if (same(name, "std.math")) return @embedFile("stdlib/math.ruyi");
+    if (same(name, "std.text")) return @embedFile("stdlib/text.ruyi");
+    if (same(name, "std.io")) return @embedFile("stdlib/io.ruyi");
+    return null;
+}
+
+fn relative(path: Text) bool {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |p| {
+        if (p.len == 0 or same(p, ".") or same(p, "..")) return false;
+        for (p) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-' and c != '.') return false;
+    }
+    return true;
+}
+
+const Context = struct {
+    a: Allocator,
+    dir: Text,
+    root: Text,
+    diag: *Text,
+    pins: std.StringHashMapUnmanaged(Pin) = .empty,
+    root_allows: Names = .empty,
+    modules: std.StringHashMapUnmanaged(*Module) = .empty,
+    manifest_loaded: bool = false,
+    prefix: Text = "ruyi_pkg_",
+    forms: std.ArrayList(Node) = .empty,
+
+    fn fail(c: *Context, comptime fmt: Text, args: anytype) error{InvalidPackage} {
+        c.diag.* = std.fmt.allocPrint(c.a, fmt, args) catch "package resolution failed";
+        return error.InvalidPackage;
+    }
+
+    fn read(c: *Context, path: Text) !Text {
+        const full = try std.fs.path.joinZ(c.a, &.{ c.dir, path });
+        const f = fopen(full, "rb") orelse return c.fail("cannot open {s}", .{full});
+        defer _ = fclose(f);
+        var data: std.ArrayList(u8) = .empty;
+        var buf: [8192]u8 = undefined;
+        while (true) {
+            const n = fread(&buf, 1, buf.len, f);
+            try data.appendSlice(c.a, buf[0..n]);
+            if (n < buf.len) break;
+        }
+        if (ferror(f) != 0) return c.fail("cannot read {s}", .{full});
+        return data.items;
+    }
+
+    fn parse(c: *Context, origin: Text, source: Text) !Node {
+        return sexpr.parseFile(c.a, origin, source, c.diag) catch |err| switch (err) {
+            error.InvalidSyntax => c.fail("{s}: {s}", .{ origin, c.diag.* }),
+            else => err,
+        };
+    }
+
+    fn allows(c: *Context, n: Node) !Names {
+        if (n.atom != null) return c.fail("expected dependency list in ruyi.pkg", .{});
+        var names: Names = .empty;
+        for (n.children) |item| {
+            const s = item.atom orelse "";
+            if (!ident(s)) return c.fail("invalid local dependency '{s}' in ruyi.pkg", .{s});
+            if ((try names.getOrPut(c.a, s)).found_existing) return c.fail("duplicate dependency '{s}' in ruyi.pkg", .{s});
+        }
+        return names;
+    }
+
+    fn checkAllows(c: *Context, names: *const Names) !void {
+        var it = names.keyIterator();
+        while (it.next()) |name| if (!c.pins.contains(name.*)) return c.fail("no package pin for '{s}' in ruyi.pkg", .{name.*});
+    }
+
+    fn loadManifest(c: *Context) !void {
+        const n = try c.parse("ruyi.pkg", try c.read("ruyi.pkg"));
+        if (!tag(n, "packages")) return c.fail("expected (packages ...) in ruyi.pkg", .{});
+        var has_root = false;
+        var paths: Names = .empty;
+        for (n.children[1..]) |row| {
+            const r = row.children;
+            if (tag(row, "root") and r.len == 3) {
+                if (has_root) return c.fail("duplicate root in ruyi.pkg", .{});
+                if (!same(r[1].atom orelse "", c.root)) return c.fail("ruyi.pkg root must name module '{s}'", .{c.root});
+                c.root_allows = try c.allows(r[2]);
+                has_root = true;
+            } else if (tag(row, "pkg") and r.len == 5) {
+                const name = r[1].atom orelse "";
+                const path = r[2].atom orelse "";
+                const digest = r[3].atom orelse "";
+                if (!ident(name) or same(name, c.root)) return c.fail("invalid package name '{s}' in ruyi.pkg", .{name});
+                if (!relative(path)) return c.fail("invalid package path '{s}' in ruyi.pkg", .{path});
+                if (digest.len != 64) return c.fail("invalid SHA-256 pin for '{s}'", .{name});
+                for (digest) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return c.fail("invalid SHA-256 pin for '{s}'", .{name});
+                if ((try paths.getOrPut(c.a, path)).found_existing) return c.fail("duplicate package path '{s}'", .{path});
+                const entry = try c.pins.getOrPut(c.a, name);
+                if (entry.found_existing) return c.fail("duplicate package pin '{s}'", .{name});
+                entry.value_ptr.* = .{ .path = path, .digest = digest, .allows = try c.allows(r[4]) };
+            } else return c.fail("invalid ruyi.pkg entry", .{});
+        }
+        if (!has_root) return c.fail("missing root in ruyi.pkg", .{});
+        try c.checkAllows(&c.root_allows);
+        var it = c.pins.valueIterator();
+        while (it.next()) |pin| try c.checkAllows(&pin.allows);
+        c.manifest_loaded = true;
+    }
+
+    fn dependency(c: *Context, owner: *Module, alias: Text) anyerror!*Module {
+        const embedded = builtin(alias);
+        if (embedded == null) {
+            if (!ident(alias)) return c.fail("unknown package '{s}'", .{alias});
+            if (!c.manifest_loaded) try c.loadManifest();
+            const permitted = if (same(owner.name, c.root)) &c.root_allows else &c.pins.getPtr(owner.name).?.allows;
+            if (!permitted.contains(alias)) return c.fail("module '{s}' has undeclared dependency '{s}'", .{ owner.name, alias });
+        }
+        if (c.modules.get(alias)) |m| {
+            if (!m.ready) return c.fail("package import cycle from '{s}' to '{s}'", .{ owner.name, alias });
+            return m;
+        }
+        const src = embedded orelse blk: {
+            const pin = c.pins.get(alias).?;
+            const bytes = try c.read(pin.path);
+            var hash: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
+            if (!same(&std.fmt.bytesToHex(hash, .lower), pin.digest)) return c.fail("SHA-256 mismatch for '{s}' ({s})", .{ alias, pin.path });
+            break :blk bytes;
+        };
+        const tree = try c.parse(alias, src);
+        const expected = if (embedded != null) alias[4..] else alias;
+        if (!tag(tree, "module") or tree.children.len < 2 or !same(tree.children[1].atom orelse "", expected)) return c.fail("package '{s}' must declare module '{s}'", .{ alias, expected });
+        const m = try c.a.create(Module);
+        m.* = .{ .name = alias };
+        const index = c.modules.count();
+        try c.modules.put(c.a, alias, m);
+        try c.lower(m, tree, index);
+        m.ready = true;
+        return m;
+    }
+
+    fn target(c: *Context, m: *Module, name: Text) !Text {
+        if (std.mem.lastIndexOfScalar(u8, name, '.')) |split| {
+            const alias = name[0..split];
+            const dep = m.imports.get(alias) orelse return c.fail("module '{s}' did not import '{s}'", .{ m.name, alias });
+            return dep.symbols.get(name[split + 1 ..]) orelse c.fail("unknown package function '{s}'", .{name});
+        }
+        return m.symbols.get(name) orelse c.fail("unknown function '{s}' in module '{s}'", .{ name, m.name });
+    }
+
+    fn linkFunction(c: *Context, m: *Module, form: Node, flat_name: Text) !void {
+        form.children[1].atom = flat_name;
+        // `call` is reserved, so only a call expression can legally have this head.
+        var pending: std.ArrayList(Node) = .empty;
+        defer pending.deinit(c.a);
+        if (form.children.len > 4) {
+            const start: usize = if (tag(form.children[4], "effects")) 5 else 4;
+            try pending.appendSlice(c.a, form.children[start..]);
+        }
+        while (pending.pop()) |node| {
+            if (tag(node, "call") and node.children.len > 1) {
+                const target_node = &node.children[1];
+                target_node.atom = try c.target(m, target_node.atom orelse "");
+            }
+            for (node.children) |child| if (child.atom == null) try pending.append(c.a, child);
+        }
+        try c.forms.append(c.a, form);
+    }
+
+    fn lower(c: *Context, m: *Module, tree: Node, index: ?usize) anyerror!void {
+        for (tree.children[2..]) |form| {
+            if (tag(form, "import")) {
+                if (form.children.len != 2 or form.children[1].atom == null) return c.fail("expected (import alias) in '{s}'", .{m.name});
+                const alias = form.children[1].atom.?;
+                if (m.imports.contains(alias)) return c.fail("duplicate import '{s}' in '{s}'", .{ alias, m.name });
+                try m.imports.put(c.a, alias, try c.dependency(m, alias));
+            } else if (!tag(form, "fn")) return c.fail("expected fn or import in '{s}'", .{m.name});
+        }
+        for (tree.children[2..]) |form| {
+            if (!tag(form, "fn")) continue;
+            const name = if (form.children.len > 1) form.children[1].atom orelse "" else "";
+            if (!ident(name)) return c.fail("invalid function name in '{s}'", .{m.name});
+            if (m.symbols.contains(name)) return c.fail("duplicate function '{s}' in '{s}'", .{ name, m.name });
+            const flat = if (index) |n| try std.fmt.allocPrint(c.a, "{s}{d}_{s}", .{ c.prefix, n, name }) else name;
+            try m.symbols.put(c.a, name, flat);
+            try c.linkFunction(m, form, flat);
+        }
+    }
+
+    fn run(c: *Context, path: Text, source: Text) !Node {
+        var tree = try sexpr.parseFile(c.a, path, source, c.diag);
+        if (!tag(tree, "module") or tree.children.len < 2 or tree.children[1].atom == null) return c.fail("expected (module name ...)", .{});
+        c.root = tree.children[1].atom.?;
+        var has_import = false;
+        for (tree.children[2..]) |form| {
+            if (tag(form, "import")) has_import = true;
+            if (tag(form, "fn") and form.children.len > 1) {
+                const name = form.children[1].atom orelse continue;
+                if (std.mem.startsWith(u8, name, c.prefix)) {
+                    var end = c.prefix.len;
+                    while (end < name.len and name[end] == '_') end += 1;
+                    c.prefix = try std.mem.concat(c.a, u8, &.{ name[0..end], "_" });
+                }
+            }
+        }
+        if (!has_import and std.mem.indexOfScalar(u8, source, '.') == null) return tree;
+        var root = Module{ .name = c.root };
+        try c.forms.appendSlice(c.a, tree.children[0..2]);
+        try c.lower(&root, tree, null);
+        tree.children = try c.forms.toOwnedSlice(c.a);
+        return tree;
+    }
+};
+
+/// The returned tree and borrowed source text live in the caller's compilation arena.
+pub fn resolveTree(arena: Allocator, path: Text, source: Text, diag: *Text) !Node {
+    diag.* = "";
+    var c = Context{ .a = arena, .dir = std.fs.path.dirname(path) orelse ".", .root = "", .diag = diag };
+    return c.run(path, source);
+}
+
+// Canonical rendering for the package graph assertions below.
+fn render(a: Allocator, out: *std.ArrayList(u8), n: Node) Allocator.Error!void {
+    if (n.atom) |text| return out.appendSlice(a, text);
+    try out.append(a, '(');
+    for (n.children, 0..) |child, i| {
+        if (i > 0) try out.append(a, ' ');
+        try render(a, out, child);
+    }
+    try out.append(a, ')');
+}
+
+fn resolve(a: Allocator, path: Text, src: Text, diag: *Text) !Text {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var detail: Text = "";
+    const tree = resolveTree(arena.allocator(), path, src, &detail) catch |err| {
+        diag.* = try a.dupe(u8, detail);
+        return err;
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try render(a, &out, tree);
+    return out.toOwnedSlice(a);
+}
+
+test "embedded modules preserve root names and require direct imports" {
+    const a = std.testing.allocator;
+    var diag: Text = "";
+    const src = "(module root (import std.math) (import std.io) (fn ruyi_pkg_0_square_i32 () i32 (let square i32 (call std.math.square_i32 4)) (return square)))";
+    const flat = try resolve(a, "root.ruyi", src, &diag);
+    defer a.free(flat);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(fn ruyi_pkg_0_square_i32 ()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(call ruyi_pkg__0_square_i32 4)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(effects file.read)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(import") == null);
+    const cases = [_]struct { Text, Text }{
+        .{ "(module root (fn f () i32 (return (call std.math.max_i32 1 2))))", "did not import" },
+        .{ "(module root (import std.math) (fn f () i32 (return (call std.math.missing))))", "unknown package function" },
+        .{ "(module root (import std.math) (fn f () i32 (return (call ruyi_pkg_0_min_i32 1 2))))", "unknown function" },
+        .{ "(module root (import std.math) (import std.math))", "duplicate import" },
+        .{ "(module root (import std.unknown))", "unknown package" },
+    };
+    for (cases) |case| {
+        try std.testing.expectError(error.InvalidPackage, resolve(a, "root.ruyi", case[0], &diag));
+        defer a.free(diag);
+        try std.testing.expect(std.mem.indexOf(u8, diag, case[1]) != null);
+    }
+}
+
+const Fixture = struct {
+    dir: std.Io.Dir,
+    a: Allocator,
+    root_path: Text,
+    root_source: Text = "(module app (import left) (import right) (fn run () i32 (return (+ (call left.f) (call right.f)))))",
+
+    fn write(f: Fixture, path: Text, bytes: Text) !void {
+        try f.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = bytes });
+    }
+
+    fn pin(f: Fixture, alias: Text, source: Text, deps: Text) !Text {
+        const path = try std.mem.concat(f.a, u8, &.{ alias, ".ruyi" });
+        try f.write(path, source);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
+        return std.fmt.allocPrint(f.a, "(pkg {s} {s} {s} ({s}))", .{ alias, path, std.fmt.bytesToHex(digest, .lower), deps });
+    }
+
+    fn manifest(f: Fixture, root: Text, rows: []const Text) !void {
+        const all = try std.mem.join(f.a, " ", rows);
+        try f.write("ruyi.pkg", try std.fmt.allocPrint(f.a, "(packages (root app ({s})) {s})", .{ root, all }));
+    }
+
+    fn reject(f: Fixture, expected: Text) !void {
+        var diag: Text = "";
+        try std.testing.expectError(error.InvalidPackage, resolve(f.a, f.root_path, f.root_source, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag, expected) != null);
+    }
+};
+
+test "local graph is content-pinned, deduplicated, deterministic and scoped" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const dir = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const f = Fixture{ .dir = temp.dir, .a = a, .root_path = try std.fs.path.join(a, &.{ dir, "main.ruyi" }) };
+    const shared = try f.pin("shared", "(module shared (fn f () i32 (return 1)))", "");
+    const left_src = "(module left (import shared) (fn f () i32 (return (call shared.f))))";
+    const left = try f.pin("left", left_src, "shared");
+    const right = try f.pin("right", "(module right (import shared) (fn f () i32 (return (call shared.f))))", "shared");
+    try f.manifest("left right", &.{ left, right, shared });
+    var diag: Text = "";
+    const flat = try resolve(a, f.root_path, f.root_source, &diag);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, flat, "(fn "));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, flat, "(call ruyi_pkg_1_f)"));
+    try f.manifest("right left", &.{ shared, right, left });
+    try std.testing.expectEqualStrings(flat, try resolve(a, f.root_path, f.root_source, &diag));
+    try f.write("left.ruyi", left_src ++ "\n");
+    try f.reject("SHA-256 mismatch");
+    try f.manifest("left right", &.{ try f.pin("left", left_src, ""), right, shared });
+    try f.reject("undeclared dependency");
+    try f.manifest("left right", &.{ try f.pin("left", "(module other)", ""), right, shared });
+    try f.reject("must declare module 'left'");
+    try f.manifest("left right", &.{ try f.pin("left", "(module left (import right))", "right"), try f.pin("right", "(module right (import left))", "left") });
+    try f.reject("import cycle");
+    try f.manifest("left", &.{});
+    try f.reject("no package pin");
+    try f.manifest("", &.{ left, left });
+    try f.reject("duplicate package");
+    try f.manifest("left", &.{"(pkg left ../outside.ruyi x ())"});
+    try f.reject("invalid package path");
+    try f.manifest("left", &.{"(pkg left left.ruyi x ())"});
+    try f.reject("invalid SHA-256");
+}

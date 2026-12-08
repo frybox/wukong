@@ -1,0 +1,98 @@
+如意 v0.4。一个源文件恰为一个 M。圆括号为源码字符，| 分隔备选项，* 表示前一符号重复零次以上，? 表示可选。ASCII 空白、括号和文件边界分隔原子，大小写敏感，无注释。N 是非保留标识符 [A-Za-z_][A-Za-z_0-9]*，D 是十进制 -?(0|[1-9][0-9]*)。下列产生式给出源码中的全部构造；Op 中的 "*" 表示乘号字符。
+
+M = (module N Decl*)
+Decl = (import Pkg) | (fn N (Param*) T Fx? S*)
+Param = (N T)
+Pkg = N | std.math | std.io | std.text
+Target = N | Pkg.N
+Fx = (effects) | (effects file.read)
+I = i8 | i16 | i32 | i64 | u8 | u16 | u32 | u64 | usize
+F = f32 | f64
+T = I | F | bool | string | errorcode | FileReadCap | (slice T) | (result T) | (array U T) | (record Field Field*)
+Field = (N T)
+Init = (N T E)
+Code = Denied | Io | Invalid | EndOfInput
+Then = (then S*)
+Else = (else S*)
+S = (let N T E) | (var N T E) | (set N E) | (if E Then Else?) | (while E S*) | (for N E S*) | (return E) | (match E (ok N S*) (err N S*))
+E = N | D | Str | true | false | (int I D) | (Op E E) | (if E E E) | (call Target E*) | (error Code) | (ok E) | (err Code) | (try E) | (read_byte E) | (float F A) | (convert I E) | (array_of T E*) | (at E E) | (len E) | (record_of (Init Init*)) | (field E N) | (utf8_bytes E)
+Op = + | - | "*" | / | % | > | < | = | <= | >=
+
+词法。语法关键字、类型名、操作名和 Code 均为保留字。U 是可用 usize 表示的 0 或无前导零的十进制自然数。A 匹配 -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?。Str 用双引号包围，内容为有效 UTF-8，原始 U+0000 至 U+001F 禁用；引号、反斜杠、换行、回车、制表符的转义依次为 \"、\\、\n、\r、\t，其他转义非法。引号内的空格和括号为文本。
+
+绑定。模块内函数名唯一；值与函数各有命名空间。参数、块内局部、for 和 match 绑定均不得与可见值重名。参数不可变。块按序执行，每次进入建立新作用域。let、var 在初始化式求值后绑定，仅 var 可用 set 更新。实参从左到右求值，按值传递，数量、顺序和类型须匹配。每次调用有独立局部变量。可调用自身、此前定义的函数，或直接导入的包内函数。
+
+类型。类型按结构精确匹配，无隐式转换。iN 范围 [-2^(N-1),2^(N-1)-1]，uN 范围 [0,2^N-1]，usize 为目标指针宽度无符号整数。bool 仅 true、false。切片是只读有序视图，复制视图共享底层元素，宿主保证存储有效。裸 D 须有预期整数类型；(int I D) 显式定型，两者均检查范围。初始化、赋值、返回、实参的预期类型分别来自绑定、目标、函数结果、形参。
+
+数据。string 为不可变 UTF-8 文本，utf8_bytes 产生只读字节切片。f32/f64 为 IEEE binary32/binary64，显式 float 字面量按指定位宽舍入，拒绝舍入到无穷的字面量。同宽浮点数支持除 % 外的全部 Op，运算允许无穷与 NaN。convert 要求源表达式独立定型为整数，返回 (result I)，超范围返回 Invalid。数组是定长值，array_of 由实参数确定长度；数组与切片的 len 为 usize，at 以 usize 从零索引，越界触发终止陷阱。记录按字段名与类型结构匹配，字段唯一、非空，顺序不影响类型；record_of 按书写顺序求值，field 读取指定字段。
+
+运算。所有运算符均为二元前缀形式，操作数从左到右各求值一次。+、-、*、/、% 返回同型数值；整数 / 向零截断，% 返回 [0,|除数|) 内的模。整数除数为零或结果溢出时终止执行；有符号最小值 % -1 为 0。预期整数类型约束两项，否则第一项须独立定型并决定第二项类型。比较的第一项独立定型，第二项须同型，结果为 bool。数值支持 >、<、=、<=、>=；bool 和 errorcode 只支持 =。
+
+控制流。语句 if 用 then/else 容纳语句，else 缺省时假分支直接继续。表达式 (if 条件 真值 假值) 必须提供两个同型表达式；有预期类型则传给两者，否则真值先独立定型，再约束假值。两种 if 都只对 bool 条件求值一次，只执行选中分支。函数体、每次循环体和每个语句分支各引入独立作用域。while 每轮先求 bool 条件，为假则退出，为真则执行块并重测。for 只求一次数组或切片，按元素顺序迭代，各次把 N 不可变地绑定到元素，作用域仅为循环体。return 立即退出本次调用。静态保证返回的语句只有 return、两臂均保证返回的 if 或 match；该语句须在块末。块保证返回当且仅当末句保证返回。函数体须保证返回，所有分支均检查。
+
+错误。(result T) 恰含成功值 T 或失败值 errorcode。(error Code) 是错误码值；(ok E) 构造成功，预期结果类型若已知则传递其载荷类型给 E；(err Code) 需预期结果类型。try 对结果求值一次，成功取值，失败立即从当前函数原样返回错误码；当前函数必须返回某种 result。match 对结果求值一次，仅在对应臂内将成功值或错误码绑定为不可变 N。
+
+权限。Fx 缺省为空。调用者声明的 effect 必须覆盖被调者的全部声明。read_byte 需要 file.read 及 FileReadCap，返回 (result u8)。能力由宿主授予，程序只能接收、复制或传递；声明 effect 不授予句柄。读取成功消耗一个字节；句柄已撤销返回 Denied，系统 I/O 失败返回 Io，文件结束返回 EndOfInput。本版的溢出陷阱不进入 result。
+
+包与标准库。导入名在模块内唯一；跨包调用必须带完整导入名，不得形成依赖环。用户包由入口目录的 ruyi.pkg 声明直接依赖和 SHA-256 源文件固定值。清单为 (packages (root N (Dep*)) Pin*)，Pin 为 (pkg Dep 相对路径 64位小写十六进制摘要 (Dep*))，Dep 是包名且须与该文件模块名一致。标准包内置，显式 import 后使用：std.math.min_i32/max_i32 为 (i32,i32)->i32，std.math.square_i32 为 (i32)->i32，std.io.read 为 (FileReadCap)->(result u8)，effect 为 file.read；std.text.parse_u32 为 (string)->(result u32)，接受非空 ASCII 十进制数字串（允许前导零），非法或溢出返回 Invalid。ruyi run 默认调用根模块的 start，可用 --entry 选择其他函数。入口签名为 ()->i32，返回值用作进程退出码。
+
+RUYI v1 字节码 ABI
+
+字节码文件使用小端序和固定宽度字段。文件头固定为 42 字节。
+
+偏移  长度  字段
+0     4     魔数 ASCII "RUYI"
+4     2     格式版本，当前为 1
+6     1     目标主机，当前 0 表示 x86-64 Linux
+7     1     指针宽度，当前为 8
+8     1     如意主版本，当前为 0
+9     1     如意次版本，当前为 4
+10    2     opcode 空间大小，当前为 256
+12    2     保留，必须为 0
+14    4     常量数量
+18    4     函数数量
+22    4     指令数量
+26    4     记录类型数量
+30    4     类型字段数量
+34    4     头部长度，必须为 42
+38    4     常量区起始偏移，当前为 42
+
+常量区由数量个记录组成。每条记录为 kind:u8、length:u32、bytes[length]。kind 1 是普通原子，2 是字符串内容，3 是符号，4 是规范化类型名。记录类型表位于常量区之后。每条记录类型固定为 12 字节，包含 name:u32、field_start:u32、field_count:u16、flags:u16。字段表每条记录固定为 8 字节，包含 name:u32、type_name:u32。记录构造时按字段表顺序写入值，record_field 使用类型索引和字段序号定位字段。函数记录固定为 28 字节，依次包含 name:u32、result_type:u32、code_start:u32、code_len:u32、registers:u16、params:u16、flags:u16、reserved:u16。指令固定为 16 字节，字段顺序是 op:u8、flags:u8、dst:u16、a:u32、b:u32、c:u32。
+
+RUYI v1 是寄存器式指令流。函数的寄存器编号从 0 开始，参数占用前 params 个寄存器，code_start 和 code_len 定义函数在全局指令数组中的区间。跳转目标是全局指令索引。加载器必须检查所有常量、函数区间、寄存器编号、跳转目标和 opcode 范围。
+
+正式 opcode 数值如下。
+
+128 load_const  将常量解析后写入 dst，flags 表示值类型
+129 load_local  从局部寄存器槽 a 读入 dst
+130 store_local 将寄存器 b 写入局部寄存器槽 a
+131 add         dst = a + b
+132 sub         dst = a - b
+133 mul         dst = a * b
+134 div         dst = a / b
+135 rem         dst = a % b
+136 compare     按 c 选择比较运算并写入 dst
+137 jump        跳转到 c
+138 jump_if     当寄存器 a 为 false 时跳转到 c
+139 invoke      调用函数 a，从寄存器 b 开始传递 c 个参数
+140 return_reg  返回寄存器 a
+141 result_ok   构造成功 Result
+142 result_err  构造失败 Result
+143 result_try  提取成功 Result，失败时返回当前函数
+144 result_match 检查 Result 是否成功
+145 make_array  从寄存器 a 开始构造 b 个元素
+146 make_record 从寄存器 a 开始构造 b 个字段
+147 make_string 从常量 a 构造字符串
+148 read_byte   通过能力寄存器 a 读取字节
+149 make_bytes  将字符串转换为字节序列
+150 make_error  从符号常量 a 构造错误码
+151 convert     将整数转换为类型常量 b 指定的类型并返回 Result
+152 array_at    从序列 a 按索引 b 读取元素
+153 array_len   读取序列 a 的长度
+154 record_field 从记录 a 读取字段 b，c 是字段序号
+155 move        将寄存器 a 复制到 dst
+156 保留        v1 中必须拒绝
+157 result_value 从 Result a 读取成功值或错误码
+158 halt        结束当前指令流
+
+128 以下和 159 以上的 opcode 在 v1 中必须拒绝，156 也必须拒绝。新增 opcode 只能在后续格式版本中定义。

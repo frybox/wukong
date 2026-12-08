@@ -1,0 +1,14 @@
+(module text
+  (fn parse_u32 ((s string)) (result u32)
+    (let bytes (slice u8) (utf8_bytes s))
+    (if (= (len bytes) 0) (then (return (err Invalid))))
+    (var value u32 0)
+    (for byte bytes
+      (if (< byte 48) (then (return (err Invalid))))
+      (if (> byte 57) (then (return (err Invalid))))
+      (let digit u32 (try (convert u32 (- byte 48))))
+      (if (> value 429496729) (then (return (err Invalid))))
+      (if (= value 429496729)
+        (then (if (> digit 5) (then (return (err Invalid))))))
+      (set value (+ (* value 10) digit)))
+    (return (ok value))))
