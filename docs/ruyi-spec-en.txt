@@ -35,30 +35,3 @@ Statement if groups statements in then/else arms; an omitted else falls through.
 Fx defaults to empty. A caller's effects must include every declared callee effect. read_byte requires file.read and a FileReadCap and returns (result u8). Only the host grants capabilities; programs may receive, copy and pass them. Declaring an effect grants no handle. A successful read consumes one byte. A revoked handle returns Denied, system I/O failure Io, end of input EndOfInput. Overflow traps bypass result handling.
 
 Imports are unique in a module. Qualify cross-package calls with their full import name. Cyclic imports are invalid. Local packages use direct dependency lists and SHA-256 source pins in ruyi.pkg beside the entry source. Manifest: (packages (root N (Dep*)) Pin*), Pin = (pkg Dep relative-path lowercase-hex-digest-of-64-digits (Dep*)). Dep is a package name matching its source module name. Built-ins require explicit import: std.math.min_i32/max_i32 take (i32,i32)->i32; std.math.square_i32 takes (i32)->i32; std.io.read takes (FileReadCap)->(result u8) with file.read. std.text.parse_u32 takes (string)->(result u32), accepts one or more ASCII decimal digits including leading zeros, and returns Invalid on malformed input or overflow. ruyi run calls start in the root module by default. --entry selects another function. The entry takes () and returns i32 as the process exit code.
-
-RUYI v1 bytecode ABI
-
-Bytecode uses little-endian fixed-width fields. The file header is exactly 42 bytes.
-
-Offset  Size  Field
-0       4     ASCII magic "RUYI"
-4       2     format version, currently 1
-6       1     target host, currently 0 for x86-64 Linux
-7       1     pointer width, currently 8
-8       1     Ruyi major version, currently 0
-9       1     Ruyi minor version, currently 4
-10      2     opcode-space size, currently 256
-12      2     reserved, must be 0
-14      4     constant count
-18      4     function count
-22      4     instruction count
-26      4     record-type count
-30      4     type-field count
-34      4     header length, must be 42
-38      4     constant-section offset, currently 42
-
-Each constant record contains kind:u8, length:u32, and bytes[length]. Kind 1 is an atom, 2 is string contents, 3 is a symbol, and 4 is a canonical type name. The record-type table follows the constant section. Each record type is 12 bytes with name:u32, field_start:u32, field_count:u16, and flags:u16. Each type-field record is 8 bytes with name:u32 and type_name:u32. Record construction follows field-table order. record_field uses a type index and field ordinal. Each function record is 28 bytes with name:u32, result_type:u32, code_start:u32, code_len:u32, registers:u16, params:u16, flags:u16, and reserved:u16. Each instruction is 16 bytes with op:u8, flags:u8, dst:u16, a:u32, b:u32, and c:u32.
-
-RUYI v1 is a register-based instruction stream. Register numbers start at zero. The first params registers contain function arguments. code_start and code_len select the function interval in the global instruction array. Jump targets are global instruction indexes. A loader must validate every constant, function interval, register reference, jump target, and opcode value.
-
-Opcode assignments are fixed. 128 load_const, 129 load_local, 130 store_local, 131 add, 132 sub, 133 mul, 134 div, 135 rem, 136 compare, 137 jump, 138 jump_if, 139 invoke, 140 return_reg, 141 result_ok, 142 result_err, 143 result_try, 144 result_match, 145 make_array, 146 make_record, 147 make_string, 148 read_byte, 149 make_bytes, 150 make_error, 151 convert, 152 array_at, 153 array_len, 154 record_field, 155 move, 157 result_value, and 158 halt. Opcode 156 is reserved and rejected. Opcode values below 128 and values 159 and above are rejected by v1. New opcodes require a later format version.

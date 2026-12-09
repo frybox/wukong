@@ -26,3 +26,4 @@ echo $?  # 预期退出码为 42
 - 用 `zig build` 构建工具，用 `zig build test` 运行仓库测试。
 - 生成或检查如意源码时，使用 [v0.4 中文规格](docs/ruyi-spec.txt)或[英文规格](docs/ruyi-spec-en.txt)。数组、记录与浮点数见[类型示例](docs/types.md)。
 - 解析本地依赖、校验哈希或导入标准库时，见[包与标准库](docs/packages.md)。文件读取的 Effect、句柄和错误见[运行时](docs/runtime.md)。
+- 编译器、字节码加载器和 VM 的 RUYI v1 实现规范见[如意字节码实现规范](docs/ruyi-bytecode-abi.md)。
