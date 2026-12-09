@@ -23,16 +23,6 @@ pub fn build(b: *std.Build) void {
         }) });
         tests.dependOn(&b.addRunArtifact(unit).step);
     }
-    const files = b.addWriteFiles();
-    const runtime = b.createModule(.{ .root_source_file = files.addCopyFile(b.path("src/runtime.txt"), "runtime.zig") });
-    const runtime_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("tests/runtime.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "runtime", .module = runtime }},
-    }) });
-    tests.dependOn(&b.addRunArtifact(runtime_tests).step);
     for ([_][]const u8{ "tests/engine.sh", "tests/control-flow.sh" }) |script| {
         const acceptance = b.addSystemCommand(&.{"bash"});
         acceptance.addFileArg(b.path(script));

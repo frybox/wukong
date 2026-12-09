@@ -1,38 +1,27 @@
-# Ruyi runtime
+# 如意运行时
 
-The phase-one engine runs source and compiled prefix bytecode on the same VM. The entry takes no arguments and returns an `i32` process exit code. See the [command contract](product-goals.md).
+第一期运行时由 RUYI 字节码 VM 提供。`ruyi run` 将源码或 `.rbc` 文件加载为 `bytecode.Program`，由寄存器式 VM 解释线性指令流。入口函数不接收参数，返回 `i32`，结果作为进程退出码。
 
-`file.read` declares a function’s effect. A Zig host may call `vm.runWithFileRead` with a `FileReadGrant` byte-source callback and a `(FileReadCap) -> i32` entry. The ordinary `ruyi run` command provides no implicit file grant. Reading a byte yields `(result u8)` with either a byte or an error code (`Denied`, `Io`, or `EndOfInput`).
+字节码文件格式、类型表、函数表和 opcode 见[如意字节码实现规范](ruyi-bytecode-abi.md)。
 
-## Historical Zig embedding API
+## 值与聚合对象
 
-The following API describes the native Zig prototype. Its handle registry and descriptor ownership rules apply to a host embedding that generated module.
+VM 使用内部值表示整数、浮点数、布尔值、错误码、字符串、字节序列、数组、记录和 Result。聚合对象由 VM 管理引用计数，寄存器写入新值前释放旧值，函数返回时释放局部寄存器中的值。
 
-The compiler embeds `src/runtime.txt` in each generated Zig module. On native Linux, compile with Zig 0.17 and link libc with `-lc`. Import that generated module from the Zig host. Each separately compiled copy of the prelude has its own registry, so use the same module instance to grant, use, and revoke a handle. Handles are process-local and valid only during that module instance’s lifetime.
+`result_ok` 和 `result_err` 构造 Result，`result_try` 提取成功值并传播失败 Result，`result_match` 和 `result_value` 支持匹配和读取 Result 内容。
 
-A trusted host chooses and opens a descriptor. To pass it to a generated function such as `r_consume(cap: FileReadCap) RResult(u8)`, use this Zig host pattern, with `program` bound to the imported module.
+## Capability
 
-```zig
-fn consume(fd: c_int) !program.RResult(u8) {
-    const cap = try program.rHostGrantFileRead(fd);
-    defer _ = program.rHostRevokeFileRead(cap);
-    return program.r_consume(cap);
-}
+`FileReadCap` 是如意语言中的能力值。`read_byte` 指令通过 VM 传入的 `FileReadGrant` 回调读取一个字节。普通 `ruyi run` 不会隐式授予文件读取能力，缺少能力或授权时返回 `Denied`。宿主读取失败返回 `Io`，输入结束返回 `EndOfInput`。
+
+VM 的文件读取入口是 `vm.runWithFileRead`。宿主提供上下文指针和读取函数，VM 只把能力作为值传给如意程序。路径打开、文件描述符管理和授权生命周期由宿主负责。
+
+## 执行边界
+
+整数除零、整数溢出、数组越界、非法字节码和无效指令会终止当前执行。`convert` 和文件读取等语言规定的可恢复失败通过 Result 返回。
+
+运行测试：
+
+```sh
+zig build test
 ```
-
-`rHostGrantFileRead` borrows `fd` for the call. The host must keep it open and avoid rebinding its number until the call returns. The registry owns a close-on-exec duplicate. The host may then close its descriptor or continue using it. Both descriptors share the underlying file offset and file status flags. A failed grant leaves ownership with the host. Grant can return `error.Io` for a duplication failure, `error.OutOfMemory` for registry allocation failure, or `error.Exhausted` when all grant IDs have been issued.
-
-`FileReadCap` is a value that Ruyi may copy, pass, and return. An embedder exposing it to Ruyi must make it an opaque language type, with `rReadByte` as the read primitive. Keep integer conversions, raw descriptors, path opening, and the `rHost` functions outside the Ruyi interface. Native Zig code is trusted. A host retaining a returned handle must keep its grant active for the intended lifetime.
-
-| `rReadByte(cap)` result | Meaning |
-| --- | --- |
-| `.ok` | One byte, including zero |
-| `.err = .Denied` | No active grant for the handle in this registry |
-| `.err = .Io` | Descriptor duplication or read failed, including a nonblocking read that would block |
-| `.err = .EndOfInput` | End of input |
-
-`rHostRevokeFileRead` closes the registry’s descriptor and returns `true` once per grant. All copies of the handle then fail new reads. Within the same registry, grant IDs never repeat, even after OS descriptor numbers are recycled. An already-revoked or unknown handle returns `false` from revoke.
-
-Threads may grant, read, and revoke concurrently. A read takes a private close-on-exec duplicate under the registry mutex, releases the mutex, and closes its duplicate after reading. A read that acquired its duplicate before revocation may complete afterward, including after a blocking read. Revoke does not wait for that read. Concurrent reads on the same open file description consume bytes in OS-selected order. Call these functions from ordinary threads, outside signal handlers. In a multithreaded host that forks, exec before using the runtime in the child.
-
-Run `zig build test` from the repository root to exercise the native API with a pipe.

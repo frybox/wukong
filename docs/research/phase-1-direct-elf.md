@@ -6,7 +6,7 @@
 
 ## 现有实现能沿用多少
 
-词法与 S 表达式树、包依赖哈希、模块解析和调用绑定已经存在。当前类型检查与 Zig 源码生成交织：`Binding.typ` 是字符串，`Value.code` 是 Zig 表达式，`temp()` 直接向输出写 Zig，`Result` 的载荷甚至由 `RResult(...)` 的字符串拼写识别。运行时包含 libc、pthread、动态分配和进程内句柄表；驱动调用 `zig build-exe`。因此，换掉最后一条外部命令不足以得到直接后端。建议保留前端规则，提取后端无关的类型 ID、符号 ID、类型化操作和控制流，再由目标后端决定数据布局。[编译器](../../src/compiler.zig) · [驱动](../../src/main.zig) · [运行时](../../src/runtime.txt)
+词法与 S 表达式树、包依赖哈希、模块解析和调用绑定已经存在。当前类型检查与 Zig 源码生成交织：`Binding.typ` 是字符串，`Value.code` 是 Zig 表达式，`temp()` 直接向输出写 Zig，`Result` 的载荷甚至由 `RResult(...)` 的字符串拼写识别。运行时包含 libc、pthread、动态分配和进程内句柄表；驱动调用 `zig build-exe`。因此，换掉最后一条外部命令不足以得到直接后端。建议保留前端规则，提取后端无关的类型 ID、符号 ID、类型化操作和控制流，再由目标后端决定数据布局。[编译器](../../src/compiler.zig) · [驱动](../../src/main.zig) · [字节码实现规范](../ruyi-bytecode-abi.md)
 
 ## 四条实现路线
 
