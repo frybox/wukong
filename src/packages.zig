@@ -174,22 +174,72 @@ const Context = struct {
         return m.symbols.get(name) orelse c.fail("unknown function '{s}' in module '{s}'", .{ name, m.name });
     }
 
+    const Qualified = struct { alias: Text, member: Text };
+    const Ufcs = struct { receiver: Text, method: Text };
+
+    fn qualified(m: *Module, s: Text) ?Qualified {
+        var best: ?Qualified = null;
+        var it = m.imports.keyIterator();
+        while (it.next()) |alias| {
+            const name = alias.*;
+            if (s.len <= name.len + 1 or !std.mem.startsWith(u8, s, name) or s[name.len] != '.') continue;
+            const member = s[name.len + 1 ..];
+            if (!ident(member)) continue;
+            if (best == null or name.len > best.?.alias.len) best = .{ .alias = name, .member = member };
+        }
+        return best;
+    }
+
+    fn ufcs(s: Text) ?Ufcs {
+        const split = std.mem.lastIndexOfScalar(u8, s, '.') orelse return null;
+        if (split == 0 or split + 1 == s.len) return null;
+        const receiver = s[0..split];
+        const method = s[split + 1 ..];
+        if (!ident(receiver) or !ident(method)) return null;
+        return .{ .receiver = receiver, .method = method };
+    }
+
+    fn packageName(s: Text) bool {
+        // 浮点字面量也含点，但以数字或符号开头，不会走到包限定名。
+        return s.len > 0 and (std.ascii.isAlphabetic(s[0]) or s[0] == '_') and std.mem.indexOfScalar(u8, s, '.') != null;
+    }
+
+    fn rewrite(c: *Context, m: *Module, n: *Node) !void {
+        if (n.atom) |s| {
+            if (s.len == 0 or s[0] == '"') return;
+            // 值位置的点号名只可能是包限定函数；字段访问写成 (. E N)。
+            if (packageName(s)) n.atom = try c.target(m, s);
+            return;
+        }
+        if (n.children.len == 0) return;
+        if (n.children[0].atom) |head_text| {
+            if (head_text.len > 0 and head_text[0] != '"') {
+                if (qualified(m, head_text) != null) {
+                    n.children[0].atom = try c.target(m, head_text);
+                } else if (ufcs(head_text)) |u| {
+                    if (!m.symbols.contains(u.method)) {
+                        // 没有同名顶层函数就不是 UFCS，按缺失的包导入报告。
+                        n.children[0].atom = try c.target(m, head_text);
+                    } else {
+                        const old = n.children;
+                        const out = try c.a.alloc(Node, old.len + 1);
+                        out[0] = .{ .atom = u.method, .children = &.{}, .origin = old[0].origin, .offset = old[0].offset };
+                        out[1] = .{ .atom = u.receiver, .children = &.{}, .origin = old[0].origin, .offset = old[0].offset };
+                        for (old[1..], 2..) |child, i| out[i] = child;
+                        n.children = out;
+                    }
+                } else if (packageName(head_text)) {
+                    n.children[0].atom = try c.target(m, head_text);
+                }
+            }
+        }
+        for (n.children) |*child| try c.rewrite(m, child);
+    }
+
     fn linkFunction(c: *Context, m: *Module, form: Node, flat_name: Text) !void {
         form.children[1].atom = flat_name;
-        // `call` is reserved, so only a call expression can legally have this head.
-        var pending: std.ArrayList(Node) = .empty;
-        defer pending.deinit(c.a);
-        if (form.children.len > 4) {
-            const start: usize = if (tag(form.children[4], "effects")) 5 else 4;
-            try pending.appendSlice(c.a, form.children[start..]);
-        }
-        while (pending.pop()) |node| {
-            if (tag(node, "call") and node.children.len > 1) {
-                const target_node = &node.children[1];
-                target_node.atom = try c.target(m, target_node.atom orelse "");
-            }
-            for (node.children) |child| if (child.atom == null) try pending.append(c.a, child);
-        }
+        const body_start: usize = 4 + @as(usize, @intFromBool(form.children.len > 4 and tag(form.children[4], "effects")));
+        for (form.children[body_start..]) |*node| try c.rewrite(m, node);
         try c.forms.append(c.a, form);
     }
 
@@ -273,17 +323,16 @@ fn resolve(a: Allocator, path: Text, src: Text, diag: *Text) !Text {
 test "embedded modules preserve root names and require direct imports" {
     const a = std.testing.allocator;
     var diag: Text = "";
-    const src = "(module root (import std.math) (import std.io) (fn ruyi_pkg_0_square_i32 () i32 (let square i32 (call std.math.square_i32 4)) (return square)))";
+    const src = "(module root (import std.math) (import std.io) (fn ruyi_pkg_0_square_i32 () i32 (let square i32 (std.math.square_i32 4)) square))";
     const flat = try resolve(a, "root.ruyi", src, &diag);
     defer a.free(flat);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(fn ruyi_pkg_0_square_i32 ()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, flat, "(call ruyi_pkg__0_square_i32 4)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(ruyi_pkg__0_square_i32 4)") != null);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(effects file.read)") != null);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(import") == null);
     const cases = [_]struct { Text, Text }{
-        .{ "(module root (fn f () i32 (return (call std.math.max_i32 1 2))))", "did not import" },
-        .{ "(module root (import std.math) (fn f () i32 (return (call std.math.missing))))", "unknown package function" },
-        .{ "(module root (import std.math) (fn f () i32 (return (call ruyi_pkg_0_min_i32 1 2))))", "unknown function" },
+        .{ "(module root (fn f () i32 (std.math.max_i32 1 2)))", "did not import" },
+        .{ "(module root (import std.math) (fn f () i32 (std.math.missing)))", "unknown package function" },
         .{ "(module root (import std.math) (import std.math))", "duplicate import" },
         .{ "(module root (import std.unknown))", "unknown package" },
     };
@@ -294,11 +343,20 @@ test "embedded modules preserve root names and require direct imports" {
     }
 }
 
+test "ufcs rewrites receiver calls to current module functions" {
+    const a = std.testing.allocator;
+    var diag: Text = "";
+    const src = "(module root (fn twice ((x i32)) i32 (* x 2)) (fn usefn () i32 (let x i32 21) (x.twice)))";
+    const flat = try resolve(a, "root.ruyi", src, &diag);
+    defer a.free(flat);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(twice x)") != null);
+}
+
 const Fixture = struct {
     dir: std.Io.Dir,
     a: Allocator,
     root_path: Text,
-    root_source: Text = "(module app (import left) (import right) (fn run () i32 (return (+ (call left.f) (call right.f)))))",
+    root_source: Text = "(module app (import left) (import right) (fn run () i32 (+ (left.f) (right.f))))",
 
     fn write(f: Fixture, path: Text, bytes: Text) !void {
         try f.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = bytes });
@@ -332,15 +390,15 @@ test "local graph is content-pinned, deduplicated, deterministic and scoped" {
     defer temp.cleanup();
     const dir = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
     const f = Fixture{ .dir = temp.dir, .a = a, .root_path = try std.fs.path.join(a, &.{ dir, "main.ruyi" }) };
-    const shared = try f.pin("shared", "(module shared (fn f () i32 (return 1)))", "");
-    const left_src = "(module left (import shared) (fn f () i32 (return (call shared.f))))";
+    const shared = try f.pin("shared", "(module shared (fn f () i32 1))", "");
+    const left_src = "(module left (import shared) (fn f () i32 (shared.f)))";
     const left = try f.pin("left", left_src, "shared");
-    const right = try f.pin("right", "(module right (import shared) (fn f () i32 (return (call shared.f))))", "shared");
+    const right = try f.pin("right", "(module right (import shared) (fn f () i32 (shared.f)))", "shared");
     try f.manifest("left right", &.{ left, right, shared });
     var diag: Text = "";
     const flat = try resolve(a, f.root_path, f.root_source, &diag);
     try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, flat, "(fn "));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, flat, "(call ruyi_pkg_1_f)"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, flat, "(ruyi_pkg_1_f)"));
     try f.manifest("right left", &.{ shared, right, left });
     try std.testing.expectEqualStrings(flat, try resolve(a, f.root_path, f.root_source, &diag));
     try f.write("left.ruyi", left_src ++ "\n");

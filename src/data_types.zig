@@ -57,6 +57,36 @@ pub const Field = struct {
     }
 };
 
+pub const FunctionType = struct {
+    params: []const Text,
+    result: Text,
+    reads: bool,
+};
+
+/// 函数类型的规范化驻留器。类型文本仍按字符串比较，结构信息用 get 查询。
+pub const Functions = struct {
+    keys: std.StringHashMapUnmanaged(Text) = .empty,
+    defs: std.StringHashMapUnmanaged(FunctionType) = .empty,
+    count: usize = 0,
+
+    pub fn intern(r: *Functions, a: Allocator, params: []const Text, result: Text, reads: bool) !Text {
+        var key: std.ArrayList(u8) = .empty;
+        for (params) |param| try key.print(a, "{s};", .{param});
+        try key.print(a, "|{s}|{d}", .{ result, @intFromBool(reads) });
+        const entry = try r.keys.getOrPut(a, key.items);
+        if (entry.found_existing) return entry.value_ptr.*;
+        const name = try std.fmt.allocPrint(a, "RFn{d}", .{r.count});
+        r.count += 1;
+        entry.value_ptr.* = name;
+        try r.defs.put(a, name, .{ .params = try a.dupe(Text, params), .result = result, .reads = reads });
+        return name;
+    }
+
+    pub fn get(r: *const Functions, name: Text) ?FunctionType {
+        return r.defs.get(name);
+    }
+};
+
 pub const Records = struct {
     shapes: std.StringHashMapUnmanaged(Text) = .empty,
     fields: std.StringHashMapUnmanaged([]const Field) = .empty,

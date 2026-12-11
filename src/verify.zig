@@ -21,6 +21,7 @@ pub const Verify = struct {
     path: Text,
     source: std.ArrayList(u8) = .empty,
     frames: std.ArrayList(Frame) = .empty,
+    saved_frames: std.ArrayList(Frame) = .empty,
     mode: Mode = .between,
     token: usize = 0,
     module_name: struct { start: usize, end: usize } = .{ .start = 0, .end = 0 },
@@ -42,17 +43,49 @@ pub const Verify = struct {
         v.a.free(v.detail);
         v.source.deinit(v.a);
         v.frames.deinit(v.a);
+        v.saved_frames.deinit(v.a);
     }
 
     pub fn status(v: *const Verify) Status {
         return if (v.failure != null) .invalid else if (v.closed) .complete else .incomplete;
     }
 
-    pub const Feedback = struct { status: Status, open_lists: usize, in_string: bool, checked_bytes: usize, deferred_import: bool };
+    pub const Feedback = struct {
+        status: Status,
+        open_lists: usize,
+        in_string: bool,
+        checked_bytes: usize,
+        deferred_import: bool,
+        // 忽略可选空白后，首个由语法唯一确定的字节序列。空串表示暂未确定。
+        required_suffix: Text,
+    };
 
-    /// checked_bytes ends at the latest successfully checked semantic checkpoint.
+    /// checked_bytes 是最近一个通过语义检查的位置。
     pub fn feedback(v: *const Verify) Feedback {
-        return .{ .status = v.status(), .open_lists = v.frames.items.len, .in_string = v.mode == .string or v.mode == .escape, .checked_bytes = v.checked_bytes, .deferred_import = v.deferred_import };
+        return .{
+            .status = v.status(),
+            .open_lists = v.frames.items.len,
+            .in_string = v.mode == .string or v.mode == .escape,
+            .checked_bytes = v.checked_bytes,
+            .deferred_import = v.deferred_import,
+            .required_suffix = v.requiredSuffix(),
+        };
+    }
+
+    fn requiredSuffix(v: *const Verify) Text {
+        if (v.status() != .incomplete or v.deferred_import) return "";
+        if (v.mode != .between and v.mode != .after_string) return "";
+        const frame = v.frames.getLastOrNull() orelse return "";
+        if (v.tagged(frame, "if")) {
+            if (frame.count != 4) return "";
+        } else {
+            const arity = v.fixedArity(frame) orelse return "";
+            if (frame.count != arity) return "";
+        }
+        for (v.source.items[v.checked_bytes..]) |byte| {
+            if (!isSpace(byte)) return "";
+        }
+        return ")";
     }
 
     fn reject(v: *Verify, err: anyerror, message: Text) anyerror {
@@ -75,14 +108,25 @@ pub const Verify = struct {
         return std.mem.eql(u8, v.head(frame), name);
     }
 
-    // Closing these lists at this boundary preserves the meaning of existing children.
+    fn fixedArity(v: *const Verify, f: Frame) ?usize {
+        if (v.tagged(f, "let") or v.tagged(f, "var")) return 4;
+        if (v.tagged(f, "set") or v.tagged(f, "while")) return 3;
+        if (v.tagged(f, "return")) return 2;
+        if (v.tagged(f, "for") or v.tagged(f, "match")) return 4;
+        if (v.tagged(f, "int") or v.tagged(f, "float") or v.tagged(f, "convert")) return 3;
+        if (v.tagged(f, "at") or v.tagged(f, "field") or v.tagged(f, ".")) return 3;
+        if (v.tagged(f, "ok") or v.tagged(f, "err") or v.tagged(f, "try")) return 2;
+        if (v.tagged(f, "read_byte") or v.tagged(f, "utf8_bytes") or v.tagged(f, "len") or v.tagged(f, "error")) return 2;
+        for ([_][]const u8{ "+", "-", "*", "/", "%", "=", "<", ">", "<=", ">=" }) |op| {
+            if (v.tagged(f, op)) return 3;
+        }
+        return null;
+    }
+
+    // 在此处补闭括号不会改变已有子节点的含义。
     fn ready(v: *const Verify, f: Frame) bool {
-        if (v.tagged(f, "let") or v.tagged(f, "var")) return f.count == 4;
-        if (v.tagged(f, "return")) return f.count == 2;
-        if (v.tagged(f, "set")) return f.count == 3;
-        if (v.tagged(f, "while")) return f.count >= 2;
-        if (v.tagged(f, "for")) return f.count >= 3;
-        if (v.tagged(f, "then") or v.tagged(f, "else")) return true;
+        if (v.tagged(f, "if")) return f.count == 4;
+        if (v.fixedArity(f)) |arity| return f.count == arity;
         return false;
     }
 
@@ -96,11 +140,7 @@ pub const Verify = struct {
                 // Each open list contributes one pending child to its parent.
                 var projected = open;
                 if (i + 1 < stack.len) projected.count += 1;
-                if (v.tagged(open, "if")) {
-                    // Only a statement if permits closure after its then clause.
-                    if (i + 1 == stack.len or !(v.tagged(stack[i + 1], "then") or v.tagged(stack[i + 1], "else"))) return;
-                    if (projected.count != 3 and projected.count != 4) return;
-                } else if (!v.ready(projected)) return;
+                if (!v.ready(projected)) return;
             }
         }
         v.checkpoint = .{ .end = end, .depth = stack.len, .function = if (stack.len >= 2) stack[1].start else null };
@@ -159,8 +199,12 @@ pub const Verify = struct {
         }
     }
 
+    fn isSpace(b: u8) bool {
+        return b == ' ' or (b >= 9 and b <= 13);
+    }
+
     fn scan(v: *Verify, pos: usize, b: u8) !void {
-        const space = b == ' ' or (b >= 9 and b <= 13);
+        const space = isSpace(b);
         const delimiter = space or b == '(' or b == ')';
         switch (v.mode) {
             .string => return v.stringByte(b, pos),
@@ -213,16 +257,7 @@ pub const Verify = struct {
             return v.reject(err, detail);
         };
         v.deferred_import = false;
-        compiler.validateTree(a, root, &detail) catch |err| {
-            if (cp.function) |pos| {
-                const f = root.children[root.children.len - 1];
-                const name = f.children[1].atom orelse return v.reject(err, detail);
-                const missing = try std.fmt.allocPrint(a, "{s}:byte {d}: function '{s}' must guarantee return", .{ v.path, pos, name });
-                if (err == error.InvalidSource and std.mem.eql(u8, detail, missing)) {
-                    v.checked_bytes = cp.end;
-                    return;
-                }
-            }
+        compiler.validatePrefix(a, root, &detail, cp.function) catch |err| {
             return v.reject(err, detail);
         };
         v.checked_bytes = cp.end;
@@ -241,6 +276,50 @@ pub const Verify = struct {
         }
     }
 
+    pub const CandidateMode = enum { probe, commit };
+    pub const Candidate = struct {
+        accepted_tokens: usize,
+        feedback: Feedback,
+    };
+
+    /// 逐个试跑模型 token 解码出的字节片段，返回首个被拒 token 之前的状态。
+    /// probe 总是恢复原状态；commit 仅在整批通过后保留状态。
+    /// incomplete 表示尚未到达完整模块，接受的 token 仍可能有待检查的语义。
+    pub fn candidate(v: *Verify, chunks: []const Text, mode: CandidateMode) !Candidate {
+        if (v.failure) |err| return err;
+        v.saved_frames.clearRetainingCapacity();
+        try v.saved_frames.appendSlice(v.a, v.frames.items);
+        const saved = v.*;
+        var commit = false;
+        defer if (!commit) v.restore(saved);
+
+        var accepted: Candidate = .{ .accepted_tokens = 0, .feedback = v.feedback() };
+        var diag: Text = "";
+        for (chunks) |chunk| {
+            v.feed(chunk, &diag) catch |err| switch (err) {
+                error.InvalidSyntax, error.InvalidSource, error.InvalidPackage => return accepted,
+                else => return err,
+            };
+            accepted.accepted_tokens += 1;
+            accepted.feedback = v.feedback();
+        }
+        commit = mode == .commit;
+        return accepted;
+    }
+
+    fn restore(v: *Verify, saved: Verify) void {
+        // 保留试跑中扩容的缓冲区，仅恢复长度和被改写的解析帧。
+        v.a.free(v.detail);
+        var source = v.source;
+        source.items.len = saved.source.items.len;
+        var frames = v.frames;
+        frames.items.len = saved.saved_frames.items.len;
+        @memcpy(frames.items, saved.saved_frames.items);
+        v.* = saved;
+        v.source = source;
+        v.frames = frames;
+    }
+
     pub fn finish(v: *Verify, diag: *Text) !void {
         diag.* = "";
         errdefer diag.* = v.detail;
@@ -255,9 +334,9 @@ test "feed rejects completed mistyped expressions and bindings before EOF" {
         .{ "(module app (fn f () i32 (let x bool 42)", "integer" },
         .{ "(module app (fn f () i32 (return false ", "expected i32, got bool" },
         .{ "(module app (fn f () i32 (let x i32 1) (set x 2)", "immutable" },
-        .{ "(module app (fn f () i32 (if true (then (return false)", "expected i32, got bool" },
-        .{ "(module app (fn f () i32 (return 1)) (fn g () i32 (let x bool (call f)", "expected bool, got i32" },
-        .{ "(module app (fn f () i32)", "must guarantee return" },
+        .{ "(module app (fn f () i32 (if true (return false))", "expected i32, got bool" },
+        .{ "(module app (fn f () i32 1) (fn g () i32 (let x bool (f)", "expected bool, got i32" },
+        .{ "(module app (fn f () i32)", "function body has type unit" },
     };
     for (cases) |case| {
         var v = Verify.init(std.testing.allocator, "input.ruyi");
@@ -270,8 +349,71 @@ test "feed rejects completed mistyped expressions and bindings before EOF" {
     }
 }
 
+test "candidate batches restore closed frames and preserve only committed input" {
+    var v = Verify.init(std.testing.allocator, "app.ruyi");
+    defer v.deinit();
+    var diag: Text = "";
+    try v.feed("(module app (fn start () i32 (let price i32 101) (if (>= pr", &diag);
+    const initial = v.feedback();
+
+    const rejected = try v.candidate(&.{ "ice ", "true) 1 0)))" }, .commit);
+    try std.testing.expectEqual(@as(usize, 1), rejected.accepted_tokens);
+    try std.testing.expectEqual(initial, v.feedback());
+
+    const valid = &.{ "ice ", "100) 1 0)", "))" };
+    const probed = try v.candidate(valid, .probe);
+    try std.testing.expectEqual(@as(usize, 3), probed.accepted_tokens);
+    try std.testing.expectEqual(Status.complete, probed.feedback.status);
+    try std.testing.expectEqual(initial, v.feedback());
+
+    const trailing = try v.candidate(&.{ "ice ", "100) 1 0))))(" }, .probe);
+    try std.testing.expectEqual(@as(usize, 1), trailing.accepted_tokens);
+    try std.testing.expectEqual(initial, v.feedback());
+
+    const committed = try v.candidate(valid, .commit);
+    try std.testing.expectEqual(probed, committed);
+    try v.finish(&diag);
+    try std.testing.expectEqual(committed.feedback, v.feedback());
+}
+
+test "candidate rollback restores partial UTF-8 sequences and string escapes" {
+    var v = Verify.init(std.testing.allocator, "app.ruyi");
+    defer v.deinit();
+    var diag: Text = "";
+    try v.feed("(module app (fn text () string (return \"\xf0\x9f", &diag);
+
+    const utf8_rejected = try v.candidate(&.{"\x99\""}, .commit);
+    try std.testing.expectEqual(@as(usize, 0), utf8_rejected.accepted_tokens);
+    const escape_rejected = try v.candidate(&.{ "\x99\x82\\", "q" }, .probe);
+    try std.testing.expectEqual(@as(usize, 1), escape_rejected.accepted_tokens);
+
+    const accepted = try v.candidate(&.{ "\x99", "\x82\\", "n\")))" }, .commit);
+    try std.testing.expectEqual(@as(usize, 3), accepted.accepted_tokens);
+    try v.finish(&diag);
+}
+
+test "candidate feedback only forces closure of a checked fixed-arity statement" {
+    var v = Verify.init(std.testing.allocator, "app.ruyi");
+    defer v.deinit();
+    var diag: Text = "";
+    try v.feed("(module app (fn start () i32 (var price i32 10", &diag);
+    try std.testing.expectEqualStrings("", v.feedback().required_suffix);
+
+    const delimited = try v.candidate(&.{"0 "}, .commit);
+    try std.testing.expectEqualStrings(")", delimited.feedback.required_suffix);
+    const loop = try v.candidate(&.{") (while true "}, .probe);
+    try std.testing.expectEqual(@as(usize, 1), loop.accepted_tokens);
+    try std.testing.expectEqualStrings("", loop.feedback.required_suffix);
+    try std.testing.expectEqualStrings(")", v.feedback().required_suffix);
+
+    const complete = try v.candidate(&.{ ")", " price))" }, .commit);
+    try std.testing.expectEqual(Status.complete, complete.feedback.status);
+    try std.testing.expectEqualStrings("", complete.feedback.required_suffix);
+    try v.finish(&diag);
+}
+
 test "all byte boundaries preserve lexical and semantic continuations including late imports" {
-    const source = "(module app (fn f () i32 (let s string \"🙂(\\\"\\\\\\t)\") (return (call std.math.square_i32 4))) (import std.math))";
+    const source = "(module app (fn f () i32 (let s string \"🙂(\\\"\\\\\\t)\") (std.math.square_i32 4)) (import std.math))";
     for (0..source.len + 1) |i| {
         var v = Verify.init(std.testing.allocator, "input.ruyi");
         defer v.deinit();
@@ -295,7 +437,7 @@ test "malformed lexical prefixes fail when the first impossible byte arrives" {
         var v = Verify.init(std.testing.allocator, "s.ruyi");
         defer v.deinit();
         var diag: Text = "";
-        try v.feed("(module app (fn f () string (return \"", &diag);
+        try v.feed("(module app (fn f () string \"", &diag);
         try v.feed(bad[0 .. bad.len - 1], &diag);
         try std.testing.expectError(error.InvalidSyntax, v.feed(bad[bad.len - 1 ..], &diag));
     }
@@ -305,7 +447,7 @@ test "finish rejects incomplete input and a closed module rejects trailing input
     var diag: Text = "";
     var v = Verify.init(std.testing.allocator, "s.ruyi");
     defer v.deinit();
-    try v.feed("(module app (fn f () string (return \"a\\", &diag);
+    try v.feed("(module app (fn f () string \"a\\", &diag);
     try std.testing.expect(v.feedback().in_string);
     try std.testing.expectError(error.InvalidSyntax, v.finish(&diag));
     var closed = Verify.init(std.testing.allocator, "s.ruyi");
@@ -333,8 +475,13 @@ test "origin path locates pinned imports declared after use" {
     var v = Verify.init(a, path);
     defer v.deinit();
     var diag: Text = "";
-    try v.feed("(module app (fn run () i32 (return (call lib.answer)))", &diag);
+    try v.feed("(module app (fn run () i32 (lib.answer))", &diag);
     try std.testing.expect(v.feedback().deferred_import);
+    const deferred = v.feedback();
+    const trial = try v.candidate(&.{" (import lib)"}, .probe);
+    try std.testing.expectEqual(@as(usize, 1), trial.accepted_tokens);
+    try std.testing.expect(!trial.feedback.deferred_import);
+    try std.testing.expectEqual(deferred, v.feedback());
     try v.feed(" (import lib)", &diag);
     try std.testing.expect(!v.feedback().deferred_import);
     try v.feed(")", &diag);

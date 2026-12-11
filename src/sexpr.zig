@@ -14,7 +14,7 @@ const Frame = struct { offset: usize, children: std.ArrayList(Node) = .empty };
 pub fn identifier(name: []const u8) bool {
     if (name.len == 0 or !(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;
     for (name[1..]) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
-    const reserved = "module import fn slice bool let var set if then else while for return true false int call result ok err try match errorcode error effects FileReadCap read_byte i8 i16 i32 i64 u8 u16 u32 u64 usize string utf8_bytes convert f32 f64 float array array_of len at record record_of field Denied Io Invalid EndOfInput";
+    const reserved = "module import fn slice bool let var set if block while for return true false int result ok err try match errorcode error effects FileReadCap read_byte i8 i16 i32 i64 u8 u16 u32 u64 usize string unit utf8_bytes convert f32 f64 float array array_of len at record record_of field Denied Io Invalid EndOfInput";
     var words = std.mem.tokenizeScalar(u8, reserved, ' ');
     while (words.next()) |word| if (std.mem.eql(u8, name, word)) return false;
     return true;

@@ -11,7 +11,7 @@ pub const ReadResult = union(enum) { ok: u8, err: ErrorCode };
 pub const FileReadGrant = struct { context: *anyopaque, read: *const fn (*anyopaque) ReadResult };
 
 const Aggregate = struct { refs: usize = 1, values: []Value = &.{}, bytes: []u8 = &.{}, success: bool = false };
-const Value = union(enum) { integer: i128, float: f64, boolean: bool, code: ErrorCode, failure: ErrorCode, cap, string: *Aggregate, bytes: *Aggregate, array: *Aggregate, record: *Aggregate, result: *Aggregate };
+const Value = union(enum) { integer: i128, float: f64, boolean: bool, code: ErrorCode, failure: ErrorCode, cap, unit, function: u32, string: *Aggregate, bytes: *Aggregate, array: *Aggregate, record: *Aggregate, result: *Aggregate };
 
 fn aggregate(v: Value) ?*Aggregate {
     return switch (v) {
@@ -65,6 +65,7 @@ fn fits(t: Text, n: i128) bool {
     return true;
 }
 fn parseLiteral(t: Text, s: Text) !Value {
+    if (std.mem.eql(u8, t, "unit")) return .{ .unit = {} };
     if (std.mem.eql(u8, t, "bool")) return .{ .boolean = std.mem.eql(u8, s, "true") };
     if (std.mem.eql(u8, t, "f32") or std.mem.eql(u8, t, "f64")) return .{ .float = std.fmt.parseFloat(f64, s) catch return error.InvalidBytecode };
     const n = std.fmt.parseInt(i128, s, 10) catch return error.InvalidBytecode;
@@ -169,6 +170,11 @@ const VM = struct {
                     release(regs[ins.dst], vm.a);
                     regs[ins.dst] = retain(regs[ins.a]);
                 },
+                .load_function => {
+                    if (ins.a >= vm.program.functions.len) return error.InvalidBytecode;
+                    release(regs[ins.dst], vm.a);
+                    regs[ins.dst] = .{ .function = ins.a };
+                },
                 .store_local => {
                     release(regs[ins.a], vm.a);
                     regs[ins.a] = retain(regs[ins.b]);
@@ -187,10 +193,22 @@ const VM = struct {
                 },
                 .invoke => {
                     const count: usize = ins.c;
+                    if (ins.b + count > regs.len) return error.InvalidBytecode;
                     const call_args = try vm.a.alloc(Value, count);
                     defer vm.a.free(call_args);
                     for (call_args, 0..) |*arg, i| arg.* = regs[ins.b + i];
                     const v = try vm.invoke(ins.a, call_args);
+                    release(regs[ins.dst], vm.a);
+                    regs[ins.dst] = v;
+                },
+                .call_indirect => {
+                    if (regs[ins.a] != .function) return error.InvalidBytecode;
+                    const count: usize = ins.c;
+                    if (ins.b + count > regs.len) return error.InvalidBytecode;
+                    const call_args = try vm.a.alloc(Value, count);
+                    defer vm.a.free(call_args);
+                    for (call_args, 0..) |*arg, i| arg.* = regs[ins.b + i];
+                    const v = try vm.invoke(regs[ins.a].function, call_args);
                     release(regs[ins.dst], vm.a);
                     regs[ins.dst] = v;
                 },
@@ -293,6 +311,7 @@ const VM = struct {
             2 => "f32",
             3 => "f64",
             4 => "bool",
+            7 => "unit",
             10 => "i8",
             11 => "i16",
             12 => "i32",
@@ -344,39 +363,57 @@ test "for snapshots arrays; while scopes and returns unwind; if is lazy" {
     try std.testing.expectEqual(9, try testRun(
         \\(module m (fn main () i32
         \\  (var xs (array 3 i32) (array_of i32 1 2 3)) (var total i32 0)
-        \\  (for x xs (set xs (array_of i32 0 0 0)) (set total (+ total x)))
-        \\  (while (> total 3) (let x i32 total) (set total (- x 1)))
-        \\  (for x (array_of i32 4 5 6) (while (= x (int i32 6))
-        \\      (return (if true (+ total x) (/ 1 0))))) (return 0)))
+        \\  (for x xs (block (set xs (array_of i32 0 0 0)) (set total (+ total x))))
+        \\  (while (> total 3) (block (let x i32 total) (set total (- x 1))))
+        \\  (for x (array_of i32 4 5 6)
+        \\    (while (= x (int i32 6)) (return (if true (+ total x) (/ 1 0)))))
+        \\  0))
+    ));
+}
+
+test "function values, block values, match and if expressions compose" {
+    try std.testing.expectEqual(25, try testRun(
+        \\(module m
+        \\  (fn add3 ((x i32)) i32 (+ x 3))
+        \\  (fn apply ((f (fn (i32) i32)) (x i32)) i32 (f x))
+        \\  (fn pick ((n i32)) i32 (block (let y i32 (* n 2)) (if (> y 10) (- y 1) (+ y 1))))
+        \\  (fn get ((take bool)) (result i32) (if take (ok 7) (err Invalid)))
+        \\  (fn main () i32
+        \\    (let a i32 (apply add3 4))
+        \\    (let b i32 (pick 6))
+        \\    (let c i32 (match (get true) (ok v v) (err e 0)))
+        \\    (+ a (+ b c))))
     ));
 }
 
 test "try in a partially constructed aggregate exits its function from a loop" {
     try std.testing.expectEqual(17, try testRun(
         \\(module m (fn f () (result i32)
-        \\  (for x (array_of i32 1 2) (let vals (array 2 string)
-        \\    (array_of string "allocated" (try (err Io))))) (return (ok 99)))
-        \\ (fn main () i32 (match (call f) (ok n (return n))
-        \\  (err e (return (if (= e (error Io)) 17 0))))))
+        \\  (for x (array_of i32 1 2) (block
+        \\    (let vals (array 2 string) (array_of string "allocated" (try (err Io))))
+        \\    (return (ok 99))))
+        \\  (return (ok 99)))
+        \\ (fn main () i32 (match (f) (ok n n)
+        \\  (err e (if (= e (error Io)) 17 0)))))
     ));
 }
 
 test "checked arithmetic, byte bounds, array bounds and recursion traps" {
-    try std.testing.expectError(error.IndexOutOfBounds, testRun("(module m (fn main () i32 (return (at (array_of i32) 0))))"));
-    try std.testing.expectError(error.IndexOutOfBounds, testRun("(module m (fn main () i32 (let x u8 (at (utf8_bytes \"abc\") 3)) (return 0)))"));
-    try std.testing.expectError(error.IntegerOverflow, testRun("(module m (fn main () i32 (return (/ -2147483648 -1))))"));
-    try std.testing.expectError(error.IntegerOverflow, testRun("(module m (fn main () i32 (let x u64 (* 18446744073709551615 18446744073709551615)) (return 0)))"));
-    try std.testing.expectError(error.DivisionByZero, testRun("(module m (fn main () i32 (return (% 1 0))))"));
-    try std.testing.expectError(error.RecursionLimit, testRun("(module m (fn main () i32 (let s string \"frame\") (return (call main))))"));
-    try std.testing.expectEqual(2, try testRun("(module m (fn main () i32 (return (+ (% -2147483648 -1) (% -7 -3)))))"));
+    try std.testing.expectError(error.IndexOutOfBounds, testRun("(module m (fn main () i32 (at (array_of i32) 0)))"));
+    try std.testing.expectError(error.IndexOutOfBounds, testRun("(module m (fn main () i32 (let x u8 (at (utf8_bytes \"abc\") 3)) 0))"));
+    try std.testing.expectError(error.IntegerOverflow, testRun("(module m (fn main () i32 (/ -2147483648 -1)))"));
+    try std.testing.expectError(error.IntegerOverflow, testRun("(module m (fn main () i32 (let x u64 (* 18446744073709551615 18446744073709551615)) 0))"));
+    try std.testing.expectError(error.DivisionByZero, testRun("(module m (fn main () i32 (% 1 0)))"));
+    try std.testing.expectError(error.RecursionLimit, testRun("(module m (fn main () i32 (let s string \"frame\") (main)))"));
+    try std.testing.expectEqual(2, try testRun("(module m (fn main () i32 (+ (% -2147483648 -1) (% -7 -3))))"));
 }
 
 test "returned aggregate survives recursive frame cleanup; byte slices preserve escapes" {
     try std.testing.expectEqual(10, try testRun(
         \\(module m (fn f ((n i32)) (record (text string))
-        \\  (return (if (> n 0) (call f (- n 1)) (record_of ((text string "é\n"))))))
-        \\ (fn main () i32 (let bytes (slice u8) (utf8_bytes (field (call f 12) text)))
-        \\  (match (convert i32 (at bytes 2)) (ok x (return x)) (err e (return 0)))))
+        \\  (if (> n 0) (f (- n 1)) (record_of ((text string "é\n")))))
+        \\ (fn main () i32 (let bytes (slice u8) (utf8_bytes (field (f 12) text)))
+        \\  (match (convert i32 (at bytes 2)) (ok x x) (err e 0))))
     ));
 }
 
@@ -384,7 +421,7 @@ test "f32 arithmetic rounds each operation and floating zero division follows IE
     try std.testing.expectEqual(1, try testRun(
         \\(module m (fn main () i32 (let x f32 (+ (float f32 16777216) (float f32 1)))
         \\  (let inf f64 (/ (float f64 1) (float f64 0)))
-        \\  (return (if (= x (float f32 16777216)) (if (> inf (float f64 1)) 1 2) 3))))
+        \\  (if (= x (float f32 16777216)) (if (> inf (float f64 1)) 1 2) 3)))
     ));
 }
 
@@ -400,12 +437,12 @@ test "read authority enters only through host binding and preserves read order" 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const program = try testTree(arena.allocator(),
-        \\(module m (fn digits ((x u8) (y u8)) u8 (return (+ (* x 10) y)))
+        \\(module m (fn digits ((x u8) (y u8)) u8 (+ (* x 10) y))
         \\ (fn get ((c FileReadCap)) (result u8) (effects file.read)
-        \\  (return (ok (call digits (try (read_byte c)) (try (read_byte c))))))
+        \\  (ok (digits (try (read_byte c)) (try (read_byte c)))))
         \\ (fn main ((c FileReadCap)) i32 (effects file.read)
-        \\  (match (call get c) (ok x (match (read_byte c) (ok b (return 0))
-        \\    (err e (return (if (= e (error Denied)) (if (= x 12) 12 0) 0)))) ) (err e (return 0)))))
+        \\  (match (get c) (ok x (match (read_byte c) (ok b 0)
+        \\    (err e (if (= e (error Denied)) (if (= x 12) 12 0) 0)))) (err e 0))))
     );
     var reader: Reader = .{};
     var diag: Text = "";
@@ -426,10 +463,10 @@ test "allocation failures unwind call arguments, scopes, and partially initializ
     defer arena.deinit();
     const program = try testTree(arena.allocator(),
         \\(module m (fn wrap ((xs (array 2 string))) (result (record (item string)))
-        \\ (return (ok (record_of ((item string (at xs 1)))))))
-        \\ (fn main () i32 (match (call wrap (array_of string "abc" "é"))
-        \\ (ok r (match (convert i32 (len (utf8_bytes (field r item)))) (ok x (return x)) (err e (return 0))))
-        \\ (err e (return 0)))))
+        \\ (ok (record_of ((item string (at xs 1))))))
+        \\ (fn main () i32 (match (wrap (array_of string "abc" "é"))
+        \\ (ok r (match (convert i32 (len (utf8_bytes (field r item)))) (ok x x) (err e 0)))
+        \\ (err e 0))))
     );
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationTrial, .{program});
 }

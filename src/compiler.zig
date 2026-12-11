@@ -6,8 +6,9 @@ const Node = sexpr.Node;
 const Text = []const u8;
 const Allocator = std.mem.Allocator;
 const Binding = struct { name: Text, typ: Text, mutable: bool };
-const Signature = struct { params: []const Binding, result: Text, reads: bool };
+const Signature = struct { params: []const Binding, result: Text, reads: bool, fn_type: Text };
 const Value = struct { typ: Text };
+const Callee = struct { params: []const Text, result: Text, reads: bool, name: Text };
 const integers = .{ i8, i16, i32, i64, u8, u16, u32, u64, usize };
 
 fn same(x: Text, y: Text) bool {
@@ -16,6 +17,10 @@ fn same(x: Text, y: Text) bool {
 fn integer(t: Text) bool {
     inline for (integers) |I| if (same(t, @typeName(I))) return true;
     return false;
+}
+fn binaryOp(op: Text) bool {
+    return same(op, "+") or same(op, "-") or same(op, "*") or same(op, "/") or same(op, "%") or
+        same(op, "=") or same(op, "<") or same(op, ">") or same(op, "<=") or same(op, ">=");
 }
 fn payload(t: Text) ?Text {
     const prefix = "RResult(";
@@ -34,6 +39,8 @@ const Compiler = struct {
     reads: bool = false,
     types: std.StringHashMapUnmanaged(Text) = .empty,
     records: data.Records = .{},
+    fn_types: data.Functions = .{},
+    defer_body_check: ?usize = null,
 
     fn fail(c: *Compiler, n: Node, comptime fmt: Text, args: anytype) error{ InvalidSource, OutOfMemory } {
         c.diag.* = std.fmt.allocPrint(c.a, "{s}:byte {d}: " ++ fmt, .{ n.origin, n.offset } ++ args) catch return error.OutOfMemory;
@@ -42,28 +49,54 @@ const Compiler = struct {
     fn text(c: *Compiler, comptime fmt: Text, args: anytype) !Text {
         return std.fmt.allocPrint(c.a, fmt, args);
     }
-    fn identifier(c: *Compiler, n: Node) !Text {
-        const s = n.atom orelse return c.fail(n, "expected identifier", .{});
-        if (!sexpr.identifier(s)) return c.fail(n, "invalid or reserved identifier '{s}'", .{s});
+    fn identifier(c: *Compiler, n: *Node) !Text {
+        const s = n.atom orelse return c.fail(n.*, "expected identifier", .{});
+        if (!sexpr.identifier(s)) return c.fail(n.*, "invalid or reserved identifier '{s}'", .{s});
         return s;
     }
-    fn parseType(c: *Compiler, n: Node) anyerror!Text {
-        if (n.atom) |s| {
-            if (integer(s) or data.isFloat(s) or same(s, "bool") or same(s, "FileReadCap")) return s;
-            if (same(s, "errorcode")) return "RuyiError";
-            if (same(s, "string")) return "RString";
-        } else if (n.children.len == 2) {
-            if (tagged(n, "slice")) return c.text("[]const {s}", .{try c.parseType(n.children[1])});
-            if (tagged(n, "result")) return c.text("RResult({s})", .{try c.parseType(n.children[1])});
+
+    fn effects(c: *Compiler, n: Node) !bool {
+        if (!tagged(n, "effects")) return c.fail(n, "expected effects", .{});
+        var reads = false;
+        for (n.children[1..]) |effect| {
+            if (!same(effect.atom orelse "", "file.read")) return c.fail(effect, "unknown effect", .{});
+            if (reads) return c.fail(effect, "duplicate file.read effect", .{});
+            reads = true;
         }
-        if (tagged(n, "array") and n.children.len == 3) {
-            const count = data.dimension(n.children[1].atom orelse "") orelse return c.fail(n.children[1], "invalid array dimension", .{});
-            return c.text("[{d}]{s}", .{ count, try c.parseType(n.children[2]) });
-        }
-        if (tagged(n, "record")) return (try c.record(n, n.children[1..], false)).typ;
-        return c.fail(n, "expected a type", .{});
+        return reads;
     }
-    fn record(c: *Compiler, n: Node, rows: []const Node, construct: bool) anyerror!Value {
+
+    fn parseType(c: *Compiler, n: *Node) anyerror!Text {
+        const typ: Text = blk: {
+            if (n.atom) |s| {
+                if (integer(s) or data.isFloat(s) or same(s, "bool") or same(s, "FileReadCap") or same(s, "unit")) break :blk s;
+                if (same(s, "errorcode")) break :blk "RuyiError";
+                if (same(s, "string")) break :blk "RString";
+            } else if (n.children.len == 2) {
+                if (tagged(n.*, "slice")) break :blk try c.text("[]const {s}", .{try c.parseType(&n.children[1])});
+                if (tagged(n.*, "result")) break :blk try c.text("RResult({s})", .{try c.parseType(&n.children[1])});
+            }
+            if (tagged(n.*, "array") and n.children.len == 3) {
+                const count = data.dimension(n.children[1].atom orelse "") orelse return c.fail(n.children[1], "invalid array dimension", .{});
+                break :blk try c.text("[{d}]{s}", .{ count, try c.parseType(&n.children[2]) });
+            }
+            if (tagged(n.*, "record")) break :blk (try c.record(n.*, n.children[1..], false)).typ;
+            if (tagged(n.*, "fn") and (n.children.len == 3 or n.children.len == 4)) {
+                const list = n.children[1];
+                if (list.atom != null) return c.fail(list, "expected function parameter type list", .{});
+                const params = try c.a.alloc(Text, list.children.len);
+                for (list.children, 0..) |*param, i| params[i] = try c.parseType(param);
+                const result = try c.parseType(&n.children[2]);
+                const reads = if (n.children.len == 4) try c.effects(n.children[3]) else false;
+                break :blk try c.fn_types.intern(c.a, params, result, reads);
+            }
+            return c.fail(n.*, "expected a type", .{});
+        };
+        n.typ = typ;
+        return typ;
+    }
+
+    fn record(c: *Compiler, n: Node, rows: []Node, construct: bool) anyerror!Value {
         if (rows.len == 0) return c.fail(n, "record requires at least one field", .{});
         const fields = try c.a.alloc(data.Field, rows.len);
         for (rows, fields) |row, *field| {
@@ -71,8 +104,8 @@ const Compiler = struct {
             if (p.len != @as(usize, if (construct) 3 else 2)) return c.fail(row, "invalid record field declaration", .{});
             const name = p[0].atom orelse "";
             if (!sexpr.identifier(name)) return c.fail(p[0], "invalid record field name", .{});
-            field.* = .{ .name = name, .typ = try c.parseType(p[1]) };
-            if (construct) _ = try c.expr(&p[2], field.typ);
+            field.* = .{ .name = name, .typ = try c.parseType(&p[1]) };
+            if (construct) _ = try c.scopedExpr(&p[2], field.typ);
         }
         const typ = c.records.intern(c.a, fields) catch |err| switch (err) {
             error.DuplicateField => return c.fail(n, "duplicate record field", .{}),
@@ -80,20 +113,22 @@ const Compiler = struct {
         };
         return .{ .typ = typ };
     }
+
     fn lookup(c: *Compiler, s: Text) ?Binding {
         for (c.locals.items) |b| if (same(b.name, s)) return b;
         return null;
     }
-    fn bind(c: *Compiler, n: Node, typ: Text, mutable: bool) !Text {
+    fn bind(c: *Compiler, n: *Node, typ: Text, mutable: bool) !Text {
         const name = try c.identifier(n);
-        if (c.lookup(name) != null) return c.fail(n, "value '{s}' already visible", .{name});
+        if (c.lookup(name) != null) return c.fail(n.*, "value '{s}' already visible", .{name});
         try c.locals.append(c.a, .{ .name = name, .typ = typ, .mutable = mutable });
         return name;
     }
-    fn resolve(c: *Compiler, n: Node) !Binding {
+    fn resolve(c: *Compiler, n: *Node) !Binding {
         const name = try c.identifier(n);
-        return c.lookup(name) orelse c.fail(n, "unknown value '{s}'", .{name});
+        return c.lookup(name) orelse c.fail(n.*, "unknown value '{s}'", .{name});
     }
+
     fn literal(c: *Compiler, n: Node, typ: Text) !Value {
         const s = n.atom orelse return c.fail(n, "expected decimal integer", .{});
         const digits = if (std.mem.startsWith(u8, s, "-")) s[1..] else s;
@@ -111,207 +146,359 @@ const Compiler = struct {
         if (same(s, "Denied") or same(s, "Io") or same(s, "Invalid") or same(s, "EndOfInput")) return s;
         return c.fail(n, "unknown error code '{s}'", .{s});
     }
+
+    fn assignable(c: *Compiler, actual: Text, expected: Text) bool {
+        if (same(actual, "never") or same(actual, expected)) return true;
+        const af = c.fn_types.get(actual) orelse return false;
+        const ef = c.fn_types.get(expected) orelse return false;
+        if (af.reads and !ef.reads) return false;
+        if (!same(af.result, ef.result) or af.params.len != ef.params.len) return false;
+        for (af.params, ef.params) |a, e| if (!same(a, e)) return false;
+        return true;
+    }
+
+    fn unify(c: *Compiler, n: Node, x: Text, y: Text) !Text {
+        if (same(x, "never")) return y;
+        if (same(y, "never")) return x;
+        if (same(x, y)) return x;
+        const xf = c.fn_types.get(x) orelse return c.fail(n, "incompatible types {s} and {s}", .{ x, y });
+        const yf = c.fn_types.get(y) orelse return c.fail(n, "incompatible types {s} and {s}", .{ x, y });
+        if (!same(xf.result, yf.result) or xf.params.len != yf.params.len) return c.fail(n, "incompatible types {s} and {s}", .{ x, y });
+        for (xf.params, yf.params) |a, b| if (!same(a, b)) return c.fail(n, "incompatible types {s} and {s}", .{ x, y });
+        return c.fn_types.intern(c.a, xf.params, xf.result, xf.reads or yf.reads);
+    }
+
+    fn writeType(c: *Compiler, n: *Node, typ: Text) !void {
+        const slot = try c.types.getOrPut(c.a, typ);
+        if (!slot.found_existing) slot.value_ptr.* = typ;
+        n.typ = slot.value_ptr.*;
+    }
+
     fn expr(c: *Compiler, n: *Node, expected: ?Text) anyerror!Value {
         const value = try c.infer(n.*, expected);
-        if (expected) |typ| if (!same(typ, value.typ)) return c.fail(n.*, "expected {s}, got {s}", .{ typ, value.typ });
-        const slot = try c.types.getOrPut(c.a, value.typ);
-        if (!slot.found_existing) slot.value_ptr.* = value.typ;
-        n.typ = slot.value_ptr.*;
+        if (expected) |typ| if (!c.assignable(value.typ, typ)) return c.fail(n.*, "expected {s}, got {s}", .{ typ, value.typ });
+        try c.writeType(n, value.typ);
         return value;
     }
+
+    /// 只推断并写回类型，不检查期望类型。用于增量验证中尚未定型的开放函数体。
+    fn exprSoft(c: *Compiler, n: *Node, expected: ?Text) anyerror!Value {
+        const value = try c.infer(n.*, expected);
+        try c.writeType(n, value.typ);
+        return value;
+    }
+
+    fn scopedExpr(c: *Compiler, n: *Node, expected: ?Text) anyerror!Value {
+        const count = c.locals.items.len;
+        defer c.locals.shrinkRetainingCapacity(count);
+        return c.expr(n, expected);
+    }
+
+    fn blockSeq(c: *Compiler, body: []Node, expected: ?Text, soft_last: bool) anyerror!Value {
+        if (body.len == 0) return .{ .typ = "unit" };
+        var i: usize = 0;
+        while (i + 1 < body.len) : (i += 1) {
+            const value = try c.expr(&body[i], null);
+            if (same(value.typ, "never")) return c.fail(body[i + 1], "expression follows a divergent expression", .{});
+        }
+        return if (soft_last) c.exprSoft(&body[body.len - 1], expected) else c.expr(&body[body.len - 1], expected);
+    }
+
+    fn ifExpr(c: *Compiler, n: Node, expected: ?Text) anyerror!Value {
+        const p = n.children;
+        if (p.len != 3 and p.len != 4) return c.fail(n, "invalid if operand count", .{});
+        _ = try c.scopedExpr(&p[1], "bool");
+        if (p.len == 3) {
+            const yes = try c.scopedExpr(&p[2], null);
+            if (!same(yes.typ, "unit") and !same(yes.typ, "never"))
+                return c.fail(p[2], "single-arm if requires a unit branch, got {s}", .{yes.typ});
+            return .{ .typ = "unit" };
+        }
+        const yes = try c.scopedExpr(&p[2], expected);
+        const no = try c.scopedExpr(&p[3], expected);
+        return .{ .typ = try c.unify(n, yes.typ, no.typ) };
+    }
+
+    fn blockExpr(c: *Compiler, n: Node, expected: ?Text) anyerror!Value {
+        const count = c.locals.items.len;
+        defer c.locals.shrinkRetainingCapacity(count);
+        return c.blockSeq(n.children[1..], expected, false);
+    }
+
+    fn letExpr(c: *Compiler, n: Node, mutable: bool) anyerror!Value {
+        const p = n.children;
+        if (p.len != 4) return c.fail(n, "invalid binding operand count", .{});
+        const typ = try c.parseType(&p[2]);
+        _ = try c.scopedExpr(&p[3], typ);
+        _ = try c.bind(&p[1], typ, mutable);
+        return .{ .typ = "unit" };
+    }
+
+    fn setExpr(c: *Compiler, n: Node) anyerror!Value {
+        const p = n.children;
+        if (p.len != 3) return c.fail(n, "invalid set operand count", .{});
+        const binding = try c.resolve(&p[1]);
+        if (!binding.mutable) return c.fail(p[1], "'{s}' is immutable", .{binding.name});
+        _ = try c.scopedExpr(&p[2], binding.typ);
+        return .{ .typ = "unit" };
+    }
+
+    fn whileExpr(c: *Compiler, n: Node) anyerror!Value {
+        const p = n.children;
+        if (p.len != 3) return c.fail(n, "invalid while operand count", .{});
+        _ = try c.scopedExpr(&p[1], "bool");
+        const count = c.locals.items.len;
+        defer c.locals.shrinkRetainingCapacity(count);
+        _ = try c.expr(&p[2], "unit");
+        return .{ .typ = "unit" };
+    }
+
+    fn forExpr(c: *Compiler, n: Node) anyerror!Value {
+        const p = n.children;
+        if (p.len != 4) return c.fail(n, "invalid for operand count", .{});
+        const sequence = try c.scopedExpr(&p[2], null);
+        const typ = data.element(sequence.typ) orelse return c.fail(p[2], "for requires a slice or array", .{});
+        const count = c.locals.items.len;
+        defer c.locals.shrinkRetainingCapacity(count);
+        _ = try c.bind(&p[1], typ, false);
+        _ = try c.expr(&p[3], "unit");
+        return .{ .typ = "unit" };
+    }
+
+    fn returnExpr(c: *Compiler, n: Node) anyerror!Value {
+        const p = n.children;
+        if (p.len != 2) return c.fail(n, "invalid return operand count", .{});
+        _ = try c.scopedExpr(&p[1], c.result);
+        return .{ .typ = "never" };
+    }
+
+    fn matchArm(c: *Compiler, n: Node, tag: Text, typ: Text, expected: ?Text) !Text {
+        if (!tagged(n, tag) or n.children.len != 3) return c.fail(n, "expected ({s} name expression)", .{tag});
+        const count = c.locals.items.len;
+        defer c.locals.shrinkRetainingCapacity(count);
+        _ = try c.bind(&n.children[1], typ, false);
+        return (try c.expr(&n.children[2], expected)).typ;
+    }
+
+    fn matchExpr(c: *Compiler, n: Node, expected: ?Text) anyerror!Value {
+        const p = n.children;
+        if (p.len != 4) return c.fail(n, "invalid match operand count", .{});
+        const value = try c.scopedExpr(&p[1], null);
+        const inner = payload(value.typ) orelse return c.fail(p[1], "match requires a result", .{});
+        const yes = try c.matchArm(p[2], "ok", inner, expected);
+        const no = try c.matchArm(p[3], "err", "RuyiError", expected);
+        return .{ .typ = try c.unify(n, yes, no) };
+    }
+
+    fn tryExpr(c: *Compiler, n: Node, expected: ?Text) anyerror!Value {
+        const p = n.children;
+        if (p.len != 2) return c.fail(n, "invalid try operand count", .{});
+        const enclosing = payload(c.result) orelse return c.fail(n, "try requires an enclosing result function", .{});
+        const want = if (expected) |typ| try c.text("RResult({s})", .{typ}) else try c.text("RResult({s})", .{enclosing});
+        const inner = try c.scopedExpr(&p[1], want);
+        const got = payload(inner.typ) orelse return c.fail(p[1], "try requires a result", .{});
+        return .{ .typ = got };
+    }
+
+    fn okExpr(c: *Compiler, n: Node, expected: ?Text) anyerror!Value {
+        const p = n.children;
+        if (p.len != 2) return c.fail(n, "invalid ok operand count", .{});
+        const want = if (expected) |typ| payload(typ) else null;
+        const inner = try c.scopedExpr(&p[1], want);
+        return .{ .typ = if (want) |typ| try c.text("RResult({s})", .{typ}) else try c.text("RResult({s})", .{inner.typ}) };
+    }
+
+    fn errExpr(c: *Compiler, n: Node, expected: ?Text) anyerror!Value {
+        const p = n.children;
+        if (p.len != 2) return c.fail(n, "invalid err operand count", .{});
+        const typ = expected orelse "";
+        if (payload(typ) == null) return c.fail(n, "err requires an expected result type", .{});
+        _ = try c.errorTag(p[1]);
+        return .{ .typ = typ };
+    }
+
+    fn fieldExpr(c: *Compiler, n: Node) anyerror!Value {
+        const p = n.children;
+        if (p.len != 3) return c.fail(n, "invalid field operand count", .{});
+        const base = try c.scopedExpr(&p[1], null);
+        const fields = c.records.fields.get(base.typ) orelse return c.fail(p[1], "field requires a record", .{});
+        const key = p[2].atom orelse "";
+        if (!sexpr.identifier(key)) return c.fail(p[2], "invalid record field name", .{});
+        for (fields) |field| if (same(key, field.name)) return .{ .typ = field.typ };
+        return c.fail(p[2], "unknown record field '{s}'", .{key});
+    }
+
+    fn lenAtExpr(c: *Compiler, n: Node) anyerror!Value {
+        const p = n.children;
+        if (same(p[0].atom orelse "", "len") and p.len == 2) {
+            const seq = try c.scopedExpr(&p[1], null);
+            _ = data.element(seq.typ) orelse return c.fail(p[1], "expected array or slice", .{});
+            return .{ .typ = "usize" };
+        }
+        if (same(p[0].atom orelse "", "at") and p.len == 3) {
+            const seq = try c.scopedExpr(&p[1], null);
+            const typ = data.element(seq.typ) orelse return c.fail(p[1], "expected array or slice", .{});
+            _ = try c.scopedExpr(&p[2], "usize");
+            return .{ .typ = typ };
+        }
+        return c.fail(n, "invalid len or at operand count", .{});
+    }
+
+    fn binaryExpr(c: *Compiler, n: Node, expected: ?Text) anyerror!Value {
+        const p = n.children;
+        if (p.len != 3) return c.fail(n, "invalid operator operand count", .{});
+        const op = p[0].atom orelse "";
+        const arithmetic = same(op, "+") or same(op, "-") or same(op, "*") or same(op, "/") or same(op, "%");
+        const equality = same(op, "=");
+        const left = try c.scopedExpr(&p[1], if (arithmetic and expected != null and integer(expected.?)) expected else null);
+        if (!integer(left.typ) and !data.isFloat(left.typ) and !(equality and (same(left.typ, "bool") or same(left.typ, "RuyiError"))))
+            return c.fail(p[1], "invalid operand type {s} for {s}", .{ left.typ, op });
+        _ = try c.scopedExpr(&p[2], left.typ);
+        if (same(op, "%") and !integer(left.typ)) return c.fail(p[1], "% requires integer operands", .{});
+        return .{ .typ = if (arithmetic) left.typ else "bool" };
+    }
+
+    fn callee(c: *Compiler, head_node: *Node) !Callee {
+        if (head_node.atom) |name| {
+            if (c.lookup(name)) |binding| {
+                const ft = c.fn_types.get(binding.typ) orelse return c.fail(head_node.*, "value '{s}' is not a function", .{name});
+                return .{ .params = ft.params, .result = ft.result, .reads = ft.reads, .name = name };
+            }
+            if (c.functions.get(name)) |sig| {
+                const types = try c.a.alloc(Text, sig.params.len);
+                for (sig.params, 0..) |binding, i| types[i] = binding.typ;
+                return .{ .params = types, .result = sig.result, .reads = sig.reads, .name = name };
+            }
+            return c.fail(head_node.*, "unknown function or value '{s}'", .{name});
+        }
+        const value = try c.expr(head_node, null);
+        const ft = c.fn_types.get(value.typ) orelse return c.fail(head_node.*, "expression is not a function", .{});
+        return .{ .params = ft.params, .result = ft.result, .reads = ft.reads, .name = "" };
+    }
+
+    fn apply(c: *Compiler, n: Node) anyerror!Value {
+        const p = n.children;
+        if (p.len == 0) return .{ .typ = "unit" };
+        const target = try c.callee(&p[0]);
+        if (target.reads and !c.reads)
+            return c.fail(n, "call to '{s}' requires effect file.read", .{if (target.name.len > 0) target.name else "expression"});
+        if (p.len - 1 != target.params.len)
+            return c.fail(n, "wrong argument count for '{s}'", .{if (target.name.len > 0) target.name else "expression"});
+        for (p[1..], target.params) |*arg, param| _ = try c.scopedExpr(arg, param);
+        return .{ .typ = target.result };
+    }
+
     fn infer(c: *Compiler, n: Node, expected: ?Text) anyerror!Value {
         if (n.atom) |s| {
             if (s.len >= 2 and s[0] == '"') return .{ .typ = "RString" };
             if (same(s, "true") or same(s, "false")) return .{ .typ = "bool" };
             if (s.len > 0 and (std.ascii.isDigit(s[0]) or s[0] == '-')) return c.literal(n, expected orelse "");
-            return .{ .typ = (try c.resolve(n)).typ };
+            if (c.lookup(s)) |binding| return .{ .typ = binding.typ };
+            if (c.functions.get(s)) |sig| return .{ .typ = sig.fn_type };
+            return c.fail(n, "unknown value '{s}'", .{s});
         }
         const p = n.children;
-        if (tagged(n, "if") and p.len == 4) {
-            _ = try c.expr(&p[1], "bool");
-            const yes = try c.expr(&p[2], expected);
-            _ = try c.expr(&p[3], yes.typ);
-            return .{ .typ = yes.typ };
-        }
-        if (tagged(n, "float") and p.len == 3) {
-            const typ = p[1].atom orelse "";
-            const literal_text = p[2].atom orelse "";
-            inline for (.{ f32, f64 }) |F| if (same(typ, @typeName(F))) {
-                _ = data.floatBits(F, literal_text) orelse return c.fail(p[2], "expected finite decimal {s} literal", .{typ});
-                return .{ .typ = typ };
-            };
-            return c.fail(p[1], "float requires f32 or f64", .{});
-        }
-        if (tagged(n, "array_of") and p.len >= 2) {
-            const typ = try c.parseType(p[1]);
-            for (p[2..]) |*item| _ = try c.expr(item, typ);
-            return .{ .typ = try c.text("[{d}]{s}", .{ p.len - 2, typ }) };
-        }
-        if ((tagged(n, "len") and p.len == 2) or (tagged(n, "at") and p.len == 3)) {
-            const seq = try c.expr(&p[1], null);
-            const typ = data.element(seq.typ) orelse return c.fail(p[1], "expected array or slice", .{});
-            if (p.len == 2) return .{ .typ = "usize" };
-            _ = try c.expr(&p[2], "usize");
-            return .{ .typ = typ };
-        }
-        if (tagged(n, "record_of") and p.len == 2) return c.record(p[1], p[1].children, true);
-        if (tagged(n, "field") and p.len == 3) {
-            const base = try c.expr(&p[1], null);
-            const fields = c.records.fields.get(base.typ) orelse return c.fail(p[1], "field requires a record", .{});
-            const key = p[2].atom orelse "";
-            if (!sexpr.identifier(key)) return c.fail(p[2], "invalid record field name", .{});
-            for (fields) |field| if (same(key, field.name)) return .{ .typ = field.typ };
-            return c.fail(p[2], "unknown record field '{s}'", .{key});
-        }
-        if (tagged(n, "convert") and p.len == 3) {
-            const target = try c.parseType(p[1]);
-            const value = try c.expr(&p[2], null);
-            if (!integer(target) or !integer(value.typ)) return c.fail(n, "convert requires integer types", .{});
-            return .{ .typ = try c.text("RResult({s})", .{target}) };
-        }
-        if (tagged(n, "int") and p.len == 3) return c.literal(p[2], try c.parseType(p[1]));
-        if (tagged(n, "call") and p.len >= 2) {
-            const name = try c.identifier(p[1]);
-            const sig = c.functions.get(name) orelse return c.fail(p[1], "unknown or forward function '{s}'", .{name});
-            if (sig.reads and !c.reads) return c.fail(n, "call to '{s}' requires effect file.read", .{name});
-            if (p.len - 2 != sig.params.len) return c.fail(n, "wrong argument count for '{s}'", .{name});
-            for (p[2..], sig.params) |*arg, param| _ = try c.expr(arg, param.typ);
-            return .{ .typ = sig.result };
-        }
-        if (p.len == 2) {
-            if (tagged(n, "error")) {
+        if (p.len == 0) return .{ .typ = "unit" };
+        if (p[0].atom) |op| {
+            if (same(op, "if")) return c.ifExpr(n, expected);
+            if (same(op, "block")) return c.blockExpr(n, expected);
+            if (same(op, "let")) return c.letExpr(n, false);
+            if (same(op, "var")) return c.letExpr(n, true);
+            if (same(op, "set")) return c.setExpr(n);
+            if (same(op, "while")) return c.whileExpr(n);
+            if (same(op, "for")) return c.forExpr(n);
+            if (same(op, "return")) return c.returnExpr(n);
+            if (same(op, "match")) return c.matchExpr(n, expected);
+            if (same(op, "try")) return c.tryExpr(n, expected);
+            if (same(op, "ok")) return c.okExpr(n, expected);
+            if (same(op, "err")) return c.errExpr(n, expected);
+            if (same(op, "error") and p.len == 2) {
                 _ = try c.errorTag(p[1]);
                 return .{ .typ = "RuyiError" };
             }
-            if (tagged(n, "err")) {
-                const typ = expected orelse "";
-                if (payload(typ) == null) return c.fail(n, "err requires an expected result type", .{});
-                _ = try c.errorTag(p[1]);
-                return .{ .typ = typ };
+            if (same(op, "int") and p.len == 3) {
+                const typ = try c.parseType(&p[1]);
+                return c.literal(p[2], typ);
             }
-            if (tagged(n, "ok")) {
-                const inner = try c.expr(&p[1], payload(expected orelse ""));
-                return .{ .typ = try c.text("RResult({s})", .{inner.typ}) };
+            if (same(op, "float") and p.len == 3) {
+                const typ = try c.parseType(&p[1]);
+                const literal_text = p[2].atom orelse "";
+                inline for (.{ f32, f64 }) |F| if (same(typ, @typeName(F))) {
+                    _ = data.floatBits(F, literal_text) orelse return c.fail(p[2], "expected finite decimal {s} literal", .{typ});
+                    return .{ .typ = typ };
+                };
+                return c.fail(p[1], "float requires f32 or f64", .{});
             }
-            if (tagged(n, "try")) {
-                if (payload(c.result) == null) return c.fail(n, "try requires an enclosing result function", .{});
-                const inner = try c.expr(&p[1], if (expected) |typ| try c.text("RResult({s})", .{typ}) else null);
-                return .{ .typ = payload(inner.typ) orelse return c.fail(p[1], "try requires a result", .{}) };
+            if (same(op, "array_of") and p.len >= 2) {
+                const typ = try c.parseType(&p[1]);
+                for (p[2..]) |*item| _ = try c.scopedExpr(item, typ);
+                return .{ .typ = try c.text("[{d}]{s}", .{ p.len - 2, typ }) };
             }
-            if (tagged(n, "utf8_bytes")) {
-                _ = try c.expr(&p[1], "RString");
+            if (same(op, "record_of") and p.len == 2) return c.record(n, p[1].children, true);
+            if (same(op, "field") or same(op, ".")) return c.fieldExpr(n);
+            if (same(op, "len") or same(op, "at")) return c.lenAtExpr(n);
+            if (same(op, "convert") and p.len == 3) {
+                const target = try c.parseType(&p[1]);
+                const value = try c.scopedExpr(&p[2], null);
+                if (!integer(target) or !integer(value.typ)) return c.fail(n, "convert requires integer types", .{});
+                return .{ .typ = try c.text("RResult({s})", .{target}) };
+            }
+            if (same(op, "utf8_bytes") and p.len == 2) {
+                _ = try c.scopedExpr(&p[1], "RString");
                 return .{ .typ = "[]const u8" };
             }
-            if (tagged(n, "read_byte")) {
+            if (same(op, "read_byte") and p.len == 2) {
                 if (!c.reads) return c.fail(n, "read_byte requires effect file.read", .{});
-                _ = try c.expr(&p[1], "FileReadCap");
+                _ = try c.scopedExpr(&p[1], "FileReadCap");
                 return .{ .typ = "RResult(u8)" };
             }
+            if (binaryOp(op) and p.len == 3) return c.binaryExpr(n, expected);
         }
-        if (p.len == 3) {
-            const op = p[0].atom orelse "";
-            const arithmetic = same(op, "+") or same(op, "-") or same(op, "*") or same(op, "/") or same(op, "%");
-            const equality = same(op, "=");
-            if (arithmetic or equality or same(op, "<") or same(op, ">") or same(op, "<=") or same(op, ">=")) {
-                const left = try c.expr(&p[1], if (arithmetic and integer(expected orelse "")) expected else null);
-                if (!integer(left.typ) and !data.isFloat(left.typ) and !(equality and (same(left.typ, "bool") or same(left.typ, "RuyiError")))) return c.fail(p[1], "invalid operand type {s} for {s}", .{ left.typ, op });
-                _ = try c.expr(&p[2], left.typ);
-                if (same(op, "%") and !integer(left.typ)) return c.fail(p[1], "% requires integer operands", .{});
-                return .{ .typ = if (arithmetic) left.typ else "bool" };
-            }
-        }
-        return c.fail(n, "invalid expression or operand count", .{});
+        return c.apply(n);
     }
-    fn statements(c: *Compiler, body: []const Node) anyerror!bool {
-        const count = c.locals.items.len;
-        defer c.locals.shrinkRetainingCapacity(count);
-        var returns = false;
-        for (body) |statement| {
-            if (returns) return c.fail(statement, "statement follows a guaranteed return", .{});
-            returns = try c.stmt(statement);
-        }
-        return returns;
-    }
-    fn arm(c: *Compiler, n: Node, tag: Text, typ: Text) !bool {
-        if (!tagged(n, tag) or n.children.len < 2) return c.fail(n, "expected ({s} name statements...)", .{tag});
-        const count = c.locals.items.len;
-        defer c.locals.shrinkRetainingCapacity(count);
-        _ = try c.bind(n.children[1], typ, false);
-        return c.statements(n.children[2..]);
-    }
-    fn stmt(c: *Compiler, n: Node) anyerror!bool {
-        const p = n.children;
-        if ((tagged(n, "let") or tagged(n, "var")) and p.len == 4) {
-            const mutable = tagged(n, "var");
-            const typ = try c.parseType(p[2]);
-            _ = try c.expr(&p[3], typ);
-            _ = try c.bind(p[1], typ, mutable);
-        } else if (tagged(n, "set") and p.len == 3) {
-            const binding = try c.resolve(p[1]);
-            if (!binding.mutable) return c.fail(p[1], "'{s}' is immutable", .{binding.name});
-            _ = try c.expr(&p[2], binding.typ);
-        } else if (tagged(n, "return") and p.len == 2) {
-            _ = try c.expr(&p[1], c.result);
-            return true;
-        } else if (tagged(n, "if") and (p.len == 3 or p.len == 4)) {
-            _ = try c.expr(&p[1], "bool");
-            if (!tagged(p[2], "then")) return c.fail(p[2], "expected then clause", .{});
-            const yes = try c.statements(p[2].children[1..]);
-            var no = false;
-            if (p.len == 4) {
-                if (!tagged(p[3], "else")) return c.fail(p[3], "expected else clause", .{});
-                no = try c.statements(p[3].children[1..]);
-            }
-            return yes and no;
-        } else if (tagged(n, "while") and p.len >= 2) {
-            _ = try c.expr(&p[1], "bool");
-            _ = try c.statements(p[2..]);
-        } else if (tagged(n, "for") and p.len >= 3) {
-            const seq = try c.expr(&p[2], null);
-            const typ = data.element(seq.typ) orelse return c.fail(p[2], "for requires a slice or array", .{});
-            const count = c.locals.items.len;
-            defer c.locals.shrinkRetainingCapacity(count);
-            _ = try c.bind(p[1], typ, false);
-            _ = try c.statements(p[3..]);
-        } else if (tagged(n, "match") and p.len == 4) {
-            const value = try c.expr(&p[1], null);
-            const inner = payload(value.typ) orelse return c.fail(p[1], "match requires a result", .{});
-            const yes = try c.arm(p[2], "ok", inner);
-            const no = try c.arm(p[3], "err", "RuyiError");
-            return yes and no;
-        } else return c.fail(n, "invalid statement or operand count", .{});
-        return false;
-    }
+
     fn function(c: *Compiler, n: Node) !void {
         const p = n.children;
         if (!tagged(n, "fn") or p.len < 4) return c.fail(n, "expected function declaration", .{});
-        const name = try c.identifier(p[1]);
+        const name = try c.identifier(&p[1]);
         if (c.functions.contains(name)) return c.fail(p[1], "duplicate function '{s}'", .{name});
         if (p[2].atom != null) return c.fail(p[2], "expected parameter list", .{});
         c.locals.clearRetainingCapacity();
-        for (p[2].children) |param| {
-            if (param.atom != null or param.children.len != 2) return c.fail(param, "expected (name type) parameter", .{});
-            _ = try c.bind(param.children[0], try c.parseType(param.children[1]), false);
+        for (p[2].children) |*param| {
+            if (param.atom != null or param.children.len != 2) return c.fail(param.*, "expected (name type) parameter", .{});
+            _ = try c.bind(&param.children[0], try c.parseType(&param.children[1]), false);
         }
-        c.result = try c.parseType(p[3]);
-        c.reads = false;
+        c.result = try c.parseType(&p[3]);
         const has_effects = p.len > 4 and tagged(p[4], "effects");
-        if (has_effects) for (p[4].children[1..]) |effect| {
-            if (!same(effect.atom orelse "", "file.read")) return c.fail(effect, "unknown effect", .{});
-            if (c.reads) return c.fail(effect, "duplicate file.read effect", .{});
-            c.reads = true;
-        };
+        c.reads = if (has_effects) try c.effects(p[4]) else false;
         const params = try c.a.dupe(Binding, c.locals.items);
-        try c.functions.put(c.a, name, .{ .params = params, .result = c.result, .reads = c.reads });
+        const param_types = try c.a.alloc(Text, params.len);
+        for (params, 0..) |binding, i| param_types[i] = binding.typ;
+        const fn_type = try c.fn_types.intern(c.a, param_types, c.result, c.reads);
+        try c.functions.put(c.a, name, .{ .params = params, .result = c.result, .reads = c.reads, .fn_type = fn_type });
         const body_start: usize = if (has_effects) 5 else 4;
-        if (!try c.statements(p[body_start..])) return c.fail(n, "function '{s}' must guarantee return", .{name});
+        const deferred = if (c.defer_body_check) |offset| offset == n.offset else false;
+        const body = p[body_start..];
+        if (deferred) {
+            if (body.len > 0) _ = try c.blockSeq(body, c.result, true);
+        } else if (body.len == 0) {
+            if (!c.assignable("unit", c.result)) return c.fail(n, "function body has type unit, expected {s}", .{c.result});
+        } else {
+            _ = try c.blockSeq(body, c.result, false);
+        }
     }
+
     fn module(c: *Compiler, n: Node) !void {
         if (!tagged(n, "module") or n.children.len < 2) return c.fail(n, "expected (module name ...)", .{});
-        _ = try c.identifier(n.children[1]);
+        _ = try c.identifier(&n.children[1]);
         for (n.children[2..]) |declaration| try c.function(declaration);
     }
 };
+
+fn persistTypes(a: Allocator, n: *Node) Allocator.Error!void {
+    if (n.typ.len > 0) n.typ = try a.dupe(u8, n.typ);
+    for (n.children) |*child| try persistTypes(a, child);
+}
 
 /// 验证如意源码并检查其类型。
 pub fn validateSource(a: Allocator, source: Text, diag: *Text) anyerror!void {
@@ -328,27 +515,35 @@ pub fn validateSource(a: Allocator, source: Text, diag: *Text) anyerror!void {
 
 /// 验证 AST，并把规范化类型名写回表达式节点。
 pub fn validateTree(a: Allocator, root: Node, diag: *Text) !void {
+    return validatePrefix(a, root, diag, null);
+}
+
+/// 验证 AST。open_function 是仍在输入中的函数节点偏移；该函数的体结果检查延后。
+pub fn validatePrefix(a: Allocator, root: Node, diag: *Text, open_function: ?usize) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var detail: Text = "";
     diag.* = "";
-    var c: Compiler = .{ .a = arena.allocator(), .diag = &detail };
+    var c: Compiler = .{ .a = arena.allocator(), .diag = &detail, .defer_body_check = open_function };
     c.module(root) catch |err| {
         diag.* = try a.dupe(u8, detail);
         return err;
     };
+    var tree = root;
+    try persistTypes(a, &tree);
 }
 
 test "typed validation checks all match arms and releases scratch allocations on failure" {
     const a = std.testing.allocator;
     const invalid = [_]Text{
-        "(module m (fn f () i32 (if true (then (return 1)) (else (return false)))))",
+        "(module m (fn f () i32 (if true (return 1) (return false))))",
         "(module m (fn f ((r (result i32))) i32 (match r (ok x (return x)) (err e))))",
-        "(module m (fn f ((r (result i32))) i32 (match r (ok x (return x)) (err e (return x)))))",
-        "(module m (fn f () i32 (return (call g))) (fn g () i32 (return 0)))",
-        "(module m (fn f () u64 (return 18446744073709551616)))",
-        "(module m (fn f () bool (return (< 1 (int u8 2)))))",
-        "(module m (fn g () bool (effects file.read) (return true)) (fn f () bool (return (call g))))",
+        "(module m (fn f ((r (result i32))) i32 (match r (ok x x) (err e (return x)))))",
+        "(module m (fn f () i32 (g)) (fn g () i32 0))",
+        "(module m (fn f () u64 18446744073709551616))",
+        "(module m (fn f () bool (< 1 (int u8 2))))",
+        "(module m (fn g () bool (effects file.read) true) (fn f () bool (g)))",
+        "(module m (fn r () i32 (effects file.read) 0) (fn apply ((f (fn () i32))) i32 (f)) (fn main () i32 (apply r)))",
     };
     for (invalid) |source| {
         var diag: Text = "";
@@ -378,9 +573,9 @@ test "data types reject invalid dimensions, fields, and operands" {
         .{ "(record (a i32))", "(record_of ((b i32 0)))" },
         .{ "i32", "(field (record_of ((a i32 0))) b)" },
         .{ "i32", "(field (record_of ((é i32 0))) é)" },
-        .{ "i32", "(field (record_of ((call i32 0))) call)" },
+        .{ "i32", "(field (record_of ((+ i32 0))) +)" },
     }) |example| {
-        const program = try std.fmt.allocPrint(a, "(module demo (fn run () {s} (return {s})))", .{ example[0], example[1] });
+        const program = try std.fmt.allocPrint(a, "(module demo (fn run () {s} {s}))", .{ example[0], example[1] });
         var diag: Text = "";
         try std.testing.expectError(error.InvalidSource, validateSource(a, program, &diag));
         try std.testing.expect(diag.len > 0);

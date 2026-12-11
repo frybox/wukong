@@ -8,9 +8,9 @@ const Text = []const u8;
 const Allocator = std.mem.Allocator;
 
 pub const magic = "RUYI";
-pub const version: u16 = 1;
+pub const version: u16 = 2;
 pub const language_major: u8 = 0;
-pub const language_minor: u8 = 4;
+pub const language_minor: u8 = 5;
 pub const target_host: u8 = 0;
 pub const pointer_width: u8 = @sizeOf(usize);
 pub const header_size: usize = 42;
@@ -19,7 +19,7 @@ pub const function_size: usize = 28;
 pub const max_code = 1_000_000;
 pub const max_constants = 1_000_000;
 
-/// RUYI v1 uses fixed numeric values. Values below 128 are reserved for
+/// RUYI v2 uses fixed numeric values. Values below 128 are reserved for
 /// future compatibility. The executable instruction space starts at 128.
 pub const Op = enum(u8) {
     load_const = 128,
@@ -52,6 +52,8 @@ pub const Op = enum(u8) {
     move = 155,
     result_value = 157,
     halt = 158,
+    load_function = 159,
+    call_indirect = 160,
 };
 
 pub const ConstantKind = enum(u8) { atom = 1, string = 2, symbol = 3, type_name = 4 };
@@ -81,7 +83,7 @@ pub fn prepare(a: Allocator, root: Node, diag: *Text) !Node {
     return root;
 }
 
-const TypeCode = enum(u8) { inferred = 0, integer = 1, f32 = 2, f64 = 3, boolean = 4, error_code = 5, capability = 6, i8 = 10, i16 = 11, i32 = 12, i64 = 13, u8 = 14, u16 = 15, u32 = 16, u64 = 17, usize = 18 };
+const TypeCode = enum(u8) { inferred = 0, integer = 1, f32 = 2, f64 = 3, boolean = 4, error_code = 5, capability = 6, unit = 7, i8 = 10, i16 = 11, i32 = 12, i64 = 13, u8 = 14, u16 = 15, u32 = 16, u64 = 17, usize = 18 };
 fn typeCode(t: Text) TypeCode {
     if (std.mem.eql(u8, t, "i8")) return @fromBackingInt(@intCast(10));
     if (std.mem.eql(u8, t, "i16")) return @fromBackingInt(@intCast(11));
@@ -97,6 +99,8 @@ fn typeCode(t: Text) TypeCode {
     if (std.mem.eql(u8, t, "bool")) return .boolean;
     if (std.mem.eql(u8, t, "errorcode")) return .error_code;
     if (std.mem.eql(u8, t, "FileReadCap")) return .capability;
+    if (std.mem.eql(u8, t, "unit")) return .unit;
+    if (std.mem.startsWith(u8, t, "RFn")) return .inferred;
     return .integer;
 }
 fn head(n: Node) Text {
@@ -152,7 +156,7 @@ const Lower = struct {
     fn patch(l: *Lower, at: usize, target: usize) void {
         l.code.items[at].c = @intCast(target);
     }
-    fn local(f: *Fn, l: *Lower, name: Text) !u16 {
+    fn local(f: *Fn, l: *Lower, name: Text) anyerror!u16 {
         for (f.locals.items) |item| if (std.mem.eql(u8, item.name, name)) return item.slot;
         const slot: u16 = f.registers;
         f.registers += 1;
@@ -167,13 +171,192 @@ const Lower = struct {
         }
         return null;
     }
-    fn temp(f: *Fn) !u16 {
+    fn temp(f: *Fn) anyerror!u16 {
         const r = f.registers;
         f.registers += 1;
         return r;
     }
 
-    fn expr(l: *Lower, f: *Fn, n: Node) !u16 {
+    fn unitValue(l: *Lower, f: *Fn) anyerror!u16 {
+        const r = try Lower.temp(f);
+        const idx = try l.constant(.atom, "unit");
+        _ = try l.emit(.load_const, @backingInt(TypeCode.unit), r, idx, 0, 0);
+        return r;
+    }
+
+    fn scoped(l: *Lower, f: *Fn, n: Node) anyerror!u16 {
+        const count = f.locals.items.len;
+        defer f.locals.shrinkRetainingCapacity(count);
+        return l.expr(f, n);
+    }
+
+    fn typeText(n: Node) Text {
+        return if (n.typ.len > 0) n.typ else n.atom orelse "";
+    }
+
+    fn ifLower(l: *Lower, f: *Fn, n: Node) anyerror!u16 {
+        const p = n.children;
+        if (p.len != 3 and p.len != 4) return error.InvalidBytecode;
+        const cond = try l.scoped(f, p[1]);
+        if (p.len == 3) {
+            const out = try l.unitValue(f);
+            const jump = try l.emit(.jump_if, 0, 0, cond, 0, 0);
+            _ = try l.scoped(f, p[2]);
+            l.patch(jump, l.code.items.len);
+            return out;
+        }
+        const out = try Lower.temp(f);
+        const jump = try l.emit(.jump_if, 0, 0, cond, 0, 0);
+        const yes = try l.scoped(f, p[2]);
+        _ = try l.emit(.move, 0, out, yes, 0, 0);
+        const end = try l.emit(.jump, 0, 0, 0, 0, 0);
+        l.patch(jump, l.code.items.len);
+        const no = try l.scoped(f, p[3]);
+        _ = try l.emit(.move, 0, out, no, 0, 0);
+        l.patch(end, l.code.items.len);
+        return out;
+    }
+
+    fn blockLower(l: *Lower, f: *Fn, n: Node) anyerror!u16 {
+        const count = f.locals.items.len;
+        defer f.locals.shrinkRetainingCapacity(count);
+        var last: ?u16 = null;
+        for (n.children[1..]) |item| last = try l.expr(f, item);
+        return last orelse l.unitValue(f);
+    }
+
+    fn letLower(l: *Lower, f: *Fn, n: Node) anyerror!u16 {
+        const p = n.children;
+        if (p.len != 4) return error.InvalidBytecode;
+        const name = p[1].atom orelse return error.InvalidBytecode;
+        const init = try l.scoped(f, p[3]);
+        const slot = try Lower.local(f, l, name);
+        _ = try l.emit(.store_local, @intFromBool(isHead(n, "var")), 0, slot, init, 0);
+        return l.unitValue(f);
+    }
+
+    fn setLower(l: *Lower, f: *Fn, n: Node) anyerror!u16 {
+        const p = n.children;
+        if (p.len != 3) return error.InvalidBytecode;
+        const slot = Lower.lookup(f, p[1].atom orelse return error.InvalidBytecode) orelse return error.InvalidBytecode;
+        const value = try l.scoped(f, p[2]);
+        _ = try l.emit(.store_local, 1, 0, slot, value, 0);
+        return l.unitValue(f);
+    }
+
+    fn whileLower(l: *Lower, f: *Fn, n: Node) anyerror!u16 {
+        const p = n.children;
+        if (p.len != 3) return error.InvalidBytecode;
+        const count = f.locals.items.len;
+        defer f.locals.shrinkRetainingCapacity(count);
+        const start = l.code.items.len;
+        const cond = try l.scoped(f, p[1]);
+        const jump = try l.emit(.jump_if, 0, 0, cond, 0, 0);
+        _ = try l.expr(f, p[2]);
+        _ = try l.emit(.jump, 0, 0, 0, 0, @intCast(start));
+        l.patch(jump, l.code.items.len);
+        return l.unitValue(f);
+    }
+
+    fn forLower(l: *Lower, f: *Fn, n: Node) anyerror!u16 {
+        const p = n.children;
+        if (p.len != 4) return error.InvalidBytecode;
+        const count = f.locals.items.len;
+        defer f.locals.shrinkRetainingCapacity(count);
+        const sequence = try l.scoped(f, p[2]);
+        const index = try Lower.temp(f);
+        const zero = try l.constant(.atom, "0");
+        _ = try l.emit(.load_const, 0, index, zero, 0, 0);
+        const start = l.code.items.len;
+        const length = try Lower.temp(f);
+        _ = try l.emit(.array_len, 0, length, sequence, 0, 0);
+        const cond = try Lower.temp(f);
+        _ = try l.emit(.compare, 0, cond, index, length, 6);
+        const done = try l.emit(.jump_if, 0, 0, cond, 0, 0);
+        const item = try Lower.temp(f);
+        _ = try l.emit(.array_at, 0, item, sequence, index, 0);
+        const slot = try Lower.local(f, l, p[1].atom orelse return error.InvalidBytecode);
+        _ = try l.emit(.store_local, 0, 0, slot, item, 0);
+        _ = try l.expr(f, p[3]);
+        const one = try l.constant(.atom, "1");
+        const one_reg = try Lower.temp(f);
+        _ = try l.emit(.load_const, 0, one_reg, one, 0, 0);
+        _ = try l.emit(.add, 0, index, index, one_reg, 0);
+        _ = try l.emit(.jump, 0, 0, 0, 0, @intCast(start));
+        l.patch(done, l.code.items.len);
+        return l.unitValue(f);
+    }
+
+    fn returnLower(l: *Lower, f: *Fn, n: Node) anyerror!u16 {
+        const p = n.children;
+        if (p.len != 2) return error.InvalidBytecode;
+        const value = try l.scoped(f, p[1]);
+        _ = try l.emit(.return_reg, 0, 0, value, 0, 0);
+        return Lower.temp(f);
+    }
+
+    fn matchLower(l: *Lower, f: *Fn, n: Node) anyerror!u16 {
+        const p = n.children;
+        if (p.len != 4) return error.InvalidBytecode;
+        const value = try l.scoped(f, p[1]);
+        const matched = try Lower.temp(f);
+        _ = try l.emit(.result_match, 0, matched, value, 0, 0);
+        const no_success = try l.emit(.jump_if, 0, 0, matched, 0, 0);
+        const out = try Lower.temp(f);
+
+        const ok_count = f.locals.items.len;
+        const ok_arm = p[2];
+        const ok_slot = try Lower.local(f, l, ok_arm.children[1].atom orelse return error.InvalidBytecode);
+        const ok_value = try Lower.temp(f);
+        _ = try l.emit(.result_value, 1, ok_value, value, 0, 0);
+        _ = try l.emit(.store_local, 0, 0, ok_slot, ok_value, 0);
+        const ok_result = try l.expr(f, ok_arm.children[2]);
+        _ = try l.emit(.move, 0, out, ok_result, 0, 0);
+        f.locals.shrinkRetainingCapacity(ok_count);
+        const end = try l.emit(.jump, 0, 0, 0, 0, 0);
+
+        l.patch(no_success, l.code.items.len);
+        const err_count = f.locals.items.len;
+        const err_arm = p[3];
+        const err_slot = try Lower.local(f, l, err_arm.children[1].atom orelse return error.InvalidBytecode);
+        const err_value = try Lower.temp(f);
+        _ = try l.emit(.result_value, 0, err_value, value, 0, 0);
+        _ = try l.emit(.store_local, 0, 0, err_slot, err_value, 0);
+        const err_result = try l.expr(f, err_arm.children[2]);
+        _ = try l.emit(.move, 0, out, err_result, 0, 0);
+        f.locals.shrinkRetainingCapacity(err_count);
+        l.patch(end, l.code.items.len);
+        return out;
+    }
+
+    fn applyLower(l: *Lower, f: *Fn, n: Node) anyerror!u16 {
+        const p = n.children;
+        if (p.len == 0) return l.unitValue(f);
+        const out = try Lower.temp(f);
+        var direct: ?usize = null;
+        if (p[0].atom) |name| {
+            if (Lower.lookup(f, name) == null) direct = l.findFunction(name);
+        }
+        if (direct) |index| {
+            const base = try Lower.temp(f);
+            for (p[1..], 0..) |arg, i| {
+                const r = try l.scoped(f, arg);
+                _ = try l.emit(.move, 0, base + @as(u16, @intCast(i)), r, 0, 0);
+            }
+            _ = try l.emit(.invoke, 0, out, @intCast(index), base, @intCast(p.len - 1));
+            return out;
+        }
+        const callee_reg = try l.scoped(f, p[0]);
+        const base = try Lower.temp(f);
+        for (p[1..], 0..) |arg, i| {
+            const r = try l.scoped(f, arg);
+            _ = try l.emit(.move, 0, base + @as(u16, @intCast(i)), r, 0, 0);
+        }
+        _ = try l.emit(.call_indirect, 0, out, callee_reg, base, @intCast(p.len - 1));
+        return out;
+    }
+
+    fn expr(l: *Lower, f: *Fn, n: Node) anyerror!u16 {
         if (n.atom) |s| {
             const r = try Lower.temp(f);
             if (s.len > 0 and s[0] == '"') {
@@ -182,83 +365,71 @@ const Lower = struct {
             } else if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false")) {
                 const idx = try l.constant(.atom, s);
                 _ = try l.emit(.load_const, @backingInt(TypeCode.boolean), r, idx, 0, 0);
-            } else if (Lower.lookup(f, s)) |slot| _ = try l.emit(.load_local, 0, r, slot, 0, 0) else {
+            } else if (Lower.lookup(f, s)) |slot| {
+                _ = try l.emit(.load_local, 0, r, slot, 0, 0);
+            } else if (l.findFunction(s)) |index| {
+                _ = try l.emit(.load_function, 0, r, @intCast(index), 0, 0);
+            } else {
                 const idx = try l.constant(.atom, s);
                 _ = try l.emit(.load_const, @backingInt(typeCode(n.typ)), r, idx, 0, 0);
             }
             return r;
         }
-        if (n.children.len < 2) return error.InvalidBytecode;
+        const p = n.children;
+        if (p.len == 0) return l.unitValue(f);
         const op = head(n);
-        if (std.mem.eql(u8, op, "if") and n.children.len == 4) {
-            const cond = try l.expr(f, n.children[1]);
-            const out = try Lower.temp(f);
-            const jump = try l.emit(.jump_if, 0, 0, cond, 0, 0);
-            const then_r = try l.expr(f, n.children[2]);
-            _ = try l.emit(.move, 0, out, then_r, 0, 0);
-            const end = try l.emit(.jump, 0, 0, 0, 0, 0);
-            l.patch(jump, l.code.items.len);
-            const else_r = try l.expr(f, n.children[3]);
-            _ = try l.emit(.move, 0, out, else_r, 0, 0);
-            l.patch(end, l.code.items.len);
-            return out;
-        }
-        if (std.mem.eql(u8, op, "int") and n.children.len == 3) {
+        if (std.mem.eql(u8, op, "if")) return l.ifLower(f, n);
+        if (std.mem.eql(u8, op, "block")) return l.blockLower(f, n);
+        if (std.mem.eql(u8, op, "let") or std.mem.eql(u8, op, "var")) return l.letLower(f, n);
+        if (std.mem.eql(u8, op, "set")) return l.setLower(f, n);
+        if (std.mem.eql(u8, op, "while")) return l.whileLower(f, n);
+        if (std.mem.eql(u8, op, "for")) return l.forLower(f, n);
+        if (std.mem.eql(u8, op, "return")) return l.returnLower(f, n);
+        if (std.mem.eql(u8, op, "match")) return l.matchLower(f, n);
+        if (std.mem.eql(u8, op, "int") and p.len == 3) {
             const r = try Lower.temp(f);
-            const idx = try l.constant(.atom, n.children[2].atom orelse return error.InvalidBytecode);
-            _ = try l.emit(.load_const, @backingInt(typeCode(n.children[1].atom orelse "")), r, idx, 0, 0);
+            const idx = try l.constant(.atom, p[2].atom orelse return error.InvalidBytecode);
+            _ = try l.emit(.load_const, @backingInt(typeCode(typeText(p[1]))), r, idx, 0, 0);
             return r;
         }
-        if (std.mem.eql(u8, op, "float") and n.children.len == 3) {
+        if (std.mem.eql(u8, op, "float") and p.len == 3) {
             const r = try Lower.temp(f);
-            const idx = try l.constant(.atom, n.children[2].atom orelse return error.InvalidBytecode);
-            _ = try l.emit(.load_const, @backingInt(typeCode(n.children[1].atom orelse "")), r, idx, 0, 0);
+            const idx = try l.constant(.atom, p[2].atom orelse return error.InvalidBytecode);
+            _ = try l.emit(.load_const, @backingInt(typeCode(typeText(p[1]))), r, idx, 0, 0);
             return r;
         }
-        if (std.mem.eql(u8, op, "error") and n.children.len == 2) {
+        if (std.mem.eql(u8, op, "error") and p.len == 2) {
             const r = try Lower.temp(f);
-            const idx = try l.constant(.symbol, n.children[1].atom orelse return error.InvalidBytecode);
+            const idx = try l.constant(.symbol, p[1].atom orelse return error.InvalidBytecode);
             _ = try l.emit(.make_error, 0, r, idx, 0, 0);
             return r;
         }
         if (std.mem.eql(u8, op, "ok") or std.mem.eql(u8, op, "err")) {
             const r = try Lower.temp(f);
-            const value = if (std.mem.eql(u8, op, "err") and n.children[1].atom != null) blk: {
-                const error_code = try l.constant(.symbol, n.children[1].atom.?);
+            const value = if (std.mem.eql(u8, op, "err") and p[1].atom != null) blk: {
+                const error_code = try l.constant(.symbol, p[1].atom.?);
                 const code_reg = try Lower.temp(f);
                 _ = try l.emit(.make_error, 0, code_reg, error_code, 0, 0);
                 break :blk code_reg;
-            } else try l.expr(f, n.children[1]);
+            } else try l.scoped(f, p[1]);
             _ = try l.emit(if (std.mem.eql(u8, op, "ok")) .result_ok else .result_err, 0, r, value, 0, 0);
             return r;
         }
         if (std.mem.eql(u8, op, "try")) {
             const r = try Lower.temp(f);
-            const value = try l.expr(f, n.children[1]);
+            const value = try l.scoped(f, p[1]);
             _ = try l.emit(.result_try, 0, r, value, 0, 0);
-            return r;
-        }
-        if (std.mem.eql(u8, op, "call")) {
-            const r = try Lower.temp(f);
-            const name = n.children[1].atom orelse return error.InvalidBytecode;
-            const fn_idx = l.findFunction(name) orelse return error.InvalidBytecode;
-            const base = try Lower.temp(f);
-            for (n.children[2..], 0..) |arg, i| {
-                const ar = try l.expr(f, arg);
-                _ = try l.emit(.move, 0, base + @as(u16, @intCast(i)), ar, 0, 0);
-            }
-            _ = try l.emit(.invoke, 0, r, @intCast(fn_idx), base, @intCast(n.children.len - 2));
             return r;
         }
         if (std.mem.eql(u8, op, "array_of") or std.mem.eql(u8, op, "record_of")) {
             if (std.mem.eql(u8, op, "record_of")) _ = try l.recordType(n);
             const r = try Lower.temp(f);
             const base = try Lower.temp(f);
-            const start: usize = if (std.mem.eql(u8, op, "array_of")) 2 else 1;
             var count: u32 = 0;
-            const record_rows = if (std.mem.eql(u8, op, "record_of")) n.children[1].children else n.children[start..];
-            for (record_rows) |child| {
-                const ar = try l.expr(f, if (std.mem.eql(u8, op, "record_of")) child.children[2] else child);
+            const rows = if (std.mem.eql(u8, op, "record_of")) p[1].children else p[2..];
+            for (rows) |row| {
+                const item = if (std.mem.eql(u8, op, "record_of")) row.children[2] else row;
+                const ar = try l.scoped(f, item);
                 _ = try l.emit(.move, 0, base + @as(u16, @intCast(count)), ar, 0, 0);
                 count += 1;
             }
@@ -267,42 +438,42 @@ const Lower = struct {
         }
         if (std.mem.eql(u8, op, "len")) {
             const r = try Lower.temp(f);
-            const x = try l.expr(f, n.children[1]);
+            const x = try l.scoped(f, p[1]);
             _ = try l.emit(.array_len, 0, r, x, 0, 0);
             return r;
         }
         if (std.mem.eql(u8, op, "at")) {
             const r = try Lower.temp(f);
-            const x = try l.expr(f, n.children[1]);
-            const i = try l.expr(f, n.children[2]);
+            const x = try l.scoped(f, p[1]);
+            const i = try l.scoped(f, p[2]);
             _ = try l.emit(.array_at, 0, r, x, i, 0);
             return r;
         }
         if (std.mem.eql(u8, op, "utf8_bytes")) {
             const r = try Lower.temp(f);
-            const x = try l.expr(f, n.children[1]);
+            const x = try l.scoped(f, p[1]);
             _ = try l.emit(.make_bytes, 0, r, x, 0, 0);
             return r;
         }
         if (std.mem.eql(u8, op, "convert")) {
             const r = try Lower.temp(f);
-            const x = try l.expr(f, n.children[2]);
-            const idx = try l.constant(.type_name, n.children[1].atom orelse return error.InvalidBytecode);
+            const x = try l.scoped(f, p[2]);
+            const idx = try l.constant(.type_name, typeText(p[1]));
             _ = try l.emit(.convert, 0, r, x, idx, 0);
             return r;
         }
         if (std.mem.eql(u8, op, "read_byte")) {
             const r = try Lower.temp(f);
-            const x = try l.expr(f, n.children[1]);
+            const x = try l.scoped(f, p[1]);
             _ = try l.emit(.read_byte, 0, r, x, 0, 0);
             return r;
         }
-        if (std.mem.eql(u8, op, "field") and n.children.len == 3) {
+        if ((std.mem.eql(u8, op, "field") or std.mem.eql(u8, op, ".")) and p.len == 3) {
             const r = try Lower.temp(f);
-            const x = try l.expr(f, n.children[1]);
-            const field_name = n.children[2].atom orelse return error.InvalidBytecode;
+            const x = try l.scoped(f, p[1]);
+            const field_name = p[2].atom orelse return error.InvalidBytecode;
             const type_index = for (l.types.items, 0..) |record, i| {
-                if (record.name < l.constants.items.len and std.mem.eql(u8, l.constants.items[record.name].bytes, n.children[1].typ)) break @as(u32, @intCast(i));
+                if (record.name < l.constants.items.len and std.mem.eql(u8, l.constants.items[record.name].bytes, p[1].typ)) break @as(u32, @intCast(i));
             } else return error.InvalidBytecode;
             const field_index = l.fieldIndex(type_index, field_name) orelse return error.InvalidBytecode;
             _ = try l.emit(.record_field, 0, r, x, type_index, field_index);
@@ -311,100 +482,12 @@ const Lower = struct {
         const binary = [_][]const u8{ "+", "-", "*", "/", "%", "=", "<", ">", "<=", ">=" };
         for (binary, 0..) |symbol, i| if (std.mem.eql(u8, op, symbol)) {
             const r = try Lower.temp(f);
-            const x = try l.expr(f, n.children[1]);
-            const y = try l.expr(f, n.children[2]);
-            _ = try l.emit(if (i < 5) @as(Op, @fromBackingInt(@intCast(131 + i))) else .compare, @backingInt(typeCode(n.children[1].typ)), r, x, y, @intCast(i));
+            const x = try l.scoped(f, p[1]);
+            const y = try l.scoped(f, p[2]);
+            _ = try l.emit(if (i < 5) @as(Op, @fromBackingInt(@intCast(131 + i))) else .compare, @backingInt(typeCode(p[1].typ)), r, x, y, @intCast(i));
             return r;
         };
-        return error.InvalidBytecode;
-    }
-
-    fn statement(l: *Lower, f: *Fn, n: Node) !void {
-        if (n.children.len < 2) return error.InvalidBytecode;
-        const op = head(n);
-        if (std.mem.eql(u8, op, "return")) {
-            const r = try l.expr(f, n.children[1]);
-            _ = try l.emit(.return_reg, 0, 0, r, 0, 0);
-            return;
-        }
-        if (std.mem.eql(u8, op, "let") or std.mem.eql(u8, op, "var")) {
-            const slot = try Lower.local(f, l, n.children[1].atom orelse return error.InvalidBytecode);
-            const r = try l.expr(f, n.children[3]);
-            _ = try l.emit(.store_local, @intFromBool(std.mem.eql(u8, op, "var")), 0, slot, r, 0);
-            return;
-        }
-        if (std.mem.eql(u8, op, "set")) {
-            const slot = Lower.lookup(f, n.children[1].atom orelse return error.InvalidBytecode) orelse return error.InvalidBytecode;
-            const r = try l.expr(f, n.children[2]);
-            _ = try l.emit(.store_local, 1, 0, slot, r, 0);
-            return;
-        }
-        if (std.mem.eql(u8, op, "if")) {
-            const cond = try l.expr(f, n.children[1]);
-            const jump = try l.emit(.jump_if, 0, 0, cond, 0, 0);
-            for (n.children[2].children[1..]) |item| try l.statement(f, item);
-            const end = try l.emit(.jump, 0, 0, 0, 0, 0);
-            l.patch(jump, l.code.items.len);
-            if (n.children.len == 4) for (n.children[3].children[1..]) |item| try l.statement(f, item);
-            l.patch(end, l.code.items.len);
-            return;
-        }
-        if (std.mem.eql(u8, op, "for") and n.children.len >= 3) {
-            const sequence = try l.expr(f, n.children[2]);
-            const index = try Lower.temp(f);
-            const zero = try l.constant(.atom, "0");
-            _ = try l.emit(.load_const, 0, index, zero, 0, 0);
-            const start = l.code.items.len;
-            const length = try Lower.temp(f);
-            _ = try l.emit(.array_len, 0, length, sequence, 0, 0);
-            const cond = try Lower.temp(f);
-            _ = try l.emit(.compare, 0, cond, index, length, 6);
-            const done = try l.emit(.jump_if, 0, 0, cond, 0, 0);
-            const item = try Lower.temp(f);
-            _ = try l.emit(.array_at, 0, item, sequence, index, 0);
-            const slot = try Lower.local(f, l, n.children[1].atom orelse return error.InvalidBytecode);
-            _ = try l.emit(.store_local, 0, 0, slot, item, 0);
-            for (n.children[3..]) |item_node| try l.statement(f, item_node);
-            const one = try l.constant(.atom, "1");
-            const one_reg = try Lower.temp(f);
-            _ = try l.emit(.load_const, 0, one_reg, one, 0, 0);
-            _ = try l.emit(.add, 0, index, index, one_reg, 0);
-            _ = try l.emit(.jump, 0, 0, 0, 0, @intCast(start));
-            l.patch(done, l.code.items.len);
-            return;
-        }
-        if (std.mem.eql(u8, op, "match") and n.children.len == 4) {
-            const value = try l.expr(f, n.children[1]);
-            const match_test = try Lower.temp(f);
-            _ = try l.emit(.result_match, 0, match_test, value, 0, 0);
-            const no_success = try l.emit(.jump_if, 0, 0, match_test, 0, 0);
-            const ok_arm = n.children[2];
-            const ok_slot = try Lower.local(f, l, ok_arm.children[1].atom orelse return error.InvalidBytecode);
-            const ok_value = try Lower.temp(f);
-            _ = try l.emit(.result_value, 1, ok_value, value, 0, 0);
-            _ = try l.emit(.store_local, 0, 0, ok_slot, ok_value, 0);
-            for (ok_arm.children[2..]) |item| try l.statement(f, item);
-            const end = try l.emit(.jump, 0, 0, 0, 0, 0);
-            l.patch(no_success, l.code.items.len);
-            const err_arm = n.children[3];
-            const err_slot = try Lower.local(f, l, err_arm.children[1].atom orelse return error.InvalidBytecode);
-            const err_value = try Lower.temp(f);
-            _ = try l.emit(.result_value, 0, err_value, value, 0, 0);
-            _ = try l.emit(.store_local, 0, 0, err_slot, err_value, 0);
-            for (err_arm.children[2..]) |item| try l.statement(f, item);
-            l.patch(end, l.code.items.len);
-            return;
-        }
-        if (std.mem.eql(u8, op, "while")) {
-            const start = l.code.items.len;
-            const cond = try l.expr(f, n.children[1]);
-            const jump = try l.emit(.jump_if, 0, 0, cond, 0, 0);
-            for (n.children[2..]) |item| try l.statement(f, item);
-            _ = try l.emit(.jump, 0, 0, 0, 0, @intCast(start));
-            l.patch(jump, l.code.items.len);
-            return;
-        }
-        _ = try l.expr(f, n);
+        return l.applyLower(f, n);
     }
 
     fn findFunction(l: *Lower, name: Text) ?usize {
@@ -412,9 +495,9 @@ const Lower = struct {
         return null;
     }
 
-    fn function(l: *Lower, n: Node, index: usize) !void {
+    fn function(l: *Lower, n: Node, index: usize) anyerror!void {
         if (n.children.len < 4) return error.InvalidBytecode;
-        var f: Fn = .{ .index = index, .result_type = try l.constant(.type_name, n.children[3].atom orelse "") };
+        var f: Fn = .{ .index = index, .result_type = try l.constant(.type_name, typeText(n.children[3])) };
         for (n.children[2].children) |param| {
             if (param.children.len != 2) return error.InvalidBytecode;
             _ = try Lower.local(&f, l, param.children[0].atom orelse return error.InvalidBytecode);
@@ -422,7 +505,10 @@ const Lower = struct {
         }
         const start = l.code.items.len;
         const body_start: usize = 4 + @as(usize, @intFromBool(n.children.len > 4 and isHead(n.children[4], "effects")));
-        for (n.children[body_start..]) |item| try l.statement(&f, item);
+        var last: ?u16 = null;
+        for (n.children[body_start..]) |item| last = try l.expr(&f, item);
+        const result = if (last) |r| r else try l.unitValue(&f);
+        _ = try l.emit(.return_reg, 0, 0, result, 0, 0);
         const name = try l.constant(.symbol, n.children[1].atom orelse return error.InvalidBytecode);
         l.functions.items[index] = .{ .name = name, .result_type = f.result_type, .code_start = @intCast(start), .code_len = @intCast(l.code.items.len - start), .registers = f.registers, .params = f.params, .flags = 0 };
     }
@@ -581,7 +667,7 @@ pub fn load(a: Allocator, bytes: []const u8, diag: *Text) !Program {
     const code = try a.alloc(Instruction, ic);
     for (code) |*ins| {
         ins.* = .{ .op = try readInt(bytes, &p, u8), .flags = try readInt(bytes, &p, u8), .dst = try readInt(bytes, &p, u16), .a = try readInt(bytes, &p, u32), .b = try readInt(bytes, &p, u32), .c = try readInt(bytes, &p, u32) };
-        if (ins.op < 128 or ins.op == 156 or ins.op > @backingInt(Op.halt)) return error.InvalidBytecode;
+        if (ins.op < 128 or ins.op == 156 or ins.op > @backingInt(Op.call_indirect)) return error.InvalidBytecode;
     }
     diag.* = "";
     return .{ .constants = constants, .types = types, .fields = fields, .functions = functions, .code = code };

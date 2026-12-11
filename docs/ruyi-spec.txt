@@ -1,36 +1,40 @@
-如意 v0.4。一个源文件恰为一个 M。圆括号为源码字符，| 分隔备选项，* 表示前一符号重复零次以上，? 表示可选。ASCII 空白、括号和文件边界分隔原子，大小写敏感，无注释。N 是非保留标识符 [A-Za-z_][A-Za-z_0-9]*，D 是十进制 -?(0|[1-9][0-9]*)。下列产生式给出源码中的全部构造；Op 中的 "*" 表示乘号字符。
+如意 v0.5。一个源文件恰为一个 M。圆括号为源码字符，| 分隔备选项，* 表示前一符号重复零次以上，? 表示可选。ASCII 空白、括号和文件边界分隔原子，大小写敏感，无注释。N 是非保留标识符 [A-Za-z_][A-Za-z_0-9]*，D 是十进制 -?(0|[1-9][0-9]*)。下列产生式给出源码中的全部构造；Op 中的 "*" 表示乘号字符。
 
 M = (module N Decl*)
-Decl = (import Pkg) | (fn N (Param*) T Fx? S*)
+Decl = (import Pkg) | (fn N (Param*) T Fx? E*)
 Param = (N T)
 Pkg = N | std.math | std.io | std.text
-Target = N | Pkg.N
 Fx = (effects) | (effects file.read)
 I = i8 | i16 | i32 | i64 | u8 | u16 | u32 | u64 | usize
 F = f32 | f64
-T = I | F | bool | string | errorcode | FileReadCap | (slice T) | (result T) | (array U T) | (record Field Field*)
+T = I | F | bool | string | unit | errorcode | FileReadCap | (slice T) | (result T) | (array U T) | (record Field Field*) | (fn (T*) T Fx?)
 Field = (N T)
 Init = (N T E)
 Code = Denied | Io | Invalid | EndOfInput
-Then = (then S*)
-Else = (else S*)
-S = (let N T E) | (var N T E) | (set N E) | (if E Then Else?) | (while E S*) | (for N E S*) | (return E) | (match E (ok N S*) (err N S*))
-E = N | D | Str | true | false | (int I D) | (Op E E) | (if E E E) | (call Target E*) | (error Code) | (ok E) | (err Code) | (try E) | (read_byte E) | (float F A) | (convert I E) | (array_of T E*) | (at E E) | (len E) | (record_of (Init Init*)) | (field E N) | (utf8_bytes E)
+E = N | D | Str | true | false | () | (let N T E) | (var N T E) | (set N E) | (if E E) | (if E E E) | (block E*) | (while E E) | (for N E E) | (return E) | (match E (ok N E) (err N E)) | (int I D) | (Op E E) | (error Code) | (ok E) | (err Code) | (try E) | (read_byte E) | (float F A) | (convert I E) | (array_of T E*) | (at E E) | (len E) | (record_of (Init Init*)) | (field E N) | (. E N) | (utf8_bytes E) | (E E*)
 Op = + | - | "*" | / | % | > | < | = | <= | >=
 
-词法。语法关键字、类型名、操作名和 Code 均为保留字。U 是可用 usize 表示的 0 或无前导零的十进制自然数。A 匹配 -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?。Str 用双引号包围，内容为有效 UTF-8，原始 U+0000 至 U+001F 禁用；引号、反斜杠、换行、回车、制表符的转义依次为 \"、\\、\n、\r、\t，其他转义非法。引号内的空格和括号为文本。
+词法。语法关键字、类型名、操作名和 Code 均为保留字；never 不是源码类型。U 是可用 usize 表示的 0 或无前导零的十进制自然数。A 匹配 -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?。Str 用双引号包围，内容为有效 UTF-8，原始 U+0000 至 U+001F 禁用；引号、反斜杠、换行、回车、制表符的转义依次为 \"、\\、\n、\r、\t，其他转义非法。引号内的空格和括号为文本。
 
-绑定。模块内函数名唯一；值与函数各有命名空间。参数、块内局部、for 和 match 绑定均不得与可见值重名。参数不可变。块按序执行，每次进入建立新作用域。let、var 在初始化式求值后绑定，仅 var 可用 set 更新。实参从左到右求值，按值传递，数量、顺序和类型须匹配。每次调用有独立局部变量。可调用自身、此前定义的函数，或直接导入的包内函数。
+表达式。语言中所有可求值构造都是表达式 E。函数体是 E 的隐式序列，按书写顺序求值，最后一个 E 的值就是函数结果；return 只用于提前退出。空函数体的类型为 unit。let、var、set、while、for 的类型为 unit；if、match、block、函数调用和运算符产生各自的值类型。block 建立新作用域，其值为最后一个 E 的值，空 block 为 unit。序列中某个 E 的类型为 never 时，其后不得再出现表达式。若 E 是表，( 后的首个原子是保留的特殊形式时按本规格解释；否则整表是函数应用。() 是 unit 值；空表不是应用。
 
-类型。类型按结构精确匹配，无隐式转换。iN 范围 [-2^(N-1),2^(N-1)-1]，uN 范围 [0,2^N-1]，usize 为目标指针宽度无符号整数。bool 仅 true、false。切片是只读有序视图，复制视图共享底层元素，宿主保证存储有效。裸 D 须有预期整数类型；(int I D) 显式定型，两者均检查范围。初始化、赋值、返回、实参的预期类型分别来自绑定、目标、函数结果、形参。
+应用与函数值。应用写作 (E E*)，列表头本身可以是返回函数值的表达式；实参从左到右求值，按值传递，数量、顺序和类型须匹配。特殊形式不是一等值。函数值只能是顶层函数的名字（可带包限定）或类型为函数类型的局部绑定，不包含 lambda 与闭包。函数类型写作 (fn (T*) T Fx?)，其 Effect 集合是类型的一部分；实参类型和结果类型相同且实参 Effect 集合是目标 Effect 集合的子集时，函数值可赋给该类型。调用要求调用者声明的 Effect 覆盖被调者的全部声明；条件分支统一时取两者 Effect 的并集。
+
+方法与字段。若 (obj.method E*) 中的 obj 不是已导入包别名，且 method 是当前模块的顶层函数，则改写为 (method obj E*)。计算出的接收者写成 (method E E*)。(. E N) 读取记录 E 的字段 N；(field E N) 等价。包限定调用写作 (pkg.fn E*)，其中 pkg 是已导入的别名。
+
+绑定。模块内函数名唯一；值与函数各有命名空间。参数、块内局部、for 和 match 绑定均不得与可见值重名。参数不可变。块按序求值，每次进入建立新作用域。let、var 在初始化式求值后绑定，仅 var 可用 set 更新。每次调用有独立局部变量。可调用自身、此前定义的函数、直接导入的包内函数，或类型为函数类型的局部值。
+
+类型。类型按结构精确匹配，无隐式转换。iN 范围 [-2^(N-1),2^(N-1)-1]，uN 范围 [0,2^N-1]，usize 为目标指针宽度无符号整数。bool 仅 true、false；unit 仅 ()。切片是只读有序视图，复制视图共享底层元素，宿主保证存储有效。裸 D 须有预期整数类型；(int I D) 显式定型，两者均检查范围。初始化、赋值、返回、实参的预期类型分别来自绑定、目标、函数结果、形参。internal 类型 never 可赋给任意类型，并在 if 或 match 的分支统一中被另一类型吸收；它不能写成源码类型。函数体最后一个表达式的类型须可赋给声明的结果类型。Result 值暂时可以与 unit 一样被丢弃。
 
 数据。string 为不可变 UTF-8 文本，utf8_bytes 产生只读字节切片。f32/f64 为 IEEE binary32/binary64，显式 float 字面量按指定位宽舍入，拒绝舍入到无穷的字面量。同宽浮点数支持除 % 外的全部 Op，运算允许无穷与 NaN。convert 要求源表达式独立定型为整数，返回 (result I)，超范围返回 Invalid。数组是定长值，array_of 由实参数确定长度；数组与切片的 len 为 usize，at 以 usize 从零索引，越界触发终止陷阱。记录按字段名与类型结构匹配，字段唯一、非空，顺序不影响类型；record_of 按书写顺序求值，field 读取指定字段。
 
 运算。所有运算符均为二元前缀形式，操作数从左到右各求值一次。+、-、*、/、% 返回同型数值；整数 / 向零截断，% 返回 [0,|除数|) 内的模。整数除数为零或结果溢出时终止执行；有符号最小值 % -1 为 0。预期整数类型约束两项，否则第一项须独立定型并决定第二项类型。比较的第一项独立定型，第二项须同型，结果为 bool。数值支持 >、<、=、<=、>=；bool 和 errorcode 只支持 =。
 
-控制流。语句 if 用 then/else 容纳语句，else 缺省时假分支直接继续。表达式 (if 条件 真值 假值) 必须提供两个同型表达式；有预期类型则传给两者，否则真值先独立定型，再约束假值。两种 if 都只对 bool 条件求值一次，只执行选中分支。函数体、每次循环体和每个语句分支各引入独立作用域。while 每轮先求 bool 条件，为假则退出，为真则执行块并重测。for 只求一次数组或切片，按元素顺序迭代，各次把 N 不可变地绑定到元素，作用域仅为循环体。return 立即退出本次调用。静态保证返回的语句只有 return、两臂均保证返回的 if 或 match；该语句须在块末。块保证返回当且仅当末句保证返回。函数体须保证返回，所有分支均检查。
+条件。if 是表达式。三臂形式 (if C Y N) 要求 C 为 bool，Y 与 N 统一为同一类型；预期类型若已知则传给两臂，否则先独立定型 Y，再约束 N。两臂形式 (if C Y) 要求 Y 的类型为 unit 或 never，整个表达式为 unit，用于只关心副作用的提前返回或单边分支。if 只求值一次条件，只执行选中分支。
 
-错误。(result T) 恰含成功值 T 或失败值 errorcode。(error Code) 是错误码值；(ok E) 构造成功，预期结果类型若已知则传递其载荷类型给 E；(err Code) 需预期结果类型。try 对结果求值一次，成功取值，失败立即从当前函数原样返回错误码；当前函数必须返回某种 result。match 对结果求值一次，仅在对应臂内将成功值或错误码绑定为不可变 N。
+循环。while 每轮先求 bool 条件，为假则退出，为真则执行体；体须为 unit，整个表达式为 unit。for 只求一次数组或切片，按元素顺序迭代，各次把 N 不可变地绑定到元素，作用域仅为循环体；体须为 unit，整个表达式为 unit。return 立即退出本次调用，其操作数须可赋给函数结果类型，类型为 never。
+
+错误。(result T) 恰含成功值 T 或失败值 errorcode。(error Code) 是错误码值；(ok E) 构造成功，预期结果类型若已知则传递其载荷类型给 E；(err Code) 需预期结果类型。try 对结果求值一次，成功取其载荷，失败立即从当前函数原样返回错误码；当前函数必须返回某种 result。操作数须匹配上下文预期的 result 载荷类型；上下文没有预期类型时取当前函数的载荷类型，成功值时 try 返回该载荷类型。match 是 Result 的消除形式，对结果求值一次，仅接受 (result T)；两个臂 (ok N E) 与 (err N E) 分别在对应分支内把成功值或错误码绑定为不可变 N，臂的值类型须统一。
 
 权限。Fx 缺省为空。调用者声明的 effect 必须覆盖被调者的全部声明。read_byte 需要 file.read 及 FileReadCap，返回 (result u8)。能力由宿主授予，程序只能接收、复制或传递；声明 effect 不授予句柄。读取成功消耗一个字节；句柄已撤销返回 Denied，系统 I/O 失败返回 Io，文件结束返回 EndOfInput。本版的溢出陷阱不进入 result。
 
