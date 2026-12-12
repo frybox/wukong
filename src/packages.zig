@@ -51,6 +51,7 @@ const Context = struct {
     dir: Text,
     root: Text,
     diag: *Text,
+    partial: bool = false,
     pins: std.StringHashMapUnmanaged(Pin) = .empty,
     root_allows: Names = .empty,
     modules: std.StringHashMapUnmanaged(*Module) = .empty,
@@ -236,6 +237,7 @@ const Context = struct {
     }
 
     fn rewriteType(c: *Context, m: *Module, n: *Node) !void {
+        if (n.hole) return;
         if (n.atom) |s| {
             if (resolveType(m, s)) |flat| n.atom = flat;
             return;
@@ -283,6 +285,7 @@ const Context = struct {
     }
 
     fn rewrite(c: *Context, m: *Module, n: *Node) !void {
+        if (n.hole) return;
         if (n.atom) |s| {
             if (s.len == 0 or s[0] == '"') return;
             // 前导点是上下文标签，由编译器按期望类型解析。
@@ -290,7 +293,11 @@ const Context = struct {
             if (std.ascii.isDigit(s[0]) or s[0] == '-' or s[0] == '+') return;
             if (std.mem.indexOfScalar(u8, s, '.') != null) {
                 // 值位置的点号名可能是错误标签或包限定函数；模块级命名空间保证二者不重名。
-                if (try c.resolveTag(m, s)) |full| n.atom = full else n.atom = try c.target(m, s);
+                if (try c.resolveTag(m, s)) |full| {
+                    n.atom = full;
+                } else if (!c.partial) {
+                    n.atom = try c.target(m, s);
+                }
             }
             return;
         }
@@ -366,16 +373,27 @@ const Context = struct {
     }
 
     fn linkFunction(c: *Context, m: *Module, form: Node, flat_name: Text) !void {
+        if (c.partial and (form.children.len < 2 or form.children[1].hole)) return;
         form.children[1].atom = flat_name;
-        if (form.children.len < 4) return c.fail("expected function declaration", .{});
+        if (form.children.len < 4) {
+            if (c.partial) return;
+            return c.fail("expected function declaration", .{});
+        }
+        if (c.partial and (form.children[2].hole or form.children[3].hole)) return;
         for (form.children[2].children) |*param| {
-            if (param.children.len != 2) return c.fail("expected (name type) parameter", .{});
+            if (param.hole) return;
+            if (param.children.len != 2) {
+                if (c.partial) return;
+                return c.fail("expected (name type) parameter", .{});
+            }
+            if (param.children[0].hole or param.children[1].hole) return;
             try c.checkBinding(m, param.children[0], "parameter");
             try c.rewriteType(m, &param.children[1]);
         }
         try c.rewriteType(m, &form.children[3]);
         const body_start: usize = 4 + @as(usize, @intFromBool(form.children.len > 4 and tag(form.children[4], "effects")));
         for (form.children[body_start..]) |*node| {
+            if (node.hole) continue;
             try c.checkShadowing(m, node.*);
             try c.rewrite(m, node);
         }
@@ -383,10 +401,15 @@ const Context = struct {
     }
 
     fn linkErrorType(c: *Context, m: *Module, form: Node, flat_name: Text) !void {
+        if (c.partial and (form.children.len < 2 or form.children[1].hole)) return;
         form.children[1].atom = flat_name;
         for (form.children[2..]) |*entry| {
+            if (entry.hole) continue;
             if (entry.atom != null) continue;
-            if (!tag(entry.*, "includes") or entry.children.len != 2) return c.fail("expected tag or (includes ErrorType)", .{});
+            if (!tag(entry.*, "includes") or entry.children.len != 2) {
+                if (c.partial) continue;
+                return c.fail("expected tag or (includes ErrorType)", .{});
+            }
             try c.rewriteType(m, &entry.children[1]);
         }
         try c.forms.append(c.a, form);
@@ -394,6 +417,7 @@ const Context = struct {
 
     fn lower(c: *Context, m: *Module, tree: Node, index: ?usize) anyerror!void {
         for (tree.children[2..]) |form| {
+            if (c.partial and (form.hole or form.children.len < 2 or form.children[1].hole)) continue;
             if (tag(form, "import")) {
                 if (form.children.len != 2 or form.children[1].atom == null) return c.fail("expected (import alias) in '{s}'", .{m.name});
                 const alias = form.children[1].atom.?;
@@ -402,6 +426,7 @@ const Context = struct {
             } else if (!tag(form, "fn") and !tag(form, "errtype")) return c.fail("expected fn, errtype or import in '{s}'", .{m.name});
         }
         for (tree.children[2..]) |form| {
+            if (c.partial and (form.hole or form.children.len < 2 or form.children[1].hole)) continue;
             if (tag(form, "errtype")) {
                 if (form.children.len < 2) return c.fail("expected error type name in '{s}'", .{m.name});
                 const name = form.children[1].atom orelse return c.fail("expected error type name in '{s}'", .{m.name});
@@ -427,6 +452,7 @@ const Context = struct {
         }
         for (tree.children[2..]) |form| {
             if (tag(form, "import")) continue;
+            if (c.partial and (form.hole or form.children.len < 2 or form.children[1].hole)) continue;
             const name = form.children[1].atom orelse return c.fail("expected declaration name in '{s}'", .{m.name});
             if (tag(form, "errtype")) {
                 const flat = m.types.get(name) orelse return c.fail("missing error type '{s}' in '{s}'", .{ name, m.name });
@@ -438,10 +464,19 @@ const Context = struct {
         }
     }
 
-    fn run(c: *Context, path: Text, source: Text) !Node {
-        var tree = try sexpr.parseFile(c.a, path, source, c.diag);
-        if (!tag(tree, "module") or tree.children.len < 2 or tree.children[1].atom == null) return c.fail("expected (module name ...)", .{});
-        c.root = tree.children[1].atom.?;
+    fn run(c: *Context, tree: Node) !Node {
+        if (!tag(tree, "module") or tree.children.len < 2) {
+            if (c.partial) return tree;
+            return c.fail("expected (module name ...)", .{});
+        }
+        if (tree.children[1].hole) {
+            if (c.partial) return tree;
+            return c.fail("expected (module name ...)", .{});
+        }
+        c.root = tree.children[1].atom orelse {
+            if (c.partial) return tree;
+            return c.fail("expected (module name ...)", .{});
+        };
         var has_import = false;
         for (tree.children[2..]) |form| {
             if (tag(form, "import")) has_import = true;
@@ -454,20 +489,57 @@ const Context = struct {
                 }
             }
         }
-        if (!has_import and std.mem.indexOfScalar(u8, source, '.') == null) return tree;
+        if (!has_import and !hasDot(tree)) return tree;
         var root = Module{ .name = c.root };
         try c.forms.appendSlice(c.a, tree.children[0..2]);
         try c.lower(&root, tree, null);
-        tree.children = try c.forms.toOwnedSlice(c.a);
-        return tree;
+        var out = tree;
+        out.children = try c.forms.toOwnedSlice(c.a);
+        return out;
+    }
+
+    fn runSource(c: *Context, path: Text, source: Text) !Node {
+        const tree = try sexpr.parseFile(c.a, path, source, c.diag);
+        return c.run(tree);
     }
 };
+
+fn hasDot(tree: Node) bool {
+    if (tree.atom) |s| return std.mem.indexOfScalar(u8, s, '.') != null;
+    for (tree.children) |child| if (hasDot(child)) return true;
+    return false;
+}
 
 /// The returned tree and borrowed source text live in the caller's compilation arena.
 pub fn resolveTree(arena: Allocator, path: Text, source: Text, diag: *Text) !Node {
     diag.* = "";
     var c = Context{ .a = arena, .dir = std.fs.path.dirname(path) orelse ".", .root = "", .diag = diag };
-    return c.run(path, source);
+    return c.runSource(path, source);
+}
+
+fn cloneTree(a: Allocator, n: Node) !Node {
+    var out = n;
+    if (n.atom) |text| out.atom = try a.dupe(u8, text);
+    if (n.children.len > 0) {
+        const children = try a.alloc(Node, n.children.len);
+        for (n.children, 0..) |child, i| children[i] = try cloneTree(a, child);
+        out.children = children;
+    }
+    return out;
+}
+
+/// 在已经解析好的 AST 上做包解析。保留的 AST 不就地改写，解析结果和改写后的
+/// 子节点都在调用者的 arena 中。partial 允许洞节点和尚未声明的错误类型，供增量校验使用。
+pub fn resolveParsed(arena: Allocator, path: Text, root: Node, diag: *Text, partial: bool) !Node {
+    diag.* = "";
+    var c = Context{
+        .a = arena,
+        .dir = std.fs.path.dirname(path) orelse ".",
+        .root = "",
+        .diag = diag,
+        .partial = partial,
+    };
+    return c.run(try cloneTree(arena, root));
 }
 
 // Canonical rendering for the package graph assertions below.

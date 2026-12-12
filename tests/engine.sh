@@ -116,6 +116,12 @@ kill -0 "$pid" 2>/dev/null && { test -s stream-error || exit 1; }
 if wait "$pid"; then exit 1; fi
 test -s stream-error
 printf '(module ok_module)' | "$compiler" verify | grep -q '"complete"'
+# 流式输出带上光标类型、期望类型和作用域内的补全候选。
+printf '(module m (errtype E NotFound) (fn start () (result i32 E) (err ' \
+  | "$compiler" verify - >preview.json 2>/dev/null || true
+grep -q '"focus_kind":"tag"' preview.json
+grep -q '"expected_error":"E"' preview.json
+grep -q '\.NotFound' preview.json
 
 # 命名错误类型跨包保留所属类型身份，并通过 includes 组合。
 mkdir named && cd named

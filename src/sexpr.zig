@@ -7,6 +7,10 @@ pub const Node = struct {
     offset: usize,
     typ: []const u8 = "",
     opcode: u8 = 0,
+    /// 增量校验中代表尚未输入的内容；仅供部分模式使用。
+    hole: bool = false,
+    /// 当前输入光标所在的洞，用于记录期望类型和作用域。
+    focus: bool = false,
 };
 
 const Frame = struct { offset: usize, children: std.ArrayList(Node) = .empty };

@@ -84,14 +84,76 @@ fn verifyStream(a: std.mem.Allocator, io: std.Io, path: Text, diag: *Text) !void
         if (n == 0) continue;
         try verifier.feed(buffer[0..n], &detail);
         offset += n;
-        if (stdin) {
-            const feedback = verifier.feedback();
-            var message: [160]u8 = undefined;
-            try File.stdout().writeStreamingAll(io, try std.fmt.bufPrint(&message, "{{\"status\":\"prefix\",\"bytes\":{d},\"checked_bytes\":{d},\"deferred_import\":{}}}\n", .{ offset, feedback.checked_bytes, feedback.deferred_import }));
-        }
+        if (stdin) try writePrefix(a, io, &verifier, offset);
     }
     try verifier.finish(&detail);
     if (stdin) try File.stdout().writeStreamingAll(io, "{\"status\":\"complete\"}\n");
+}
+
+fn appendJsonString(a: std.mem.Allocator, out: *std.ArrayList(u8), text: Text) !void {
+    try out.append(a, '"');
+    for (text) |ch| switch (ch) {
+        '"' => try out.appendSlice(a, "\\\""),
+        '\\' => try out.appendSlice(a, "\\\\"),
+        '\n' => try out.appendSlice(a, "\\n"),
+        '\r' => try out.appendSlice(a, "\\r"),
+        '\t' => try out.appendSlice(a, "\\t"),
+        0...8, 11...12, 14...0x1f => {
+            var escaped: [6]u8 = undefined;
+            try out.appendSlice(a, try std.fmt.bufPrint(&escaped, "\\u{x:0>4}", .{ch}));
+        },
+        else => try out.append(a, ch),
+    };
+    try out.append(a, '"');
+}
+
+fn appendJsonBool(a: std.mem.Allocator, out: *std.ArrayList(u8), value: bool) !void {
+    try out.appendSlice(a, if (value) "true" else "false");
+}
+
+fn appendNumber(a: std.mem.Allocator, out: *std.ArrayList(u8), value: usize) !void {
+    var buffer: [32]u8 = undefined;
+    try out.appendSlice(a, try std.fmt.bufPrint(&buffer, "{d}", .{value}));
+}
+
+/// 输出一行流式校验结果，包含光标处的期望类型和下一步补全候选。
+fn writePrefix(a: std.mem.Allocator, io: std.Io, verifier: *Verify, offset: usize) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var completions = try verifier.completions(a);
+    defer completions.deinit(a);
+    const feedback = verifier.feedback();
+    try out.appendSlice(a, "{\"status\":\"prefix\",\"bytes\":");
+    try appendNumber(a, &out, offset);
+    try out.appendSlice(a, ",\"checked_bytes\":");
+    try appendNumber(a, &out, feedback.checked_bytes);
+    try out.appendSlice(a, ",\"deferred_import\":");
+    try appendJsonBool(a, &out, feedback.deferred_import);
+    try out.appendSlice(a, ",\"focus_kind\":");
+    try appendJsonString(a, &out, feedback.focus_kind);
+    try out.appendSlice(a, ",\"expected\":");
+    try appendJsonString(a, &out, feedback.expected);
+    try out.appendSlice(a, ",\"expected_error\":");
+    try appendJsonString(a, &out, feedback.expected_error);
+    try out.appendSlice(a, ",\"required_suffix\":");
+    try appendJsonString(a, &out, feedback.required_suffix);
+    try out.appendSlice(a, ",\"unresolved\":");
+    try appendJsonBool(a, &out, feedback.unresolved);
+    try out.appendSlice(a, ",\"snapshot_ready\":");
+    try appendJsonBool(a, &out, feedback.snapshot_ready);
+    try out.appendSlice(a, ",\"completions\":[");
+    for (completions.items, 0..) |item, i| {
+        if (i > 0) try out.append(a, ',');
+        try out.appendSlice(a, "{\"text\":");
+        try appendJsonString(a, &out, item.text);
+        try out.appendSlice(a, ",\"kind\":");
+        try appendJsonString(a, &out, @tagName(item.kind));
+        try out.appendSlice(a, ",\"detail\":");
+        try appendJsonString(a, &out, item.detail);
+        try out.append(a, '}');
+    }
+    try out.appendSlice(a, "]}\n");
+    try File.stdout().writeStreamingAll(io, out.items);
 }
 
 fn writeArtifact(a: std.mem.Allocator, io: std.Io, source: Text, dest: Text, bytes: Text) !void {

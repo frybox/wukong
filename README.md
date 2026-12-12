@@ -17,7 +17,7 @@ ruyi run /tmp/settings.rbc --entry start
 echo $?  # 预期退出码为 42
 ```
 
-`verify` 读取标准输入时，每次接收一批字节便向标准输出写一行 JSON：`bytes` 是累计输入长度，`checked_bytes` 是最近一次通过语义检查的前缀长度。尚未解析的后置导入可使语义检查暂缓（`deferred_import`）。输入结束且整个模块通过验证后返回 `{"status":"complete"}`。错误写到标准错误，进程以非零状态结束。`verify FILE` 成功时保持静默。
+`verify` 读取标准输入时，每次接收一批字节便向标准输出写一行 JSON：`bytes` 是累计输入长度，`checked_bytes` 是最近一次通过语义检查的前缀长度。尚未解析的后置导入可使语义检查暂缓（`deferred_import`）。模块尚未闭合时还会给出光标类别 `focus_kind`、期望类型 `expected`、期望错误类型 `expected_error`、语法强制的下一段字节 `required_suffix`，以及按当前作用域和类型生成的 `completions` 候选；每个候选包含 `text`、`kind` 和 `detail`。输入结束且整个模块通过验证后返回 `{"status":"complete"}`。错误写到标准错误，进程以非零状态结束。`verify FILE` 成功时保持静默。
 
 `compile` 默认将产物写在源码旁，例如 `app.ruyi` 生成 `app.rbc`；产物包含已解析的包依赖。`run` 默认调用 `start`，以返回值的低 8 位作为 Linux 进程退出状态。
 
