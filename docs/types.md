@@ -71,23 +71,41 @@
 
 ## 错误类型
 
-`errorcode` 是内置错误类型，标签为 `Denied`、`Io`、`Invalid`、`EndOfInput`。模块可以声明命名错误类型，`(errorcode N ErrItem*)` 中每项要么是本地标签，要么是 `(includes TE)` 形式的直接成员错误类型：
+`Error` 是内置错误类型，标签为 `Denied`、`Io`、`Invalid`、`EndOfInput`。模块可以声明命名错误类型，`(errtype N ErrItem*)` 中每项要么是本地标签，要么是 `(includes TE)` 形式的直接成员错误类型：
 
 ```ruyi
 (module app
-  (errorcode StorageError NotFound)
-  (errorcode NetworkError Timeout)
-  (errorcode AppError
+  (errtype StorageError NotFound)
+  (errtype NetworkError Timeout)
+  (errtype AppError
     (includes StorageError)
     (includes NetworkError)
     InvalidPath))
 ```
 
-`AppError` 拥有本地标签 `AppError.InvalidPath` 和两个直接成员错误类型。成员标签保留自己的类型身份，`StorageError.NotFound` 不会变成 `AppError.NotFound`，`AppError` 也不获得 `NotFound` 这个标签。包含关系不得成环，每个错误类型至少有一项。
+`AppError` 拥有本地标签 `AppError.InvalidPath` 和两个直接成员错误类型。成员标签保留自己的类型身份，`StorageError.NotFound` 不会变成 `AppError.NotFound`；`AppError` 自身不定义 `NotFound`，在期望 `AppError` 的位置写 `.NotFound` 会解析到直接成员 `StorageError.NotFound`。包含关系不得成环，每个错误类型至少有一项。需要把内置错误并入自定义类型时写 `(includes Error)`：
 
-Result 类型写作 `(result T E)`，其中 `E` 必须是错误类型。`(result T)` 等价于 `(result T errorcode)`。一个 Result 只携带一个错误类型。
+```ruyi
+(errtype AppError (includes Error) InvalidPath)
+```
 
-错误值写作 `(error Tag)`。标签在当前预期错误类型中解析：先查该类型自身的标签，再查其直接成员；多个直接成员含同名标签时报歧义。限定写法 `AppError.InvalidPath` 或包限定的 `pkg.AppError.InvalidPath` 直接指定所属类型。错误值只支持 `=` 比较，比较的是完整的 `所属类型.标签` 身份。
+这样 `(err .Io)` 和 `(err .Invalid)` 可以直接构造 `(result T AppError)`，错误值仍保留 `Error.Io`、`Error.Invalid` 的身份。
+
+模块级名字共用一个命名空间：导入别名、顶层函数名和错误类型名彼此不得重名，重复定义在声明处报错。错误标签位于所属错误类型内部，不占用模块级名字，因此不同错误类型可以各有 `NotFound`。局部绑定不得遮蔽任何顶层函数、错误类型、导入名或外层局部。
+
+Result 类型写作 `(result T E)`，其中 `E` 必须是错误类型。`(result T)` 等价于 `(result T Error)`。一个 Result 只携带一个错误类型。
+
+错误值由标签构成，写作 `.Tag`、`Type.Tag` 或 `pkg.Type.Tag`。`.Tag` 在当前预期错误类型中解析：先查该类型自身的标签，再查其直接成员；多个直接成员含同名标签时报歧义。`Type.Tag` 只查该类型自身的标签；包限定的 `pkg.Type.Tag` 由包解析器改写成内部限定名。错误值只支持 `=` 比较，比较的是完整的 `所属类型.标签` 身份。
+
+```ruyi
+(fn fail () (result i32 IoError)
+  (err .NotFound))
+
+(fn check ((e IoError)) bool
+  (= e IoError.NotFound))
+```
+
+`(err Tag)` 构造失败的 Result，标签的所属类型须等于该 Result 的错误类型或是它的直接成员；错误值本身直接写作标签，例如 `(let e IoError .NotFound)`。
 
 ## Result 消除
 

@@ -15,10 +15,10 @@ const Value = union(enum) { integer: i128, float: f64, boolean: bool, code: Text
 
 fn builtinError(e: ErrorCode) Text {
     return switch (e) {
-        .Denied => "errorcode.Denied",
-        .Io => "errorcode.Io",
-        .Invalid => "errorcode.Invalid",
-        .EndOfInput => "errorcode.EndOfInput",
+        .Denied => "Error.Denied",
+        .Io => "Error.Io",
+        .Invalid => "Error.Invalid",
+        .EndOfInput => "Error.EndOfInput",
     };
 }
 
@@ -384,7 +384,7 @@ test "function values, block values, match and if expressions compose" {
         \\  (fn add3 ((x i32)) i32 (+ x 3))
         \\  (fn apply ((f (fn (i32) i32)) (x i32)) i32 (f x))
         \\  (fn pick ((n i32)) i32 (block (let y i32 (* n 2)) (if (> y 10) (- y 1) (+ y 1))))
-        \\  (fn get ((take bool)) (result i32) (if take (ok 7) (err Invalid)))
+        \\  (fn get ((take bool)) (result i32) (if take (ok 7) (err .Invalid)))
         \\  (fn main () i32
         \\    (let a i32 (apply add3 4))
         \\    (let b i32 (pick 6))
@@ -397,26 +397,39 @@ test "try in a partially constructed aggregate exits its function from a loop" {
     try std.testing.expectEqual(17, try testRun(
         \\(module m (fn f () (result i32)
         \\  (for x (array_of i32 1 2) (block
-        \\    (let vals (array 2 string) (array_of string "allocated" (try (err Io))))
+        \\    (let vals (array 2 string) (array_of string "allocated" (try (err .Io))))
         \\    (return (ok 99))))
         \\  (return (ok 99)))
         \\ (fn main () i32 (match (f) (ok n n)
-        \\  (err e (if (= e (error Io)) 17 0)))))
+        \\  (err e (if (= e .Io) 17 0)))))
     ));
 }
 
 test "named error values keep their owner type through try and comparison" {
     try std.testing.expectEqual(7, try testRun(
         \\(module m
-        \\  (errorcode IoError NotFound)
-        \\  (errorcode NetError Timeout)
-        \\  (errorcode AppError (includes IoError) (includes NetError) InvalidPath)
-        \\  (fn io () (result i32 IoError) (err NotFound))
-        \\  (fn fail () (result i32 AppError) (err NotFound))
+        \\  (errtype IoError NotFound)
+        \\  (errtype NetError Timeout)
+        \\  (errtype AppError (includes IoError) (includes NetError) InvalidPath)
+        \\  (fn io () (result i32 IoError) (err .NotFound))
+        \\  (fn fail () (result i32 AppError) (err .NotFound))
         \\  (fn main () i32
         \\    (match (fail)
         \\      (ok n n)
-        \\      (err e (if (= e (error IoError.NotFound)) 7 0)))))
+        \\      (err e (if (= e IoError.NotFound) 7 0)))))
+    ));
+}
+
+test "built-in Error can be included and propagated as a direct member" {
+    try std.testing.expectEqual(9, try testRun(
+        \\(module m
+        \\  (errtype AppError (includes Error) InvalidPath)
+        \\  (fn io () (result i32 Error) (err .Io))
+        \\  (fn load () (result i32 AppError) (let n i32 (try (io))) (ok n))
+        \\  (fn main () i32
+        \\    (match (load)
+        \\      (ok n n)
+        \\      (err e (if (= e .Io) 9 0)))))
     ));
 }
 
@@ -464,7 +477,7 @@ test "read authority enters only through host binding and preserves read order" 
         \\  (ok (digits (try (read_byte c)) (try (read_byte c)))))
         \\ (fn main ((c FileReadCap)) i32 (effects file.read)
         \\  (match (get c) (ok x (match (read_byte c) (ok b 0)
-        \\    (err e (if (= e (error Denied)) (if (= x 12) 12 0) 0)))) (err e 0))))
+        \\    (err e (if (= e .Denied) (if (= x 12) 12 0) 0)))) (err e 0))))
     );
     var reader: Reader = .{};
     var diag: Text = "";

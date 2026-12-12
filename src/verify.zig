@@ -116,7 +116,7 @@ pub const Verify = struct {
         if (v.tagged(f, "int") or v.tagged(f, "float") or v.tagged(f, "convert")) return 3;
         if (v.tagged(f, "at") or v.tagged(f, "field") or v.tagged(f, ".")) return 3;
         if (v.tagged(f, "ok") or v.tagged(f, "err") or v.tagged(f, "try")) return 2;
-        if (v.tagged(f, "read_byte") or v.tagged(f, "utf8_bytes") or v.tagged(f, "len") or v.tagged(f, "error")) return 2;
+        if (v.tagged(f, "read_byte") or v.tagged(f, "utf8_bytes") or v.tagged(f, "len")) return 2;
         for ([_][]const u8{ "+", "-", "*", "/", "%", "=", "<", ">", "<=", ">=" }) |op| {
             if (v.tagged(f, op)) return 3;
         }
@@ -165,7 +165,7 @@ pub const Verify = struct {
                 }
                 if (f.count > 2 and atom) return v.syntax(start, "expected declaration");
             }
-            if (depth == 2 and f.count == 1 and !(v.tagged(f.*, "fn") or v.tagged(f.*, "import") or v.tagged(f.*, "errorcode"))) return v.syntax(start, "expected fn, errorcode or import");
+            if (depth == 2 and f.count == 1 and !(v.tagged(f.*, "fn") or v.tagged(f.*, "import") or v.tagged(f.*, "errtype"))) return v.syntax(start, "expected fn, errtype or import");
         }
         v.mark(end);
     }

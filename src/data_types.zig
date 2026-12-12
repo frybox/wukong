@@ -50,7 +50,7 @@ pub fn element(t: Text) ?Text {
 
 pub const ResultParts = struct { payload: Text, err: Text };
 
-/// 解析规范化的 Result 类型 RResult(载荷,错误类型)。旧式 RResult(载荷) 仍按内置 errorcode 解释。
+/// 解析规范化的 Result 类型 RResult(载荷,错误类型)。旧式 RResult(载荷) 仍按内置 Error 解释。
 pub fn resultParts(t: Text) ?ResultParts {
     const prefix = "RResult(";
     if (!std.mem.startsWith(u8, t, prefix) or t.len <= prefix.len or t[t.len - 1] != ')') return null;
@@ -70,7 +70,7 @@ pub fn resultParts(t: Text) ?ResultParts {
         else => {},
     };
     if (depth != 0) return null;
-    return .{ .payload = body, .err = "errorcode" };
+    return .{ .payload = body, .err = "Error" };
 }
 
 pub const Field = struct {

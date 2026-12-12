@@ -1,7 +1,6 @@
 const std = @import("std");
 const sexpr = @import("sexpr.zig");
 const compiler = @import("compiler.zig");
-const data = @import("data_types.zig");
 
 const Node = sexpr.Node;
 const Text = []const u8;
@@ -97,7 +96,7 @@ fn typeCode(t: Text) TypeCode {
     if (std.mem.eql(u8, t, "f32")) return .f32;
     if (std.mem.eql(u8, t, "f64")) return .f64;
     if (std.mem.eql(u8, t, "bool")) return .boolean;
-    if (std.mem.eql(u8, t, "errorcode")) return .error_code;
+    if (std.mem.eql(u8, t, "Error")) return .error_code;
     if (std.mem.eql(u8, t, "FileReadCap")) return .capability;
     if (std.mem.eql(u8, t, "unit")) return .unit;
     if (std.mem.startsWith(u8, t, "RFn")) return .inferred;
@@ -372,6 +371,12 @@ const Lower = struct {
             } else if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false")) {
                 const idx = try l.constant(.atom, s);
                 _ = try l.emit(.load_const, @backingInt(TypeCode.boolean), r, idx, 0, 0);
+            } else if ((s.len > 1 and s[0] == '.') or
+                (std.mem.indexOfScalar(u8, s, '.') != null and !std.ascii.isDigit(s[0]) and s[0] != '-'))
+            {
+                const full = try Lower.tagName(l.a, n.typ, s);
+                const idx = try l.constant(.symbol, full);
+                _ = try l.emit(.make_error, 0, r, idx, 0, 0);
             } else if (Lower.lookup(f, s)) |slot| {
                 _ = try l.emit(.load_local, 0, r, slot, 0, 0);
             } else if (l.findFunction(s)) |index| {
@@ -405,24 +410,9 @@ const Lower = struct {
             _ = try l.emit(.load_const, @backingInt(typeCode(typeText(p[1]))), r, idx, 0, 0);
             return r;
         }
-        if (std.mem.eql(u8, op, "error") and p.len == 2) {
-            const r = try Lower.temp(f);
-            const full = try Lower.tagName(l.a, n.typ, p[1].atom orelse return error.InvalidBytecode);
-            const idx = try l.constant(.symbol, full);
-            _ = try l.emit(.make_error, 0, r, idx, 0, 0);
-            return r;
-        }
         if (std.mem.eql(u8, op, "ok") or std.mem.eql(u8, op, "err")) {
             const r = try Lower.temp(f);
-            const value = if (std.mem.eql(u8, op, "err") and p[1].atom != null) blk: {
-                const parts = data.resultParts(n.typ) orelse return error.InvalidBytecode;
-                const owner = if (p[1].typ.len > 0) p[1].typ else parts.err;
-                const full = try Lower.tagName(l.a, owner, p[1].atom.?);
-                const error_code = try l.constant(.symbol, full);
-                const code_reg = try Lower.temp(f);
-                _ = try l.emit(.make_error, 0, code_reg, error_code, 0, 0);
-                break :blk code_reg;
-            } else try l.scoped(f, p[1]);
+            const value = try l.scoped(f, p[1]);
             _ = try l.emit(if (std.mem.eql(u8, op, "ok")) .result_ok else .result_err, 0, r, value, 0, 0);
             return r;
         }

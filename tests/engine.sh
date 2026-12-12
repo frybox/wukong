@@ -7,7 +7,7 @@ cd "$tmp"
 cat > util.ruyi <<'EOF'
 (module util (import std.math)
   (fn score ((n i32)) (result i32)
-    (if (< n 0) (return (err Invalid)))
+    (if (< n 0) (return (err .Invalid)))
     (ok (std.math.square_i32 n))))
 EOF
 read -r digest _ < <(sha256sum util.ruyi)
@@ -122,22 +122,22 @@ mkdir named && cd named
 mkdir -p pkg
 cat > pkg/store.ruyi <<'EOF'
 (module store
-  (errorcode StoreError Missing)
+  (errtype StoreError Missing)
   (fn read ((id i32)) (result i32 StoreError)
-    (if (= id 0) (return (err Missing)))
+    (if (= id 0) (return (err .Missing)))
     (ok id)))
 EOF
 read -r digest _ < <(sha256sum pkg/store.ruyi)
 printf '(packages (root app (store)) (pkg store pkg/store.ruyi %s ()))\n' "$digest" > ruyi.pkg
 cat > app.ruyi <<'EOF'
 (module app (import store)
-  (errorcode AppError (includes store.StoreError) InvalidPath)
+  (errtype AppError (includes store.StoreError) InvalidPath)
   (fn load ((id i32)) (result i32 AppError)
     (ok (try (store.read id))))
   (fn classify ((id i32)) i32
     (match (load id)
       (ok n n)
-      (err e (if (= e (error store.StoreError.Missing)) 7 0))))
+      (err e (if (= e store.StoreError.Missing) 7 0))))
   (fn start () i32 (classify 0))
   (fn nonzero () i32 (classify 1)))
 EOF

@@ -14,7 +14,7 @@ cat > control.ruyi <<'RUYI'
   (fn lazy ((take bool)) i32
     (if take (/ 1 0) (if true 7 (% 1 0))))
   (fn optional ((take bool)) (result i32)
-    (ok (if take (try (err Invalid)) 7)))
+    (ok (if take (try (err .Invalid)) 7)))
   (fn quotient ((a i8) (b i8)) i8 (/ a b))
   (fn residue ((a i8) (b i8)) i8 (% a b))
   (fn fdiv ((a f64) (b f64)) f64 (/ a b))
@@ -36,7 +36,7 @@ cat > control.ruyi <<'RUYI'
     (if (= (lazy false) 7) () (return 3))
     (match (optional true)
       (ok x (return 4))
-      (err e (if (= e (error Invalid)) () (return 5))))
+      (err e (if (= e .Invalid) () (return 5))))
     (if (= (flow) 20) () (return 6))
     (if (= (quotient -7 3) -2) () (return 7))
     (if (= (residue -7 -3) 2) () (return 8))

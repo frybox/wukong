@@ -1,6 +1,6 @@
 # 本地包
 
-一个包是一个源文件中的一个如意模块。在模块内，`(import util)` 让 `util` 对该模块的所有函数可见。`(util.twice 7)` 调用该模块的 `twice`。包函数都通过包名访问。非限定调用在当前模块内解析，可以指向当前函数或之前的函数。导入按模块生效；需要间接依赖的调用方必须自己声明并导入该依赖。
+一个包是一个源文件中的一个如意模块。在模块内，`(import util)` 让 `util` 对该模块的所有函数可见。`(util.twice 7)` 调用该模块的 `twice`。包函数都通过包名访问。非限定调用在当前模块内解析，可以指向当前函数或之前的函数。导入别名、顶层函数名和错误类型名共用一个模块级命名空间，彼此不得重名；局部绑定也不得遮蔽这些名字。导入按模块生效；需要间接依赖的调用方必须自己声明并导入该依赖。
 
 ## 示例
 
@@ -43,18 +43,18 @@
 
 ## 跨包错误类型
 
-导入的命名错误类型写作 `pkg.Type`，标签写作 `pkg.Type.Tag`。当前模块可以用 `(includes pkg.Type)` 把它加入自己的直接成员，也可以用 `pkg.Type.Tag` 构造错误值：
+导入的命名错误类型写作 `pkg.Type`，标签写作 `pkg.Type.Tag`；期望类型已知时也可以写 `.Tag`。当前模块可以用 `(includes pkg.Type)` 把它加入自己的直接成员，也可以用 `pkg.Type.Tag` 或 `.Tag` 构造错误值：
 
 ```ruyi
 (module app
   (import storage)
-  (errorcode AppError (includes storage.StorageError) InvalidPath)
+  (errtype AppError (includes storage.StorageError) InvalidPath)
   (fn load ((id i32)) (result string AppError)
     (let data string (try (storage.read id)))
     (ok data)))
 ```
 
-成员身份不会展开：`AppError` 只把 `storage.StorageError` 当作一个直接成员，`try` 因直接成员关系而合法，但 `AppError` 不复制 `storage.StorageError` 的标签。解析器给导入的错误类型分配内部名并改写 `includes`、类型位置和错误标签，标签所属类型在多包之间保持不同。包函数签名中的 Result 也按同样规则改写。
+成员身份不会展开：`AppError` 只把 `storage.StorageError` 当作一个直接成员，`try` 因直接成员关系而合法，但 `AppError` 不复制 `storage.StorageError` 的标签。解析器给导入的错误类型分配内部名并改写 `includes`、类型位置和限定错误标签；前导点标签留给编译器按期望类型解析。标签所属类型在多包之间保持不同。包函数签名中的 Result 也按同样规则改写。
 
 ## 清单文法与解析
 

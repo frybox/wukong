@@ -6,6 +6,7 @@ const Node = sexpr.Node;
 const Text = []const u8;
 const Allocator = std.mem.Allocator;
 const Binding = struct { name: Text, typ: Text, mutable: bool };
+const Names = std.StringHashMapUnmanaged(void);
 const Signature = struct { params: []const Binding, result: Text, reads: bool, fn_type: Text };
 const Value = struct { typ: Text };
 const Callee = struct { params: []const Text, result: Text, reads: bool, name: Text };
@@ -36,6 +37,9 @@ const Compiler = struct {
     a: Allocator,
     diag: *Text,
     functions: std.StringHashMapUnmanaged(Signature) = .empty,
+    /// 按源文件记录顶层函数名和错误类型名，先于任何函数体收集；
+    /// 局部绑定只与同一模块的顶层名字比较，包解析后的导入模块仍各自独立。
+    declared: std.StringHashMapUnmanaged(Names) = .empty,
     locals: std.ArrayList(Binding) = .empty,
     result: Text = "",
     reads: bool = false,
@@ -73,11 +77,11 @@ const Compiler = struct {
         const typ: Text = blk: {
             if (n.atom) |s| {
                 if (integer(s) or data.isFloat(s) or same(s, "bool") or same(s, "FileReadCap") or same(s, "unit")) break :blk s;
-                if (same(s, "errorcode") or c.error_types.contains(s)) break :blk try c.a.dupe(u8, s);
+                if (same(s, "Error") or c.error_types.contains(s)) break :blk try c.a.dupe(u8, s);
                 if (same(s, "string")) break :blk "RString";
             } else if (n.children.len == 2) {
                 if (tagged(n.*, "slice")) break :blk try c.text("[]const {s}", .{try c.parseType(&n.children[1])});
-                if (tagged(n.*, "result")) break :blk try c.resultType(try c.parseType(&n.children[1]), "errorcode");
+                if (tagged(n.*, "result")) break :blk try c.resultType(try c.parseType(&n.children[1]), "Error");
             } else if (n.children.len == 3 and tagged(n.*, "result")) {
                 const err = try c.parseType(&n.children[2]);
                 if (!c.isErrorType(err)) return c.fail(n.children[2], "expected an error type", .{});
@@ -125,9 +129,19 @@ const Compiler = struct {
         for (c.locals.items) |b| if (same(b.name, s)) return b;
         return null;
     }
+    fn declare(c: *Compiler, origin: Text, name: Text) !void {
+        const gop = try c.declared.getOrPut(c.a, origin);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.put(c.a, name, {});
+    }
+    fn isDeclared(c: *Compiler, origin: Text, name: Text) bool {
+        const names = c.declared.getPtr(origin) orelse return false;
+        return names.contains(name);
+    }
     fn bind(c: *Compiler, n: *Node, typ: Text, mutable: bool) !Text {
         const name = try c.identifier(n);
         if (c.lookup(name) != null) return c.fail(n.*, "value '{s}' already visible", .{name});
+        if (c.isDeclared(n.origin, name)) return c.fail(n.*, "value '{s}' shadows a top-level name", .{name});
         try c.locals.append(c.a, .{ .name = name, .typ = typ, .mutable = mutable });
         return name;
     }
@@ -161,8 +175,29 @@ const Compiler = struct {
         return et.tags.contains(name);
     }
 
+    fn tagIn(c: *Compiler, n: Node, owner: Text, name: Text) !Tag {
+        if (!c.isErrorType(owner)) return c.fail(n, "expected an error type, got {s}", .{owner});
+        if (c.hasTag(owner, name)) return .{ .owner = owner, .name = name };
+        const et = c.error_types.getPtr(owner).?;
+        var found: ?Text = null;
+        for (et.members.items) |member| {
+            if (!c.hasTag(member, name)) continue;
+            if (found != null) return c.fail(n, "ambiguous error tag '{s}' in {s}", .{ name, owner });
+            found = member;
+        }
+        if (found) |member| return .{ .owner = member, .name = name };
+        return c.fail(n, "unknown error tag '{s}' for {s}", .{ name, owner });
+    }
+
     fn resolveTag(c: *Compiler, n: Node, expected: ?Text) !Tag {
         const s = n.atom orelse return c.fail(n, "expected an error tag", .{});
+        if (s.len > 1 and s[0] == '.') {
+            const name = s[1..];
+            if (std.mem.indexOfScalar(u8, name, '.') != null or !sexpr.identifier(name))
+                return c.fail(n, "invalid error tag '{s}'", .{s});
+            const owner = expected orelse return c.fail(n, "cannot infer the error type of '{s}'; write Type.{s}", .{ s, name });
+            return c.tagIn(n, owner, name);
+        }
         if (std.mem.lastIndexOfScalar(u8, s, '.')) |split| {
             const owner = s[0..split];
             const name = s[split + 1 ..];
@@ -172,21 +207,7 @@ const Compiler = struct {
             if (!c.hasTag(owner, name)) return c.fail(n, "unknown error tag '{s}' for {s}", .{ name, owner });
             return .{ .owner = owner, .name = name };
         }
-        if (expected) |owner| {
-            if (!c.isErrorType(owner)) return c.fail(n, "expected an error type, got {s}", .{owner});
-            if (c.hasTag(owner, s)) return .{ .owner = owner, .name = s };
-            const et = c.error_types.getPtr(owner).?;
-            var found: ?Text = null;
-            for (et.members.items) |member| {
-                if (!c.hasTag(member, s)) continue;
-                if (found != null) return c.fail(n, "ambiguous error tag '{s}' in {s}", .{ s, owner });
-                found = member;
-            }
-            if (found) |member| return .{ .owner = member, .name = s };
-            return c.fail(n, "unknown error tag '{s}' for {s}", .{ s, owner });
-        }
-        if (c.hasTag("errorcode", s)) return .{ .owner = "errorcode", .name = s };
-        return c.fail(n, "unknown error code '{s}'; qualify it with its error type", .{s});
+        return c.fail(n, "unknown error tag '{s}'; write .{s} or Type.{s}", .{ s, s, s });
     }
 
     fn directMember(c: *const Compiler, owner: Text, member: Text) bool {
@@ -200,6 +221,7 @@ const Compiler = struct {
         if (p.len < 3) return c.fail(n, "error type requires at least one tag or includes", .{});
         const name = try c.identifier(&p[1]);
         if (c.error_types.contains(name)) return c.fail(p[1], "duplicate error type '{s}'", .{name});
+        if (c.functions.contains(name)) return c.fail(p[1], "name '{s}' is already a function", .{name});
         var et: ErrorType = .{ .node = n };
         for (p[2..]) |entry| {
             if (entry.atom) |tag| {
@@ -216,6 +238,7 @@ const Compiler = struct {
             } else return c.fail(entry, "expected an error tag or (includes ErrorType)", .{});
         }
         try c.error_types.put(c.a, name, et);
+        try c.declare(n.origin, name);
     }
 
     fn visitErrorType(c: *Compiler, name: Text, state: *std.StringHashMapUnmanaged(u8)) !void {
@@ -238,14 +261,14 @@ const Compiler = struct {
     fn installBuiltinError(c: *Compiler) !void {
         var et: ErrorType = .{ .node = .{ .atom = null, .children = &.{}, .offset = 0 } };
         for ([_][]const u8{ "Denied", "Io", "Invalid", "EndOfInput" }) |tag| try et.tags.put(c.a, tag, {});
-        try c.error_types.put(c.a, "errorcode", et);
+        try c.error_types.put(c.a, "Error", et);
     }
 
     fn validateErrorTypes(c: *Compiler) !void {
         var state: std.StringHashMapUnmanaged(u8) = .empty;
         var it = c.error_types.keyIterator();
         while (it.next()) |name| {
-            if (same(name.*, "errorcode")) continue;
+            if (same(name.*, "Error")) continue;
             try c.visitErrorType(name.*, &state);
         }
     }
@@ -295,6 +318,13 @@ const Compiler = struct {
         const count = c.locals.items.len;
         defer c.locals.shrinkRetainingCapacity(count);
         return c.expr(n, expected);
+    }
+
+    /// 按期望类型解析表达式，但允许结果类型与期望不同；用于错误值比较。
+    fn scopedSoft(c: *Compiler, n: *Node, expected: ?Text) anyerror!Value {
+        const count = c.locals.items.len;
+        defer c.locals.shrinkRetainingCapacity(count);
+        return c.exprSoft(n, expected);
     }
 
     fn blockSeq(c: *Compiler, body: []Node, expected: ?Text, soft_last: bool) anyerror!Value {
@@ -410,7 +440,7 @@ const Compiler = struct {
         }
         if (tagged(p[1], "err")) {
             if (p[1].children.len != 2) return c.fail(p[1], "invalid err operand count", .{});
-            const source = try c.resolveTag(p[1].children[1], null);
+            const source = try c.resolveTag(p[1].children[1], enclosing.err);
             if (!same(source.owner, enclosing.err) and !c.directMember(enclosing.err, source.owner))
                 return c.fail(p[1].children[1], "try cannot propagate {s} into {s}; include it as a direct member", .{ source.owner, enclosing.err });
             p[1].typ = try c.resultType(want_payload, source.owner);
@@ -431,7 +461,7 @@ const Compiler = struct {
         if (p.len != 2) return c.fail(n, "invalid ok operand count", .{});
         const parts = if (expected) |typ| data.resultParts(typ) else null;
         const inner = try c.scopedExpr(&p[1], if (parts) |item| item.payload else null);
-        return .{ .typ = try c.resultType(inner.typ, if (parts) |item| item.err else "errorcode") };
+        return .{ .typ = try c.resultType(inner.typ, if (parts) |item| item.err else "Error") };
     }
 
     fn errExpr(c: *Compiler, n: Node, expected: ?Text) anyerror!Value {
@@ -440,19 +470,10 @@ const Compiler = struct {
         const typ = expected orelse return c.fail(n, "err requires an expected result type", .{});
         const parts = data.resultParts(typ) orelse return c.fail(n, "err requires an expected result type", .{});
         const source = try c.resolveTag(p[1], parts.err);
+        if (!same(source.owner, parts.err) and !c.directMember(parts.err, source.owner))
+            return c.fail(p[1], "expected {s}, got {s}", .{ parts.err, source.owner });
         if (p[1].atom != null) p[1].typ = source.owner;
         return .{ .typ = typ };
-    }
-
-    fn errorExpr(c: *Compiler, n: Node, expected: ?Text) anyerror!Value {
-        const p = n.children;
-        if (p.len != 2) return c.fail(n, "invalid error operand count", .{});
-        const owner = if (expected) |typ|
-            if (c.isErrorType(typ)) typ else if (data.resultParts(typ)) |parts| parts.err else null
-        else
-            null;
-        const tag = try c.resolveTag(p[1], owner);
-        return .{ .typ = tag.owner };
     }
 
     fn fieldExpr(c: *Compiler, n: Node) anyerror!Value {
@@ -492,7 +513,7 @@ const Compiler = struct {
         if (!integer(left.typ) and !data.isFloat(left.typ) and !(equality and (same(left.typ, "bool") or c.isErrorType(left.typ))))
             return c.fail(p[1], "invalid operand type {s} for {s}", .{ left.typ, op });
         if (equality and c.isErrorType(left.typ)) {
-            const right = try c.scopedExpr(&p[2], null);
+            const right = try c.scopedSoft(&p[2], left.typ);
             if (!c.isErrorType(right.typ) or (!same(right.typ, left.typ) and !c.directMember(left.typ, right.typ)))
                 return c.fail(p[2], "cannot compare {s} with {s}", .{ left.typ, right.typ });
         } else {
@@ -537,6 +558,10 @@ const Compiler = struct {
             if (s.len >= 2 and s[0] == '"') return .{ .typ = "RString" };
             if (same(s, "true") or same(s, "false")) return .{ .typ = "bool" };
             if (s.len > 0 and (std.ascii.isDigit(s[0]) or s[0] == '-')) return c.literal(n, expected orelse "");
+            if ((s.len > 1 and s[0] == '.') or std.mem.indexOfScalar(u8, s, '.') != null) {
+                const tag = try c.resolveTag(n, expected);
+                return .{ .typ = tag.owner };
+            }
             if (c.lookup(s)) |binding| return .{ .typ = binding.typ };
             if (c.functions.get(s)) |sig| return .{ .typ = sig.fn_type };
             return c.fail(n, "unknown value '{s}'", .{s});
@@ -556,7 +581,6 @@ const Compiler = struct {
             if (same(op, "try")) return c.tryExpr(n, expected);
             if (same(op, "ok")) return c.okExpr(n, expected);
             if (same(op, "err")) return c.errExpr(n, expected);
-            if (same(op, "error") and p.len == 2) return c.errorExpr(n, expected);
             if (same(op, "int") and p.len == 3) {
                 const typ = try c.parseType(&p[1]);
                 return c.literal(p[2], typ);
@@ -582,7 +606,7 @@ const Compiler = struct {
                 const target = try c.parseType(&p[1]);
                 const value = try c.scopedExpr(&p[2], null);
                 if (!integer(target) or !integer(value.typ)) return c.fail(n, "convert requires integer types", .{});
-                return .{ .typ = try c.resultType(target, "errorcode") };
+                return .{ .typ = try c.resultType(target, "Error") };
             }
             if (same(op, "utf8_bytes") and p.len == 2) {
                 _ = try c.scopedExpr(&p[1], "RString");
@@ -591,7 +615,7 @@ const Compiler = struct {
             if (same(op, "read_byte") and p.len == 2) {
                 if (!c.reads) return c.fail(n, "read_byte requires effect file.read", .{});
                 _ = try c.scopedExpr(&p[1], "FileReadCap");
-                return .{ .typ = try c.resultType("u8", "errorcode") };
+                return .{ .typ = try c.resultType("u8", "Error") };
             }
             if (binaryOp(op) and p.len == 3) return c.binaryExpr(n, expected);
         }
@@ -603,10 +627,13 @@ const Compiler = struct {
         if (!tagged(n, "fn") or p.len < 4) return c.fail(n, "expected function declaration", .{});
         const name = try c.identifier(&p[1]);
         if (c.functions.contains(name)) return c.fail(p[1], "duplicate function '{s}'", .{name});
+        if (c.error_types.contains(name)) return c.fail(p[1], "name '{s}' is already an error type", .{name});
         if (p[2].atom != null) return c.fail(p[2], "expected parameter list", .{});
         c.locals.clearRetainingCapacity();
         for (p[2].children) |*param| {
             if (param.atom != null or param.children.len != 2) return c.fail(param.*, "expected (name type) parameter", .{});
+            if (same(param.children[0].atom orelse "", name))
+                return c.fail(param.children[0], "parameter '{s}' shadows the function name", .{name});
             _ = try c.bind(&param.children[0], try c.parseType(&param.children[1]), false);
         }
         c.result = try c.parseType(&p[3]);
@@ -634,8 +661,13 @@ const Compiler = struct {
         _ = try c.identifier(&n.children[1]);
         try c.installBuiltinError();
         for (n.children[2..]) |declaration| {
-            if (tagged(declaration, "errorcode")) try c.registerErrorType(declaration);
-            if (!tagged(declaration, "errorcode") and !tagged(declaration, "fn")) return c.fail(declaration, "expected fn or errorcode declaration", .{});
+            if (tagged(declaration, "errtype")) try c.registerErrorType(declaration);
+            if (!tagged(declaration, "errtype") and !tagged(declaration, "fn")) return c.fail(declaration, "expected fn or errtype declaration", .{});
+        }
+        for (n.children[2..]) |declaration| {
+            if (!tagged(declaration, "fn") or declaration.children.len < 2) continue;
+            const name = declaration.children[1].atom orelse continue;
+            if (sexpr.identifier(name)) try c.declare(declaration.origin, name);
         }
         try c.validateErrorTypes();
         for (n.children[2..]) |declaration| {
@@ -704,23 +736,43 @@ test "typed validation checks all match arms and releases scratch allocations on
 test "named error types compose direct members and keep tags namespaced" {
     const a = std.testing.allocator;
     const valid = [_]Text{
-        "(module m (errorcode A X) (fn f () (result i32 A) (ok 1)))",
-        "(module m (errorcode B X) (errorcode A (includes B) Y) (fn g () (result i32 B) (err X)) (fn f () (result i32 A) (let x i32 (try (g))) (ok x)))",
-        "(module m (errorcode B X) (errorcode A (includes B)) (fn f ((e A)) bool (= e (error B.X))))",
-        "(module m (errorcode A X) (fn f () (result i32 A) (err X)))",
+        "(module m (errtype A X) (fn f () (result i32 A) (ok 1)))",
+        "(module m (errtype B X) (errtype A (includes B) Y) (fn g () (result i32 B) (err .X)) (fn f () (result i32 A) (let x i32 (try (g))) (ok x)))",
+        "(module m (errtype B X) (errtype A (includes B)) (fn f ((e A)) bool (= e B.X)))",
+        "(module m (errtype B X) (errtype A (includes B)) (fn f ((e A)) bool (= e .X)))",
+        "(module m (errtype B X) (errtype A (includes B)) (fn f () (result i32 A) (err B.X)))",
+        "(module m (errtype A (includes Error)) (fn f () (result i32 A) (err .Io)))",
+        "(module m (errtype A (includes Error)) (fn f ((e A)) bool (= e .Io)))",
+        "(module m (errtype A (includes Error)) (fn f ((e A)) bool (= e Error.Denied)))",
+        "(module m (errtype A (includes Error)) (fn g () (result i32 Error) (err .Io)) (fn f () (result i32 A) (let x i32 (try (g))) (ok x)))",
+        "(module m (errtype A X) (fn f () (result i32 A) (err .X)))",
+        "(module m (errtype A X) (fn f () A A.X))",
+        "(module m (errtype A X) (fn f () A .X))",
+        "(module m (errtype A X) (fn X () i32 2) (fn g () i32 (X)))",
+        "(module m (errtype A X) (fn g () i32 (let X i32 2) X))",
     };
     for (valid) |source| {
         var diag: Text = "";
         try validateSource(a, source, &diag);
     }
     const invalid = [_]Text{
-        "(module m (errorcode A))",
-        "(module m (errorcode A X X))",
-        "(module m (errorcode A (includes B)))",
-        "(module m (errorcode A (includes B)) (errorcode B (includes A)))",
-        "(module m (errorcode B X) (errorcode A (includes B) X) (errorcode C X) (errorcode D (includes B) (includes C)) (fn f () (result i32 D) (err X)))",
-        "(module m (errorcode B X) (errorcode A (includes B)) (fn g () (result i32 B) (err X)) (fn f () (result i32 A) (g)))",
-        "(module m (errorcode B X) (errorcode C Y) (errorcode A (includes B)) (fn g () (result i32 C) (err Y)) (fn f () (result i32 A) (try (g))))",
+        "(module m (errtype A))",
+        "(module m (errtype A X X))",
+        "(module m (errtype A (includes B)))",
+        "(module m (errtype A (includes B)) (errtype B (includes A)))",
+        "(module m (errtype A (includes Error)) (errtype B (includes A)) (fn g () (result i32 Error) (err .Io)) (fn f () (result i32 B) (try (g))))",
+        "(module m (errtype A (includes Error)) (fn f () (result i32 A) (err .Nope)))",
+        "(module m (errtype B X) (errtype A (includes B) X) (errtype C X) (errtype D (includes B) (includes C)) (fn f () (result i32 D) (err .X)))",
+        "(module m (errtype B X) (errtype A (includes B)) (fn g () (result i32 B) (err .X)) (fn f () (result i32 A) (g)))",
+        "(module m (errtype B X) (errtype C Y) (errtype A (includes B)) (fn g () (result i32 C) (err .Y)) (fn f () (result i32 A) (try (g))))",
+        "(module m (errtype A X) (errtype B X) (fn f () (result i32 A) (err B.X)))",
+        "(module m (errtype A X) (fn f () (result i32 A) (err X)))",
+        "(module m (errtype B X) (errtype A (includes B)) (fn f () A A.X))",
+        "(module m (errtype A X) (fn A () i32 0))",
+        "(module m (fn f () i32 1) (fn g () i32 (let f i32 2) f))",
+        "(module m (errtype A X) (fn g () i32 (let A i32 2) A))",
+        "(module m (fn g () i32 (let later i32 2) later) (fn later () i32 1))",
+        "(module m (fn g ((later i32)) i32 later) (fn later () i32 1))",
     };
     for (invalid) |source| {
         var diag: Text = "";

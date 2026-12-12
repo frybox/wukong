@@ -195,7 +195,7 @@ const Context = struct {
     }
 
     fn resolveType(m: *Module, s: Text) ?Text {
-        if (same(s, "errorcode")) return "errorcode";
+        if (same(s, "Error")) return "Error";
         if (m.types.get(s)) |flat| return flat;
         if (splitImport(m, s)) |split| {
             if (std.mem.indexOfScalar(u8, split.rest, '.') != null) return null;
@@ -205,7 +205,7 @@ const Context = struct {
     }
 
     fn resolveTag(c: *Context, m: *Module, s: Text) !?Text {
-        if (std.mem.startsWith(u8, s, "errorcode.")) return s;
+        if (std.mem.startsWith(u8, s, "Error.")) return s;
         if (splitImport(m, s)) |split| {
             const dot = std.mem.lastIndexOfScalar(u8, split.rest, '.') orelse return null;
             const name = split.rest[0..dot];
@@ -285,13 +285,18 @@ const Context = struct {
     fn rewrite(c: *Context, m: *Module, n: *Node) !void {
         if (n.atom) |s| {
             if (s.len == 0 or s[0] == '"') return;
-            // 值位置的点号名只可能是包限定函数；字段访问写成 (. E N)。
-            if (packageName(s)) n.atom = try c.target(m, s);
+            // 前导点是上下文标签，由编译器按期望类型解析。
+            if (s[0] == '.') return;
+            if (std.ascii.isDigit(s[0]) or s[0] == '-' or s[0] == '+') return;
+            if (std.mem.indexOfScalar(u8, s, '.') != null) {
+                // 值位置的点号名可能是错误标签或包限定函数；模块级命名空间保证二者不重名。
+                if (try c.resolveTag(m, s)) |full| n.atom = full else n.atom = try c.target(m, s);
+            }
             return;
         }
         if (n.children.len == 0) return;
         if (n.children[0].atom) |head_text| {
-            if (same(head_text, "error") or same(head_text, "err")) {
+            if (same(head_text, "err")) {
                 if (n.children.len == 2 and n.children[1].atom != null) {
                     try c.rewriteTag(m, &n.children[1]);
                     return;
@@ -336,16 +341,44 @@ const Context = struct {
         return if (index) |n| std.fmt.allocPrint(c.a, "{s}{d}_{s}", .{ c.prefix, n, name }) else name;
     }
 
+    /// 局部绑定不得遮蔽导入别名。包解析在类型检查前完成，导入声明此时已被移除，
+    /// 因此在这里检查函数参数和体内绑定。
+    fn checkBinding(c: *Context, m: *Module, n: Node, kind: Text) !void {
+        const name = n.atom orelse return;
+        if (m.imports.contains(name))
+            return c.fail("{s} '{s}' shadows import '{s}' in '{s}'", .{ kind, name, name, m.name });
+    }
+
+    fn checkShadowing(c: *Context, m: *Module, n: Node) !void {
+        if (n.atom != null or n.children.len == 0) return;
+        const head = n.children[0].atom orelse "";
+        if ((same(head, "let") or same(head, "var") or same(head, "for")) and n.children.len >= 2) {
+            try c.checkBinding(m, n.children[1], "local");
+        } else if (same(head, "match")) {
+            for (n.children[1..]) |arm| {
+                if (arm.atom != null or arm.children.len < 2) continue;
+                const tag_name = arm.children[0].atom orelse "";
+                if (same(tag_name, "ok") or same(tag_name, "err"))
+                    try c.checkBinding(m, arm.children[1], "local");
+            }
+        }
+        for (n.children) |child| try c.checkShadowing(m, child);
+    }
+
     fn linkFunction(c: *Context, m: *Module, form: Node, flat_name: Text) !void {
         form.children[1].atom = flat_name;
         if (form.children.len < 4) return c.fail("expected function declaration", .{});
         for (form.children[2].children) |*param| {
             if (param.children.len != 2) return c.fail("expected (name type) parameter", .{});
+            try c.checkBinding(m, param.children[0], "parameter");
             try c.rewriteType(m, &param.children[1]);
         }
         try c.rewriteType(m, &form.children[3]);
         const body_start: usize = 4 + @as(usize, @intFromBool(form.children.len > 4 and tag(form.children[4], "effects")));
-        for (form.children[body_start..]) |*node| try c.rewrite(m, node);
+        for (form.children[body_start..]) |*node| {
+            try c.checkShadowing(m, node.*);
+            try c.rewrite(m, node);
+        }
         try c.forms.append(c.a, form);
     }
 
@@ -366,10 +399,10 @@ const Context = struct {
                 const alias = form.children[1].atom.?;
                 if (m.imports.contains(alias)) return c.fail("duplicate import '{s}' in '{s}'", .{ alias, m.name });
                 try m.imports.put(c.a, alias, try c.dependency(m, alias));
-            } else if (!tag(form, "fn") and !tag(form, "errorcode")) return c.fail("expected fn, errorcode or import in '{s}'", .{m.name});
+            } else if (!tag(form, "fn") and !tag(form, "errtype")) return c.fail("expected fn, errtype or import in '{s}'", .{m.name});
         }
         for (tree.children[2..]) |form| {
-            if (tag(form, "errorcode")) {
+            if (tag(form, "errtype")) {
                 if (form.children.len < 2) return c.fail("expected error type name in '{s}'", .{m.name});
                 const name = form.children[1].atom orelse return c.fail("expected error type name in '{s}'", .{m.name});
                 if (!ident(name)) return c.fail("invalid error type name in '{s}'", .{m.name});
@@ -382,16 +415,26 @@ const Context = struct {
                 try m.symbols.put(c.a, name, try c.flatName(index, name));
             }
         }
+        // 模块级名字共享一个命名空间：导入别名、错误类型和函数不得重名。
+        var names = m.types.keyIterator();
+        while (names.next()) |name| {
+            if (m.symbols.contains(name.*)) return c.fail("name '{s}' is both an error type and a function in '{s}'", .{ name.*, m.name });
+            if (m.imports.contains(name.*)) return c.fail("name '{s}' is both an error type and an import in '{s}'", .{ name.*, m.name });
+        }
+        var functions = m.symbols.keyIterator();
+        while (functions.next()) |name| {
+            if (m.imports.contains(name.*)) return c.fail("name '{s}' is both a function and an import in '{s}'", .{ name.*, m.name });
+        }
         for (tree.children[2..]) |form| {
             if (tag(form, "import")) continue;
             const name = form.children[1].atom orelse return c.fail("expected declaration name in '{s}'", .{m.name});
-            if (tag(form, "errorcode")) {
+            if (tag(form, "errtype")) {
                 const flat = m.types.get(name) orelse return c.fail("missing error type '{s}' in '{s}'", .{ name, m.name });
                 try c.linkErrorType(m, form, flat);
             } else if (tag(form, "fn")) {
                 const flat = m.symbols.get(name) orelse return c.fail("missing function '{s}' in '{s}'", .{ name, m.name });
                 try c.linkFunction(m, form, flat);
-            } else return c.fail("expected fn, errorcode or import in '{s}'", .{m.name});
+            } else return c.fail("expected fn, errtype or import in '{s}'", .{m.name});
         }
     }
 
@@ -492,13 +535,41 @@ test "package error types and tags are flattened without losing their owner" {
     defer temp.cleanup();
     const dir = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
     const f = Fixture{ .dir = temp.dir, .a = a, .root_path = try std.fs.path.join(a, &.{ dir, "main.ruyi" }) };
-    const lib = try f.pin("lib", "(module lib (errorcode LibError NotFound))", "");
+    const lib = try f.pin("lib", "(module lib (errtype LibError NotFound))", "");
     try f.manifest("lib", &.{lib});
-    const src = "(module app (import lib) (errorcode AppError (includes lib.LibError)) (fn bad () (result i32 AppError) (err lib.LibError.NotFound)))";
+    const src = "(module app (import lib) (errtype AppError (includes lib.LibError)) (fn bad () (result i32 AppError) (err lib.LibError.NotFound)))";
     var diag: Text = "";
     const flat = try resolve(a, f.root_path, src, &diag);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(includes ruyi_pkg_0_LibError)") != null);
     try std.testing.expect(std.mem.indexOf(u8, flat, "ruyi_pkg_0_LibError.NotFound") != null);
+}
+
+test "locals may not shadow import aliases" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const dir = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const f = Fixture{ .dir = temp.dir, .a = a, .root_path = try std.fs.path.join(a, &.{ dir, "main.ruyi" }) };
+    const lib = try f.pin("lib", "(module lib (fn f () i32 1))", "");
+    try f.manifest("lib", &.{lib});
+
+    const cases = [_]struct { Text, Text }{
+        .{ "(module app (import lib) (fn run () i32 (let lib i32 1) lib))", "local 'lib' shadows import 'lib'" },
+        .{ "(module app (import lib) (fn run ((lib i32)) i32 lib))", "parameter 'lib' shadows import 'lib'" },
+        .{ "(module app (import lib) (fn run ((xs (slice i32))) i32 (for lib xs 0) 0))", "local 'lib' shadows import 'lib'" },
+        .{ "(module app (import lib) (fn run ((r (result i32))) i32 (match r (ok lib lib) (err e 0))))", "local 'lib' shadows import 'lib'" },
+    };
+    for (cases) |case| {
+        var diag: Text = "";
+        try std.testing.expectError(error.InvalidPackage, resolve(a, f.root_path, case[0], &diag));
+        try std.testing.expect(std.mem.indexOf(u8, diag, case[1]) != null);
+    }
+
+    var diag: Text = "";
+    const flat = try resolve(a, f.root_path, "(module app (import lib) (fn run () i32 (lib.f)))", &diag);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "ruyi_pkg") != null);
 }
 
 const Fixture = struct {

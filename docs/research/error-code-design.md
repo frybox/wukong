@@ -4,11 +4,11 @@
 > 范围：错误类型/错误码的表示、跨模块签名、增量校验、自动补全。
 > 约定：第 2、3 节只陈述可核对事实；第 4 节起为基于事实的分析与推荐。
 >
-> 后续决策：方案 B（具名封闭错误类型）已被采纳，但传播规则落在“来源错误类型等于当前类型，或是它的**直接成员**”，成员用 `(includes TE)` 声明，不引入 `match-error`。最终语法与语义以[如意规格](../ruyi-spec.txt)为准；本文第 5 节保留为当时的设计记录。
+> 后续决策：方案 B（具名封闭错误类型）已被采纳，但传播规则落在“来源错误类型等于当前类型，或是它的**直接成员**”，成员用 `(includes TE)` 声明，不引入 `match-error`。最终构造语法不使用 `(error Tag)`：错误值直接写作 `.Tag`、`Type.Tag` 或 `pkg.Type.Tag`。模块级导入别名、函数名和错误类型名共用一个命名空间，标签位于所属错误类型内部，局部绑定不得遮蔽全局。最终语法与语义以[如意规格](../ruyi-spec.txt)为准；本文第 5 节保留为当时的设计记录。
 
 ## 0. 结论摘要
 
-- **推荐方案 B：具名、封闭的错误类型**。`(errorcode AppError NotFound Timeout)` 声明类型，`(result T AppError)` 携带错误类型，`try` 只接受同一错误类型，跨类型必须显式 `match-error` 映射。
+- **推荐方案 B：具名、封闭的错误类型**。`(errtype AppError NotFound Timeout)` 声明类型，`(result T AppError)` 携带错误类型，`try` 只接受同一错误类型，跨类型必须显式 `match-error` 映射。
 - B 对增量编译最友好：函数签名只存错误类型的**名义 id**；给 `AppError` 增加一个标签不改变任何函数签名，只失效“引用该类型标签或做穷尽匹配”的节点，失效范围由导入图界定。
 - B 对补全最精确：`(err `、`(error ` 由期望的结果类型直接收窄到该类型的标签；`(result T ` 只提示可见错误类型名；`(try ` 用“同一错误类型 + 载荷类型”过滤候选。
 - **不建议把 C 作为首版**：结构错误集一旦允许隐式子集到超集传播，或允许 `!T` 式推断，就会把局部修改扩散到调用图，甚至需要全程序不动点；这与如意“无隐式转换、按 Token 增量维护类型环境”的方向冲突。
@@ -20,9 +20,9 @@
 
 ### 1.1 现有 Result
 
-当前规格中，`(result T)` 恰含成功值 `T` 或失败值 `errorcode`；`errorcode` 是编译器内置类型，只有 `Denied`、`Io`、`Invalid`、`EndOfInput` 四个码。`(error Code)` 构造错误码值，`(ok E)` 构造成功，`(err Code)` 需要期望的结果类型，`(try E)` 在失败时原样返回错误码，`match` 只消除 `(result T)`，`(err N E)` 臂把错误码绑定为 `N`。类型按结构精确匹配，没有隐式转换。[如意规格](../ruyi-spec.txt) [类型示例](../types.md)
+当前规格中，`(result T)` 恰含成功值 `T` 或失败值 `Error`；`Error` 是编译器内置的具名错误类型，只有 `Denied`、`Io`、`Invalid`、`EndOfInput` 四个标签。错误值直接写作 `.Tag`、`Type.Tag` 或 `pkg.Type.Tag`；`(ok E)` 构造成功，`(err Tag)` 需要期望的结果类型，`(try E)` 在失败时把错误原样返回，`match` 只消除 `(result T)`，`(err N E)` 臂把错误值绑定为 `N`。类型按结构精确匹配，没有隐式转换。[如意规格](../ruyi-spec.txt) [类型示例](../types.md)
 
-实现上，`compiler.zig` 把 `errorcode` 映射为内部的 `RuyiError`，`errorTag` 只接受四个硬编码标签；`errExpr` 要求上下文已经给出 `(result T)`，`tryExpr` 用当前函数的载荷类型构造期望类型；`match` 的 `err` 臂固定绑定 `RuyiError`。VM 的 `ErrorCode` 是固定枚举，字节码用 `make_error` 的符号常量表示错误码。[compiler.zig](../../src/compiler.zig) [vm.zig](../../src/vm.zig)
+实现上，`compiler.zig` 把内置 `Error` 注册进 `error_types`，其标签固定为上述四个；`resolveTag`/`tagIn` 按期望错误类型查标签，`errExpr` 要求上下文给出结果类型并校验标签所属类型，`tryExpr` 用当前函数的结果类型校验来源。VM 的 `ErrorCode` 是固定枚举，字节码用 `make_error` 的规范符号常量表示错误值。[compiler.zig](../../src/compiler.zig) [vm.zig](../../src/vm.zig)
 
 ### 1.2 增量验证与补全
 
@@ -144,26 +144,26 @@
 
 ### 4.1 方案 A：全局自定义错误码
 
-`(errorcode NotFound Timeout)` 扩展唯一的全局 `errorcode` 类型，`(result T)` 不变。
+`(errtype NotFound Timeout)` 扩展唯一的全局 `Error` 类型，`(result T)` 不变。
 
 **类型与签名。** 只有一种错误类型，标签属于全局命名空间。函数签名不写错误类型，因此签名文本最稳定；但“错误契约”完全丢失，调用方无法从签名知道某函数可能返回哪些错误。跨包时，两个包都定义 `NotFound` 要么合并为同一个标签（语义碰撞），要么必须引入包限定名，而包限定名会让“全局类型”实际上变成带命名空间的标签集合。
 
 **增量失效。** 有两种实现选择，都不理想：
 
-1. 把标签集合视为 `errorcode` 类型身份的一部分：增加一个标签会改变所有引用 `(result T)` 的类型，所有模块签名失效。
-2. 保持 `errorcode` 的名义身份不变，只维护一张全局标签表：签名不变，但所有对 `errorcode` 做穷尽 `match` 的节点都依赖这张表；任意模块新增标签，都可能失效全程序的错误匹配与补全缓存。
+1. 把标签集合视为 `Error` 类型身份的一部分：增加一个标签会改变所有引用 `(result T)` 的类型，所有模块签名失效。
+2. 保持 `Error` 的名义身份不变，只维护一张全局标签表：签名不变，但所有对 `Error` 做穷尽 `match` 的节点都依赖这张表；任意模块新增标签，都可能失效全程序的错误匹配与补全缓存。
 
 失效范围是“全程序”，而不是“该类型的导入者”。这与如意按 Token 增量维护类型环境的目标相反。
 
 **补全。** `(err ` 只能列出全局所有标签；`(error ` 同样；`(result T ` 没有第二个类型参数可补；`(try ` 没有错误类型约束，任何 `(result U)` 都是候选。候选集大、相关性低、容易被无关包的标签污染。
 
-**实现。** 最低：现有 `errorcode` 枚举改成可增长的全局表即可；`try`/`match` 语义几乎不变。适合作为原型或单包脚本的过渡。
+**实现。** 最低：现有 `Error` 枚举改成可增长的全局表即可；`try`/`match` 语义几乎不变。适合作为原型或单包脚本的过渡。
 
-**何时应升级。** 当出现以下任一情况时，A 的收益耗尽：两个包需要不同含义的 `NotFound`；需要按函数声明错误契约；需要穷尽匹配；全局标签数量使补全噪声不可接受。升级到 B 是源破坏性的：所有使用全局标签的 `(result T)` 都要决定归属哪个错误类型；而如果一开始就有 B，`(result T)` 可以保留为内置 `errorcode` 的简写，迁移反而更平滑。
+**何时应升级。** 当出现以下任一情况时，A 的收益耗尽：两个包需要不同含义的 `NotFound`；需要按函数声明错误契约；需要穷尽匹配；全局标签数量使补全噪声不可接受。升级到 B 是源破坏性的：所有使用全局标签的 `(result T)` 都要决定归属哪个错误类型；而如果一开始就有 B，`(result T)` 可以保留为内置 `Error` 的简写，迁移反而更平滑。
 
 ### 4.2 方案 B：具名错误类型
 
-`(errorcode AppError NotFound Timeout)` 声明一个具名、封闭的错误类型；`(result T AppError)` 携带错误类型；`try` 要求操作数与当前函数的结果错误类型相同；跨类型必须显式 `match`/`match-error` 映射。
+`(errtype AppError NotFound Timeout)` 声明一个具名、封闭的错误类型；`(result T AppError)` 携带错误类型；`try` 要求操作数与当前函数的结果错误类型相同；跨类型必须显式 `match`/`match-error` 映射。
 
 **类型与签名。** 错误类型是名义的，标签属于该类型而不是模块或全局。`(result T AppError)` 是二元类型构造；`AppError` 的身份由“定义模块 + 类型名”决定，标签集合是类型的值域，不是类型身份的一部分。增加标签是**值域扩展**，不是签名变更。跨包引用写作 `pkg.AppError`，标签写作 `pkg.AppError.NotFound`；不同包的 `NotFound` 天然不冲突。
 
@@ -271,9 +271,9 @@
 
 ### 5.5 跨包命名、标准库与宿主错误
 
-- **声明与引用。** 错误类型在模块顶层声明：`(errorcode AppError ...)`。导出名是 `pkg.AppError`；标签是 `pkg.AppError.NotFound`。标签不是模块级名字，不参与函数/值命名空间；不同包的 `NotFound` 不冲突。同包内、期望类型已知时可写 `NotFound`；跨包建议总是写全限定名。
+- **声明与引用。** 错误类型在模块顶层声明：`(errtype AppError ...)`。导出名是 `pkg.AppError`；标签是 `pkg.AppError.NotFound`。标签不是模块级名字，不参与函数/值命名空间；不同包的 `NotFound` 不冲突。同包内、期望类型已知时可写 `NotFound`；跨包建议总是写全限定名。
 - **可见性。** 错误类型公开则其标签全部公开；否则消费者无法做穷尽匹配。若需要隐藏标签，应改为不透明类型/包装类型，而不是公开一个无法穷尽的集合。
-- **标准库。** 把现有 `errorcode` 定义为编译器内置的具名错误类型（标签仍是 `Denied/Io/Invalid/EndOfInput`）；`(result T)` 保留为 `(result T errorcode)` 的简写。`std.io.read`、`std.text.parse_u32` 的签名不变。新增标准库 API 可以使用自己的具名类型（如 `std.error.IoError`）；用户函数若要返回 `AppError`，在边界处显式 `match-error` 映射。
+- **标准库。** 把现有 `Error` 定义为编译器内置的具名错误类型（标签仍是 `Denied/Io/Invalid/EndOfInput`）；`(result T)` 保留为 `(result T Error)` 的简写。`std.io.read`、`std.text.parse_u32` 的签名不变。新增标准库 API 可以使用自己的具名类型（如 `std.error.IoError`）；用户函数若要返回 `AppError`，在边界处显式 `match-error` 映射。
 - **宿主错误。** 宿主系统调用/IO 的 errno 在边界转换为标准库错误标签；用户错误类型通过显式映射吸收。不要允许宿主错误隐式注入用户类型，否则错误契约又变成动态的。若宿主错误需要携带路径/errno，先放在诊断通道，不放进标签。
 - **跨包扩展。** 一个包不能给另一个包的错误类型增加标签；需要扩展时定义新类型并包装/映射。这保证穷尽性在包边界仍然可靠，也避免“开放类/开放变体”的分布式演化问题。
 
@@ -281,7 +281,7 @@
 
 ```ruyi
 (module files
-  (errorcode AppError
+  (errtype AppError
     NotFound
     Timeout
     InvalidPath
@@ -309,12 +309,12 @@
     (try (std.io.read_text path))))
 ```
 
-上例中 `read_config` 与 `read_config_checked` 使用同一错误类型，`try` 合法；`bad` 试图把内置 `errorcode` 直接传播进 `AppError`，属于跨类型传播，应编译失败并提示改用 `match-error` 映射。`match-error` 是本文建议但尚未实现的特殊形式。
+上例中 `read_config` 与 `read_config_checked` 使用同一错误类型，`try` 合法；`bad` 试图把内置 `Error` 直接传播进 `AppError`，属于跨类型传播，应编译失败并提示改用 `match-error` 映射。`match-error` 是本文建议但尚未实现的特殊形式。
 
 要点：
 
-- `(errorcode Name Tag...)` 是类型声明；`errorcode` 作为类型原子仍指内置类型。
-- `(result T E)` 是二元类型；`(result T)` 仍是 `(result T errorcode)` 的简写。
+- `(errtype Name Tag...)` 是类型声明；`Error` 作为类型原子仍指内置类型。
+- `(result T E)` 是二元类型；`(result T)` 仍是 `(result T Error)` 的简写。
 - `(err Tag)`、`(error Tag)` 的 `Tag` 在当前期望错误类型下解析；跨包写 `pkg.Type.Tag`。
 - `(try E)` 要求 `E` 的错误类型与当前函数结果错误类型相同；错误类型不同时报错，并给出“用 match-error 映射”的诊断。
 - `(match-error E (Tag Expr) ... (else Expr)?)` 消除具名错误值；标签臂不绑定载荷（首版无载荷）；`else` 是显式通配。
@@ -323,12 +323,12 @@
 ### 5.7 最小实现路径（方案 B）
 
 1. **规格与测试先行。** 按仓库约定同步 `docs/ruyi-spec.txt`、`docs/ruyi-spec-en.txt` 和 `tests/`；先加语法/类型规则，再加实现。
-2. **声明与类型表。** 在模块预扫描阶段注册 `(errorcode Name Tag...)`；每个类型分配稳定 id，存 `{qualified_name, tags, version}`；检查类型名/标签重复、保留字、空标签集。
-3. **类型表示。** `parseType` 接受 `(result T E)` 和 `errorcode`；`payload`/`assignable`/`unify` 比较错误类型 id；`(result T)` 在解析时补成内置 `errorcode`。
+2. **声明与类型表。** 在模块预扫描阶段注册 `(errtype Name Tag...)`；每个类型分配稳定 id，存 `{qualified_name, tags, version}`；检查类型名/标签重复、保留字、空标签集。
+3. **类型表示。** `parseType` 接受 `(result T E)` 和 `Error`；`payload`/`assignable`/`unify` 比较错误类型 id；`(result T)` 在解析时补成内置 `Error`。
 4. **标签解析。** `errorTag` 从“全局四码”改为“按期望错误类型查标签”；支持同包裸标签和跨包限定标签；未知/歧义标签给出范围诊断。
 5. **`try`。** 比较操作数错误类型 id 与当前函数结果错误类型 id；不同即报错，不尝试隐式映射。
 6. **`match-error` 与穷尽性。** 新增特殊形式；解析标签臂，计算缺失标签；`else` 标记为非穷尽接受。若要复用 `match`，需按 scrutinee 类型切换臂语法，并接受 `(match ` 前缀补全变差。
-7. **字节码/VM。** 常量表增加错误类型名/标签名；`make_error` 携带 `(type_id, tag_id)`；新增 `match_error` 指令或降为标签比较链；内置 `errorcode` 的四个 id 固定，保证旧字节码/旧程序兼容。
+7. **字节码/VM。** 常量表增加错误类型名/标签名；`make_error` 携带 `(type_id, tag_id)`；新增 `match_error` 指令或降为标签比较链；内置 `Error` 的四个 id 固定，保证旧字节码/旧程序兼容。
 8. **增量依赖。** 先实现“标签表版本 + 模块级依赖”的粗粒度失效，再缩到节点级；`try`/签名只依赖类型 id，不依赖版本。
 9. **补全接口。** 在 `Verify.Feedback` 暴露期望类型和候选类别；为 `(err `、`(error `、`(result T `、`(try ` 写逐 Token 回放测试，验证不会把无关类型标签放进候选。
 10. **诊断。** 至少覆盖：未知错误类型、未知标签、重复标签、`try` 错误类型不匹配、`match-error` 缺失标签、通配掩盖同包标签（lint）。
@@ -337,17 +337,17 @@
 
 **建议不进入。** 理由：
 
-- 标签-only 的错误值可以比较（现有 `errorcode` 支持 `=`）、可以内联为两个整数 id、无堆分配、字节码稳定；载荷会引入记录布局、相等性、序列化和 ABI 问题。
+- 标签-only 的错误值可以比较（现有 `Error` 支持 `=`）、可以内联为两个整数 id、无堆分配、字节码稳定；载荷会引入记录布局、相等性、序列化和 ABI 问题。
 - 穷尽性按标签检查最简单；带载荷后，每个标签的载荷类型不同，`match-error` 臂要绑定载荷，补全要同时处理“标签槽”和“载荷槽”。
 - 消息/路径属于诊断信息，不必进入类型化错误契约。首版可以通过宿主日志/诊断记录携带；如果语言内需要，放在成功载荷或单独的 `(diagnostic ...)` 值里，而不是塞进错误标签。
-- 若以后确实需要，建议按标签声明载荷类型（如 `(errorcode AppError (NotFound (record (path string))) ...)`），错误值不再是可 `=` 比较的纯标签；这是向后兼容的扩展，因为函数签名仍只写 `AppError`，受影响的只是构造点和 `match-error` 臂。
+- 若以后确实需要，建议按标签声明载荷类型（如 `(errtype AppError (NotFound (record (path string))) ...)`），错误值不再是可 `=` 比较的纯标签；这是向后兼容的扩展，因为函数签名仍只写 `AppError`，受影响的只是构造点和 `match-error` 臂。
 
 ## 6. 风险与未决问题
 
 - **错误类型版本与包版本。** 公开错误类型新增标签会破坏穷尽消费者；需要 semver/文档约定，或建议消费者使用 `(else ...)`。
 - **跨包类型别名/重导出。** 若允许 `(typealias MyError pkg.AppError)`，要明确别名是否同一名义类型；建议首版不做别名，只做直接限定引用。
 - **`try` 的人体工学。** 跨类型映射样板较多；后续可加 `map-error` 辅助或用户库，但不要加隐式转换。
-- **标准库迁移。** 内置 `errorcode` 长期保留会增加“两套错误类型”的认知成本；建议在规格中明确它是内置具名类型，并给出新代码使用 `AppError` 的指南。
+- **标准库迁移。** 内置 `Error` 长期保留会增加“两套错误类型”的认知成本；建议在规格中明确它是内置具名类型，并给出新代码使用 `AppError` 的指南。
 - **生成侧候选接口。** 当前 `Feedback` 只有 `required_suffix` 等字段；若不暴露期望错误类型，补全价值无法传到约束解码器。
 - **缓存键。** 错误类型 id 必须稳定；不要把标签集合哈希进类型 id，否则新增标签会改变类型身份，退化成 C 的结构集合。
 
