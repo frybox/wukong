@@ -15,6 +15,7 @@ const Pin = struct { path: Text, digest: Text, allows: Names };
 const Module = struct {
     name: Text,
     symbols: Symbols = .empty,
+    types: Symbols = .empty,
     imports: std.StringHashMapUnmanaged(*Module) = .empty,
     ready: bool = false,
 };
@@ -177,6 +178,50 @@ const Context = struct {
     const Qualified = struct { alias: Text, member: Text };
     const Ufcs = struct { receiver: Text, method: Text };
 
+    const Split = struct { module: *Module, rest: Text };
+
+    fn splitImport(m: *Module, s: Text) ?Split {
+        var best: ?Split = null;
+        var best_len: usize = 0;
+        var it = m.imports.keyIterator();
+        while (it.next()) |alias| {
+            const name = alias.*;
+            if (s.len <= name.len + 1 or !std.mem.startsWith(u8, s, name) or s[name.len] != '.') continue;
+            if (name.len <= best_len) continue;
+            best = .{ .module = m.imports.get(name).?, .rest = s[name.len + 1 ..] };
+            best_len = name.len;
+        }
+        return best;
+    }
+
+    fn resolveType(m: *Module, s: Text) ?Text {
+        if (same(s, "errorcode")) return "errorcode";
+        if (m.types.get(s)) |flat| return flat;
+        if (splitImport(m, s)) |split| {
+            if (std.mem.indexOfScalar(u8, split.rest, '.') != null) return null;
+            return split.module.types.get(split.rest);
+        }
+        return null;
+    }
+
+    fn resolveTag(c: *Context, m: *Module, s: Text) !?Text {
+        if (std.mem.startsWith(u8, s, "errorcode.")) return s;
+        if (splitImport(m, s)) |split| {
+            const dot = std.mem.lastIndexOfScalar(u8, split.rest, '.') orelse return null;
+            const name = split.rest[0..dot];
+            const tag_name = split.rest[dot + 1 ..];
+            if (name.len == 0 or tag_name.len == 0 or std.mem.indexOfScalar(u8, tag_name, '.') != null) return null;
+            const flat = split.module.types.get(name) orelse return null;
+            return try std.fmt.allocPrint(c.a, "{s}.{s}", .{ flat, tag_name });
+        }
+        const dot = std.mem.lastIndexOfScalar(u8, s, '.') orelse return null;
+        const name = s[0..dot];
+        const tag_name = s[dot + 1 ..];
+        if (name.len == 0 or tag_name.len == 0 or std.mem.indexOfScalar(u8, tag_name, '.') != null) return null;
+        const flat = m.types.get(name) orelse return null;
+        return try std.fmt.allocPrint(c.a, "{s}.{s}", .{ flat, tag_name });
+    }
+
     fn qualified(m: *Module, s: Text) ?Qualified {
         var best: ?Qualified = null;
         var it = m.imports.keyIterator();
@@ -188,6 +233,39 @@ const Context = struct {
             if (best == null or name.len > best.?.alias.len) best = .{ .alias = name, .member = member };
         }
         return best;
+    }
+
+    fn rewriteType(c: *Context, m: *Module, n: *Node) !void {
+        if (n.atom) |s| {
+            if (resolveType(m, s)) |flat| n.atom = flat;
+            return;
+        }
+        if (n.children.len == 0) return;
+        const h = n.children[0].atom orelse "";
+        if (same(h, "slice") and n.children.len == 2) return c.rewriteType(m, &n.children[1]);
+        if (same(h, "array") and n.children.len == 3) return c.rewriteType(m, &n.children[2]);
+        if (same(h, "result")) {
+            for (n.children[1..]) |*child| try c.rewriteType(m, child);
+            return;
+        }
+        if (same(h, "record")) {
+            for (n.children[1..]) |*field| {
+                if (field.atom == null and field.children.len >= 2) try c.rewriteType(m, &field.children[1]);
+            }
+            return;
+        }
+        if (same(h, "fn")) {
+            if (n.children.len >= 3 and n.children[1].atom == null)
+                for (n.children[1].children) |*param| try c.rewriteType(m, param);
+            if (n.children.len >= 3) try c.rewriteType(m, &n.children[2]);
+            return;
+        }
+        for (n.children[1..]) |*child| try c.rewriteType(m, child);
+    }
+
+    fn rewriteTag(c: *Context, m: *Module, n: *Node) !void {
+        const s = n.atom orelse return;
+        if (try c.resolveTag(m, s)) |full| n.atom = full;
     }
 
     fn ufcs(s: Text) ?Ufcs {
@@ -213,6 +291,24 @@ const Context = struct {
         }
         if (n.children.len == 0) return;
         if (n.children[0].atom) |head_text| {
+            if (same(head_text, "error") or same(head_text, "err")) {
+                if (n.children.len == 2 and n.children[1].atom != null) {
+                    try c.rewriteTag(m, &n.children[1]);
+                    return;
+                }
+            }
+            if (same(head_text, "let") or same(head_text, "var")) {
+                if (n.children.len == 4) try c.rewriteType(m, &n.children[2]);
+            } else if (same(head_text, "int") or same(head_text, "float") or
+                same(head_text, "convert") or same(head_text, "array_of"))
+            {
+                if (n.children.len >= 2) try c.rewriteType(m, &n.children[1]);
+            } else if (same(head_text, "record_of")) {
+                if (n.children.len == 2 and n.children[1].atom == null)
+                    for (n.children[1].children) |*row| {
+                        if (row.children.len >= 2) try c.rewriteType(m, &row.children[1]);
+                    };
+            }
             if (head_text.len > 0 and head_text[0] != '"') {
                 if (qualified(m, head_text) != null) {
                     n.children[0].atom = try c.target(m, head_text);
@@ -236,10 +332,30 @@ const Context = struct {
         for (n.children) |*child| try c.rewrite(m, child);
     }
 
+    fn flatName(c: *Context, index: ?usize, name: Text) !Text {
+        return if (index) |n| std.fmt.allocPrint(c.a, "{s}{d}_{s}", .{ c.prefix, n, name }) else name;
+    }
+
     fn linkFunction(c: *Context, m: *Module, form: Node, flat_name: Text) !void {
         form.children[1].atom = flat_name;
+        if (form.children.len < 4) return c.fail("expected function declaration", .{});
+        for (form.children[2].children) |*param| {
+            if (param.children.len != 2) return c.fail("expected (name type) parameter", .{});
+            try c.rewriteType(m, &param.children[1]);
+        }
+        try c.rewriteType(m, &form.children[3]);
         const body_start: usize = 4 + @as(usize, @intFromBool(form.children.len > 4 and tag(form.children[4], "effects")));
         for (form.children[body_start..]) |*node| try c.rewrite(m, node);
+        try c.forms.append(c.a, form);
+    }
+
+    fn linkErrorType(c: *Context, m: *Module, form: Node, flat_name: Text) !void {
+        form.children[1].atom = flat_name;
+        for (form.children[2..]) |*entry| {
+            if (entry.atom != null) continue;
+            if (!tag(entry.*, "includes") or entry.children.len != 2) return c.fail("expected tag or (includes ErrorType)", .{});
+            try c.rewriteType(m, &entry.children[1]);
+        }
         try c.forms.append(c.a, form);
     }
 
@@ -250,16 +366,32 @@ const Context = struct {
                 const alias = form.children[1].atom.?;
                 if (m.imports.contains(alias)) return c.fail("duplicate import '{s}' in '{s}'", .{ alias, m.name });
                 try m.imports.put(c.a, alias, try c.dependency(m, alias));
-            } else if (!tag(form, "fn")) return c.fail("expected fn or import in '{s}'", .{m.name});
+            } else if (!tag(form, "fn") and !tag(form, "errorcode")) return c.fail("expected fn, errorcode or import in '{s}'", .{m.name});
         }
         for (tree.children[2..]) |form| {
-            if (!tag(form, "fn")) continue;
-            const name = if (form.children.len > 1) form.children[1].atom orelse "" else "";
-            if (!ident(name)) return c.fail("invalid function name in '{s}'", .{m.name});
-            if (m.symbols.contains(name)) return c.fail("duplicate function '{s}' in '{s}'", .{ name, m.name });
-            const flat = if (index) |n| try std.fmt.allocPrint(c.a, "{s}{d}_{s}", .{ c.prefix, n, name }) else name;
-            try m.symbols.put(c.a, name, flat);
-            try c.linkFunction(m, form, flat);
+            if (tag(form, "errorcode")) {
+                if (form.children.len < 2) return c.fail("expected error type name in '{s}'", .{m.name});
+                const name = form.children[1].atom orelse return c.fail("expected error type name in '{s}'", .{m.name});
+                if (!ident(name)) return c.fail("invalid error type name in '{s}'", .{m.name});
+                if (m.types.contains(name)) return c.fail("duplicate error type '{s}' in '{s}'", .{ name, m.name });
+                try m.types.put(c.a, name, try c.flatName(index, name));
+            } else if (tag(form, "fn")) {
+                const name = if (form.children.len > 1) form.children[1].atom orelse "" else "";
+                if (!ident(name)) return c.fail("invalid function name in '{s}'", .{m.name});
+                if (m.symbols.contains(name)) return c.fail("duplicate function '{s}' in '{s}'", .{ name, m.name });
+                try m.symbols.put(c.a, name, try c.flatName(index, name));
+            }
+        }
+        for (tree.children[2..]) |form| {
+            if (tag(form, "import")) continue;
+            const name = form.children[1].atom orelse return c.fail("expected declaration name in '{s}'", .{m.name});
+            if (tag(form, "errorcode")) {
+                const flat = m.types.get(name) orelse return c.fail("missing error type '{s}' in '{s}'", .{ name, m.name });
+                try c.linkErrorType(m, form, flat);
+            } else if (tag(form, "fn")) {
+                const flat = m.symbols.get(name) orelse return c.fail("missing function '{s}' in '{s}'", .{ name, m.name });
+                try c.linkFunction(m, form, flat);
+            } else return c.fail("expected fn, errorcode or import in '{s}'", .{m.name});
         }
     }
 
@@ -350,6 +482,23 @@ test "ufcs rewrites receiver calls to current module functions" {
     const flat = try resolve(a, "root.ruyi", src, &diag);
     defer a.free(flat);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(twice x)") != null);
+}
+
+test "package error types and tags are flattened without losing their owner" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const dir = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const f = Fixture{ .dir = temp.dir, .a = a, .root_path = try std.fs.path.join(a, &.{ dir, "main.ruyi" }) };
+    const lib = try f.pin("lib", "(module lib (errorcode LibError NotFound))", "");
+    try f.manifest("lib", &.{lib});
+    const src = "(module app (import lib) (errorcode AppError (includes lib.LibError)) (fn bad () (result i32 AppError) (err lib.LibError.NotFound)))";
+    var diag: Text = "";
+    const flat = try resolve(a, f.root_path, src, &diag);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(includes ruyi_pkg_0_LibError)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "ruyi_pkg_0_LibError.NotFound") != null);
 }
 
 const Fixture = struct {

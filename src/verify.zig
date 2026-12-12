@@ -165,7 +165,7 @@ pub const Verify = struct {
                 }
                 if (f.count > 2 and atom) return v.syntax(start, "expected declaration");
             }
-            if (depth == 2 and f.count == 1 and !(v.tagged(f.*, "fn") or v.tagged(f.*, "import"))) return v.syntax(start, "expected fn or import");
+            if (depth == 2 and f.count == 1 and !(v.tagged(f.*, "fn") or v.tagged(f.*, "import") or v.tagged(f.*, "errorcode"))) return v.syntax(start, "expected fn, errorcode or import");
         }
         v.mark(end);
     }

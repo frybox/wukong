@@ -10,7 +10,7 @@ const Allocator = std.mem.Allocator;
 pub const magic = "RUYI";
 pub const version: u16 = 2;
 pub const language_major: u8 = 0;
-pub const language_minor: u8 = 5;
+pub const language_minor: u8 = 6;
 pub const target_host: u8 = 0;
 pub const pointer_width: u8 = @sizeOf(usize);
 pub const header_size: usize = 42;
@@ -192,6 +192,13 @@ const Lower = struct {
 
     fn typeText(n: Node) Text {
         return if (n.typ.len > 0) n.typ else n.atom orelse "";
+    }
+
+    /// 错误值用 Owner.Tag 全限定符号表示；标签本身仍由所属类型限定。
+    fn tagName(a: Allocator, owner: Text, atom: Text) !Text {
+        const split = std.mem.lastIndexOfScalar(u8, atom, '.');
+        const name = if (split) |i| atom[i + 1 ..] else atom;
+        return std.fmt.allocPrint(a, "{s}.{s}", .{ owner, name });
     }
 
     fn ifLower(l: *Lower, f: *Fn, n: Node) anyerror!u16 {
@@ -400,14 +407,18 @@ const Lower = struct {
         }
         if (std.mem.eql(u8, op, "error") and p.len == 2) {
             const r = try Lower.temp(f);
-            const idx = try l.constant(.symbol, p[1].atom orelse return error.InvalidBytecode);
+            const full = try Lower.tagName(l.a, n.typ, p[1].atom orelse return error.InvalidBytecode);
+            const idx = try l.constant(.symbol, full);
             _ = try l.emit(.make_error, 0, r, idx, 0, 0);
             return r;
         }
         if (std.mem.eql(u8, op, "ok") or std.mem.eql(u8, op, "err")) {
             const r = try Lower.temp(f);
             const value = if (std.mem.eql(u8, op, "err") and p[1].atom != null) blk: {
-                const error_code = try l.constant(.symbol, p[1].atom.?);
+                const parts = data.resultParts(n.typ) orelse return error.InvalidBytecode;
+                const owner = if (p[1].typ.len > 0) p[1].typ else parts.err;
+                const full = try Lower.tagName(l.a, owner, p[1].atom.?);
+                const error_code = try l.constant(.symbol, full);
                 const code_reg = try Lower.temp(f);
                 _ = try l.emit(.make_error, 0, code_reg, error_code, 0, 0);
                 break :blk code_reg;

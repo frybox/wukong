@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
     const tests = b.step("test", "Run Zig unit tests and VM acceptance tests");
-    for ([_][]const u8{ "src/bytecode.zig", "src/verify.zig", "src/vm.zig", "src/packages.zig" }) |file| {
+    for ([_][]const u8{ "src/compiler.zig", "src/bytecode.zig", "src/verify.zig", "src/vm.zig", "src/packages.zig" }) |file| {
         const unit = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(file),
             .target = target,

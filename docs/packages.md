@@ -41,6 +41,21 @@
 
 `(obj.method args)` 在 `obj` 不是已导入包别名，且 `method` 是当前模块的顶层函数时，改写为 `(method obj args)`。计算出的接收者写成 `(method E args)`。字段访问使用 `(. E N)`，不要写成裸点号值。
 
+## 跨包错误类型
+
+导入的命名错误类型写作 `pkg.Type`，标签写作 `pkg.Type.Tag`。当前模块可以用 `(includes pkg.Type)` 把它加入自己的直接成员，也可以用 `pkg.Type.Tag` 构造错误值：
+
+```ruyi
+(module app
+  (import storage)
+  (errorcode AppError (includes storage.StorageError) InvalidPath)
+  (fn load ((id i32)) (result string AppError)
+    (let data string (try (storage.read id)))
+    (ok data)))
+```
+
+成员身份不会展开：`AppError` 只把 `storage.StorageError` 当作一个直接成员，`try` 因直接成员关系而合法，但 `AppError` 不复制 `storage.StorageError` 的标签。解析器给导入的错误类型分配内部名并改写 `includes`、类型位置和错误标签，标签所属类型在多包之间保持不同。包函数签名中的 Result 也按同样规则改写。
+
 ## 清单文法与解析
 
 ```text

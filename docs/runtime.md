@@ -6,11 +6,13 @@
 
 ## 值与聚合对象
 
-VM 使用内部值表示整数、浮点数、布尔值、错误码、字符串、字节序列、数组、记录、Result、unit 和函数引用。聚合对象由 VM 管理引用计数，寄存器写入新值前释放旧值，函数返回时释放局部寄存器中的值。
+VM 使用内部值表示整数、浮点数、布尔值、错误值、字符串、字节序列、数组、记录、Result、unit 和函数引用。聚合对象由 VM 管理引用计数，寄存器写入新值前释放旧值，函数返回时释放局部寄存器中的值。
+
+错误值保存规范化的 `所属类型.标签` 符号，例如 `errorcode.Io`、`StorageError.NotFound`、`ruyi_pkg_0_LibError.NotFound`。同名标签属于不同错误类型时，符号不同，比较和 `try` 传播都按完整符号识别。VM 内置失败映射为 `errorcode.Denied`、`errorcode.Io`、`errorcode.Invalid`、`errorcode.EndOfInput`。
 
 `unit` 通过类型码 7 的常量加载，`()` 在源码中就是 unit 值。函数体按表达式序列降低，最后一个表达式的寄存器就是返回值；空函数体加载 unit。`return` 直接跳到函数返回。分支与 `block` 只执行选中路径或顺序路径。
 
-`result_ok` 和 `result_err` 构造 Result，`result_try` 提取成功值并传播失败 Result，`result_match` 和 `result_value` 支持匹配和读取 Result 内容。
+`result_ok` 和 `result_err` 构造 Result，`result_try` 提取成功值并传播失败 Result，`result_match` 和 `result_value` 支持匹配和读取 Result 内容。`make_error` 从符号常量构造错误值，符号已由编译器规范化为 `所属类型.标签`。
 
 ## 函数值
 

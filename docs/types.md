@@ -69,9 +69,29 @@
 
 包限定名优先：`(std.math.square_i32 3)` 按包函数解析，不做 UFCS。
 
+## 错误类型
+
+`errorcode` 是内置错误类型，标签为 `Denied`、`Io`、`Invalid`、`EndOfInput`。模块可以声明命名错误类型，`(errorcode N ErrItem*)` 中每项要么是本地标签，要么是 `(includes TE)` 形式的直接成员错误类型：
+
+```ruyi
+(module app
+  (errorcode StorageError NotFound)
+  (errorcode NetworkError Timeout)
+  (errorcode AppError
+    (includes StorageError)
+    (includes NetworkError)
+    InvalidPath))
+```
+
+`AppError` 拥有本地标签 `AppError.InvalidPath` 和两个直接成员错误类型。成员标签保留自己的类型身份，`StorageError.NotFound` 不会变成 `AppError.NotFound`，`AppError` 也不获得 `NotFound` 这个标签。包含关系不得成环，每个错误类型至少有一项。
+
+Result 类型写作 `(result T E)`，其中 `E` 必须是错误类型。`(result T)` 等价于 `(result T errorcode)`。一个 Result 只携带一个错误类型。
+
+错误值写作 `(error Tag)`。标签在当前预期错误类型中解析：先查该类型自身的标签，再查其直接成员；多个直接成员含同名标签时报歧义。限定写法 `AppError.InvalidPath` 或包限定的 `pkg.AppError.InvalidPath` 直接指定所属类型。错误值只支持 `=` 比较，比较的是完整的 `所属类型.标签` 身份。
+
 ## Result 消除
 
-`match` 只接受 `(result T)`，两个臂都是表达式，值类型必须统一：
+`match` 只接受 Result，两个臂都是表达式，值类型必须统一；`err` 臂绑定到该 Result 的错误类型：
 
 ```ruyi
 (fn limit ((text string)) i32
@@ -82,4 +102,13 @@
     (err e 0)))
 ```
 
-`try` 只用于返回 Result 的函数，成功时给出载荷，失败时立即把错误码原样返回。当前版本允许丢弃 Result 值，尚未强制检查。
+`try` 只用于返回 Result 的函数，成功时给出载荷，失败时立即把错误原样返回。只有来源错误类型等于当前函数的错误类型，或是它的直接成员时，`try` 才合法；不会沿成员链传递。`block` 不建立错误边界，`try` 始终针对整个函数的错误类型：
+
+```ruyi
+(fn load ((id i32) (url string)) (result string AppError)
+  (let local string (try (storage.read id)))
+  (try (network.fetch url))
+  (ok local))
+```
+
+`storage.read` 返回 `(result string StorageError)`，`network.fetch` 返回 `(result unit NetworkError)`；两者都是 `AppError` 的直接成员，所以可以 `try`。当前版本允许丢弃 Result 值，尚未强制检查。

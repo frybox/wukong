@@ -10,7 +10,7 @@
 6     1     目标主机，当前 0 表示 x86-64 Linux
 7     1     指针宽度，当前为 8
 8     1     如意主版本，当前为 0
-9     1     如意次版本，当前为 5
+9     1     如意次版本，当前为 6
 10    2     opcode 空间大小，当前为 256
 12    2     保留，必须为 0
 14    4     常量数量
@@ -25,7 +25,7 @@
 
 RUYI v2 是寄存器式指令流。函数的寄存器编号从 0 开始，参数占用前 params 个寄存器，code_start 和 code_len 定义函数在全局指令数组中的区间。跳转目标是全局指令索引。加载器必须检查所有常量、函数区间、寄存器编号、跳转目标和 opcode 范围。
 
-`load_const` 的 flags 是值类型码：0 表示推断或函数类型名，1 是普通整数，2/3 是 f32/f64，4 是 bool，5 是 errorcode，6 是 FileReadCap，7 是 unit，10 至 18 是各整数宽度。`unit` 值通过 flags=7 的常量加载；函数类型名以 `RFnN` 规范化存放并使用 flags=0。
+`load_const` 的 flags 是值类型码：0 表示推断或函数类型名，1 是普通整数，2/3 是 f32/f64，4 是 bool，5 是错误值，6 是 FileReadCap，7 是 unit，10 至 18 是各整数宽度。`unit` 值通过 flags=7 的常量加载；函数类型名以 `RFnN` 规范化存放并使用 flags=0。错误值的常量是符号记录，内容为规范化的 `所属类型.标签`，例如 `errorcode.Io` 或 `ruyi_pkg_0_LibError.NotFound`；`make_error` 直接保存该符号，`result_err` 接受错误值。`=` 对错误值比较完整符号。
 
 正式 opcode 数值如下。
 

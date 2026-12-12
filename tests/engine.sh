@@ -116,3 +116,38 @@ kill -0 "$pid" 2>/dev/null && { test -s stream-error || exit 1; }
 if wait "$pid"; then exit 1; fi
 test -s stream-error
 printf '(module ok_module)' | "$compiler" verify | grep -q '"complete"'
+
+# 命名错误类型跨包保留所属类型身份，并通过 includes 组合。
+mkdir named && cd named
+mkdir -p pkg
+cat > pkg/store.ruyi <<'EOF'
+(module store
+  (errorcode StoreError Missing)
+  (fn read ((id i32)) (result i32 StoreError)
+    (if (= id 0) (return (err Missing)))
+    (ok id)))
+EOF
+read -r digest _ < <(sha256sum pkg/store.ruyi)
+printf '(packages (root app (store)) (pkg store pkg/store.ruyi %s ()))\n' "$digest" > ruyi.pkg
+cat > app.ruyi <<'EOF'
+(module app (import store)
+  (errorcode AppError (includes store.StoreError) InvalidPath)
+  (fn load ((id i32)) (result i32 AppError)
+    (ok (try (store.read id))))
+  (fn classify ((id i32)) i32
+    (match (load id)
+      (ok n n)
+      (err e (if (= e (error store.StoreError.Missing)) 7 0))))
+  (fn start () i32 (classify 0))
+  (fn nonzero () i32 (classify 1)))
+EOF
+"$compiler" verify app.ruyi
+"$compiler" compile app.ruyi -o named.rbc
+status=0; "$compiler" run named.rbc --entry start || status=$?
+test "$status" -eq 7
+status=0; "$compiler" run named.rbc --entry nonzero || status=$?
+test "$status" -eq 1
+# 成员结果不能不经 try 直接当作父类型返回。
+sed 's/(ok (try (store.read id)))/(store.read id)/' app.ruyi > broken.ruyi
+if "$compiler" verify broken.ruyi 2>err; then exit 1; fi
+grep -q 'expected' err

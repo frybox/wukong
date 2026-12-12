@@ -11,7 +11,16 @@ pub const ReadResult = union(enum) { ok: u8, err: ErrorCode };
 pub const FileReadGrant = struct { context: *anyopaque, read: *const fn (*anyopaque) ReadResult };
 
 const Aggregate = struct { refs: usize = 1, values: []Value = &.{}, bytes: []u8 = &.{}, success: bool = false };
-const Value = union(enum) { integer: i128, float: f64, boolean: bool, code: ErrorCode, failure: ErrorCode, cap, unit, function: u32, string: *Aggregate, bytes: *Aggregate, array: *Aggregate, record: *Aggregate, result: *Aggregate };
+const Value = union(enum) { integer: i128, float: f64, boolean: bool, code: Text, cap, unit, function: u32, string: *Aggregate, bytes: *Aggregate, array: *Aggregate, record: *Aggregate, result: *Aggregate };
+
+fn builtinError(e: ErrorCode) Text {
+    return switch (e) {
+        .Denied => "errorcode.Denied",
+        .Io => "errorcode.Io",
+        .Invalid => "errorcode.Invalid",
+        .EndOfInput => "errorcode.EndOfInput",
+    };
+}
 
 fn aggregate(v: Value) ?*Aggregate {
     return switch (v) {
@@ -57,7 +66,7 @@ fn ok(a: Allocator, v: Value) !Value {
 fn failure(a: Allocator, e: ErrorCode) !Value {
     const p = try a.create(Aggregate);
     p.* = .{ .success = false, .values = try a.alloc(Value, 1) };
-    p.values[0] = .{ .code = e };
+    p.values[0] = .{ .code = builtinError(e) };
     return .{ .result = p };
 }
 fn fits(t: Text, n: i128) bool {
@@ -89,8 +98,7 @@ fn binary(type_flags: u8, op: u8, x: Value, y: Value) !Value {
             else => error.InvalidBytecode,
         };
     }
-    if (op == 5 and x == .code and y == .code) return .{ .boolean = x.code == y.code };
-    if (op == 5 and x == .failure and y == .failure) return .{ .boolean = x.failure == y.failure };
+    if (op == 5 and x == .code and y == .code) return .{ .boolean = std.mem.eql(u8, x.code, y.code) };
     if (x != .integer or y != .integer) return error.InvalidBytecode;
     const a = x.integer;
     const b = y.integer;
@@ -158,9 +166,8 @@ const VM = struct {
                 },
                 .make_error => {
                     const name = try vm.constant(ins.a, .symbol);
-                    const code = std.meta.stringToEnum(ErrorCode, name) orelse return error.InvalidBytecode;
                     release(regs[ins.dst], vm.a);
-                    regs[ins.dst] = .{ .code = code };
+                    regs[ins.dst] = .{ .code = name };
                 },
                 .make_string => {
                     release(regs[ins.dst], vm.a);
@@ -395,6 +402,21 @@ test "try in a partially constructed aggregate exits its function from a loop" {
         \\  (return (ok 99)))
         \\ (fn main () i32 (match (f) (ok n n)
         \\  (err e (if (= e (error Io)) 17 0)))))
+    ));
+}
+
+test "named error values keep their owner type through try and comparison" {
+    try std.testing.expectEqual(7, try testRun(
+        \\(module m
+        \\  (errorcode IoError NotFound)
+        \\  (errorcode NetError Timeout)
+        \\  (errorcode AppError (includes IoError) (includes NetError) InvalidPath)
+        \\  (fn io () (result i32 IoError) (err NotFound))
+        \\  (fn fail () (result i32 AppError) (err NotFound))
+        \\  (fn main () i32
+        \\    (match (fail)
+        \\      (ok n n)
+        \\      (err e (if (= e (error IoError.NotFound)) 7 0)))))
     ));
 }
 

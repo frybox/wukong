@@ -48,6 +48,31 @@ pub fn element(t: Text) ?Text {
     return t[end + 1 ..];
 }
 
+pub const ResultParts = struct { payload: Text, err: Text };
+
+/// 解析规范化的 Result 类型 RResult(载荷,错误类型)。旧式 RResult(载荷) 仍按内置 errorcode 解释。
+pub fn resultParts(t: Text) ?ResultParts {
+    const prefix = "RResult(";
+    if (!std.mem.startsWith(u8, t, prefix) or t.len <= prefix.len or t[t.len - 1] != ')') return null;
+    const body = t[prefix.len .. t.len - 1];
+    if (body.len == 0) return null;
+    var depth: usize = 0;
+    for (body, 0..) |ch, i| switch (ch) {
+        '(' => depth += 1,
+        ')' => {
+            if (depth == 0) return null;
+            depth -= 1;
+        },
+        ',' => if (depth == 0) {
+            if (i == 0 or i + 1 == body.len) return null;
+            return .{ .payload = body[0..i], .err = body[i + 1 ..] };
+        },
+        else => {},
+    };
+    if (depth != 0) return null;
+    return .{ .payload = body, .err = "errorcode" };
+}
+
 pub const Field = struct {
     name: Text,
     typ: Text,
