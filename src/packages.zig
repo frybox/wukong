@@ -16,6 +16,8 @@ const Module = struct {
     name: Text,
     symbols: Symbols = .empty,
     types: Symbols = .empty,
+    /// 模块局部用户类型名。它们不从其他模块导入，也不做包限定改写。
+    user_types: Names = .empty,
     imports: std.StringHashMapUnmanaged(*Module) = .empty,
     ready: bool = false,
 };
@@ -33,7 +35,16 @@ const ident = sexpr.identifier;
 fn builtin(name: Text) ?Text {
     if (same(name, "std.math")) return @embedFile("stdlib/math.ruyi");
     if (same(name, "std.text")) return @embedFile("stdlib/text.ruyi");
+    if (same(name, "std.json")) return @embedFile("stdlib/json.ruyi");
+    if (same(name, "std.collections")) return @embedFile("stdlib/collections.ruyi");
     if (same(name, "std.io")) return @embedFile("stdlib/io.ruyi");
+    if (same(name, "std.env")) return @embedFile("stdlib/env.ruyi");
+    if (same(name, "std.clock")) return @embedFile("stdlib/clock.ruyi");
+    if (same(name, "std.random")) return @embedFile("stdlib/random.ruyi");
+    if (same(name, "std.fs")) return @embedFile("stdlib/fs.ruyi");
+    if (same(name, "std.process")) return @embedFile("stdlib/process.ruyi");
+    if (same(name, "std.net")) return @embedFile("stdlib/net.ruyi");
+    if (same(name, "std.tool")) return @embedFile("stdlib/tool.ruyi");
     return null;
 }
 
@@ -284,6 +295,13 @@ const Context = struct {
         return s.len > 0 and (std.ascii.isAlphabetic(s[0]) or s[0] == '_') and std.mem.indexOfScalar(u8, s, '.') != null;
     }
 
+    fn isUserTypeHead(m: *Module, s: Text) bool {
+        const split = std.mem.lastIndexOfScalar(u8, s, '.') orelse return false;
+        if (split == 0 or split + 1 == s.len) return false;
+        if (std.mem.indexOfScalar(u8, s[split + 1 ..], '.') != null) return false;
+        return m.user_types.contains(s[0..split]);
+    }
+
     fn rewrite(c: *Context, m: *Module, n: *Node) !void {
         if (n.hole) return;
         if (n.atom) |s| {
@@ -292,6 +310,8 @@ const Context = struct {
             if (s[0] == '.') return;
             if (std.ascii.isDigit(s[0]) or s[0] == '-' or s[0] == '+') return;
             if (std.mem.indexOfScalar(u8, s, '.') != null) {
+                // 本地枚举构造按 Type.Variant 保留，交给类型检查解析。
+                if (isUserTypeHead(m, s)) return;
                 // 值位置的点号名可能是错误标签或包限定函数；模块级命名空间保证二者不重名。
                 if (try c.resolveTag(m, s)) |full| {
                     n.atom = full;
@@ -322,7 +342,9 @@ const Context = struct {
                     };
             }
             if (head_text.len > 0 and head_text[0] != '"') {
-                if (qualified(m, head_text) != null) {
+                if (isUserTypeHead(m, head_text)) {
+                    // 本地枚举构造 (Type.Variant ...) 由类型检查处理。
+                } else if (qualified(m, head_text) != null) {
                     n.children[0].atom = try c.target(m, head_text);
                 } else if (ufcs(head_text)) |u| {
                     if (!m.symbols.contains(u.method)) {
@@ -331,13 +353,16 @@ const Context = struct {
                     } else {
                         const old = n.children;
                         const out = try c.a.alloc(Node, old.len + 1);
-                        out[0] = .{ .atom = u.method, .children = &.{}, .origin = old[0].origin, .offset = old[0].offset };
+                        out[0] = .{ .atom = m.symbols.get(u.method).?, .children = &.{}, .origin = old[0].origin, .offset = old[0].offset };
                         out[1] = .{ .atom = u.receiver, .children = &.{}, .origin = old[0].origin, .offset = old[0].offset };
                         for (old[1..], 2..) |child, i| out[i] = child;
                         n.children = out;
                     }
                 } else if (packageName(head_text)) {
                     n.children[0].atom = try c.target(m, head_text);
+                } else if (m.symbols.get(head_text)) |flat| {
+                    // 同模块的非限定调用使用扁平名；根模块的扁平名与原名称相同。
+                    n.children[0].atom = flat;
                 }
             }
         }
@@ -354,6 +379,8 @@ const Context = struct {
         const name = n.atom orelse return;
         if (m.imports.contains(name))
             return c.fail("{s} '{s}' shadows import '{s}' in '{s}'", .{ kind, name, name, m.name });
+        if (m.symbols.contains(name) or m.types.contains(name) or m.user_types.contains(name))
+            return c.fail("{s} '{s}' shadows a top-level name in '{s}'", .{ kind, name, m.name });
     }
 
     fn checkShadowing(c: *Context, m: *Module, n: Node) !void {
@@ -362,11 +389,11 @@ const Context = struct {
         if ((same(head, "let") or same(head, "var") or same(head, "for")) and n.children.len >= 2) {
             try c.checkBinding(m, n.children[1], "local");
         } else if (same(head, "match")) {
-            for (n.children[1..]) |arm| {
-                if (arm.atom != null or arm.children.len < 2) continue;
+            for (n.children[2..]) |arm| {
+                if (arm.atom != null or arm.children.len != 3) continue;
                 const tag_name = arm.children[0].atom orelse "";
-                if (same(tag_name, "ok") or same(tag_name, "err"))
-                    try c.checkBinding(m, arm.children[1], "local");
+                if (same(tag_name, "true") or same(tag_name, "false")) continue;
+                try c.checkBinding(m, arm.children[1], "local");
             }
         }
         for (n.children) |child| try c.checkShadowing(m, child);
@@ -415,6 +442,43 @@ const Context = struct {
         try c.forms.append(c.a, form);
     }
 
+    fn linkType(c: *Context, m: *Module, form: Node) !void {
+        if (c.partial and (form.children.len < 3 or form.children[2].hole)) {
+            try c.forms.append(c.a, form);
+            return;
+        }
+        const body = form.children[2];
+        if (tag(body, "record")) {
+            for (body.children[1..]) |*field| {
+                if (field.atom == null and field.children.len >= 2) try c.rewriteType(m, &field.children[1]);
+            }
+        } else if (tag(body, "enum")) {
+            for (body.children[1..]) |*variant| {
+                if (variant.atom == null and variant.children.len >= 2) try c.rewriteType(m, &variant.children[1]);
+            }
+        }
+        try c.forms.append(c.a, form);
+    }
+
+    /// 工具声明的函数名跟随根模块的函数扁平化；描述字符串保持不变。
+    fn linkTool(c: *Context, m: *Module, form: Node) !void {
+        if (form.children.len != 3) {
+            if (c.partial) {
+                try c.forms.append(c.a, form);
+                return;
+            }
+            return c.fail("expected (tool function \"description\") in '{s}'", .{m.name});
+        }
+        if (form.children[1].hole) {
+            try c.forms.append(c.a, form);
+            return;
+        }
+        const name = form.children[1].atom orelse return c.fail("expected tool function name in '{s}'", .{m.name});
+        const flat = m.symbols.get(name) orelse return c.fail("unknown tool function '{s}' in '{s}'", .{ name, m.name });
+        form.children[1].atom = flat;
+        try c.forms.append(c.a, form);
+    }
+
     fn lower(c: *Context, m: *Module, tree: Node, index: ?usize) anyerror!void {
         for (tree.children[2..]) |form| {
             if (c.partial and (form.hole or form.children.len < 2 or form.children[1].hole)) continue;
@@ -423,7 +487,9 @@ const Context = struct {
                 const alias = form.children[1].atom.?;
                 if (m.imports.contains(alias)) return c.fail("duplicate import '{s}' in '{s}'", .{ alias, m.name });
                 try m.imports.put(c.a, alias, try c.dependency(m, alias));
-            } else if (!tag(form, "fn") and !tag(form, "errtype")) return c.fail("expected fn, errtype or import in '{s}'", .{m.name});
+            } else if (tag(form, "tool")) {
+                if (index != null) return c.fail("tool declarations are only allowed in the root module", .{});
+            } else if (!tag(form, "fn") and !tag(form, "errtype") and !tag(form, "type")) return c.fail("expected fn, errtype, type, tool or import in '{s}'", .{m.name});
         }
         for (tree.children[2..]) |form| {
             if (c.partial and (form.hole or form.children.len < 2 or form.children[1].hole)) continue;
@@ -433,9 +499,18 @@ const Context = struct {
                 if (!ident(name)) return c.fail("invalid error type name in '{s}'", .{m.name});
                 if (m.types.contains(name)) return c.fail("duplicate error type '{s}' in '{s}'", .{ name, m.name });
                 try m.types.put(c.a, name, try c.flatName(index, name));
+            } else if (tag(form, "type")) {
+                if (form.children.len != 3) {
+                    if (c.partial) continue;
+                    return c.fail("type declaration requires a name and a definition in '{s}'", .{m.name});
+                }
+                const name = form.children[1].atom orelse return c.fail("invalid type name in '{s}'", .{m.name});
+                if (!ident(name)) return c.fail("invalid type name in '{s}'", .{m.name});
+                if ((try m.user_types.getOrPut(c.a, name)).found_existing)
+                    return c.fail("duplicate type '{s}' in '{s}'", .{ name, m.name });
             } else if (tag(form, "fn")) {
                 const name = if (form.children.len > 1) form.children[1].atom orelse "" else "";
-                if (!ident(name)) return c.fail("invalid function name in '{s}'", .{m.name});
+                if (!ident(name)) return c.fail("invalid function name '{s}' in '{s}'", .{ name, m.name });
                 if (m.symbols.contains(name)) return c.fail("duplicate function '{s}' in '{s}'", .{ name, m.name });
                 try m.symbols.put(c.a, name, try c.flatName(index, name));
             }
@@ -450,6 +525,12 @@ const Context = struct {
         while (functions.next()) |name| {
             if (m.imports.contains(name.*)) return c.fail("name '{s}' is both a function and an import in '{s}'", .{ name.*, m.name });
         }
+        var user_types = m.user_types.keyIterator();
+        while (user_types.next()) |name| {
+            if (m.types.contains(name.*)) return c.fail("name '{s}' is both a type and an error type in '{s}'", .{ name.*, m.name });
+            if (m.symbols.contains(name.*)) return c.fail("name '{s}' is both a type and a function in '{s}'", .{ name.*, m.name });
+            if (m.imports.contains(name.*)) return c.fail("name '{s}' is both a type and an import in '{s}'", .{ name.*, m.name });
+        }
         for (tree.children[2..]) |form| {
             if (tag(form, "import")) continue;
             if (c.partial and (form.hole or form.children.len < 2 or form.children[1].hole)) continue;
@@ -457,10 +538,14 @@ const Context = struct {
             if (tag(form, "errtype")) {
                 const flat = m.types.get(name) orelse return c.fail("missing error type '{s}' in '{s}'", .{ name, m.name });
                 try c.linkErrorType(m, form, flat);
+            } else if (tag(form, "type")) {
+                try c.linkType(m, form);
+            } else if (tag(form, "tool")) {
+                try c.linkTool(m, form);
             } else if (tag(form, "fn")) {
                 const flat = m.symbols.get(name) orelse return c.fail("missing function '{s}' in '{s}'", .{ name, m.name });
                 try c.linkFunction(m, form, flat);
-            } else return c.fail("expected fn, errtype or import in '{s}'", .{m.name});
+            } else return c.fail("expected fn, errtype, type, tool or import in '{s}'", .{m.name});
         }
     }
 
@@ -570,12 +655,14 @@ fn resolve(a: Allocator, path: Text, src: Text, diag: *Text) !Text {
 test "embedded modules preserve root names and require direct imports" {
     const a = std.testing.allocator;
     var diag: Text = "";
-    const src = "(module root (import std.math) (import std.io) (fn ruyi_pkg_0_square_i32 () i32 (let square i32 (std.math.square_i32 4)) square))";
+    const src = "(module root (import std.math) (import std.io) (import std.env) (import std.fs) (fn ruyi_pkg_0_square_i32 () i32 (let square i32 (std.math.square_i32 4)) square) (fn env_args () (slice string) (effects env.read) (std.env.args)) (fn cwd_value () (result string) (effects file.read) (std.fs.cwd)))";
     const flat = try resolve(a, "root.ruyi", src, &diag);
     defer a.free(flat);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(fn ruyi_pkg_0_square_i32 ()") != null);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(ruyi_pkg__0_square_i32 4)") != null);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(effects file.read)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(ruyi_pkg__2_args)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(ruyi_pkg__3_cwd)") != null);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(import") == null);
     const cases = [_]struct { Text, Text }{
         .{ "(module root (fn f () i32 (std.math.max_i32 1 2)))", "did not import" },
@@ -597,6 +684,33 @@ test "ufcs rewrites receiver calls to current module functions" {
     const flat = try resolve(a, "root.ruyi", src, &diag);
     defer a.free(flat);
     try std.testing.expect(std.mem.indexOf(u8, flat, "(twice x)") != null);
+}
+
+test "package functions call siblings and locals cannot shadow top-level names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const dir = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    const f = Fixture{ .dir = temp.dir, .a = a, .root_path = try std.fs.path.join(a, &.{ dir, "main.ruyi" }) };
+    const lib = try f.pin("lib", "(module lib (fn helper ((x i32)) i32 (+ x 1)) (fn twice ((x i32)) i32 (helper (helper x))) (fn bump ((x i32)) i32 (x.helper)))", "");
+    try f.manifest("lib", &.{lib});
+    var diag: Text = "";
+    const flat = try resolve(a, f.root_path, "(module app (import lib) (fn run () i32 (lib.twice 3)))", &diag);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(ruyi_pkg_0_helper (ruyi_pkg_0_helper x))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat, "(ruyi_pkg_0_helper x)") != null);
+
+    const bad = try f.pin("bad", "(module bad (fn helper ((x i32)) i32 x) (fn run () i32 (let helper i32 1) helper))", "");
+    try f.manifest("bad", &.{bad});
+    const cases = [_]struct { Text, Text }{
+        .{ "(module app (import bad) (fn run () i32 0))", "local 'helper' shadows a top-level name" },
+    };
+    for (cases) |case| {
+        var detail: Text = "";
+        try std.testing.expectError(error.InvalidPackage, resolve(a, f.root_path, case[0], &detail));
+        try std.testing.expect(std.mem.indexOf(u8, detail, case[1]) != null);
+    }
 }
 
 test "package error types and tags are flattened without losing their owner" {

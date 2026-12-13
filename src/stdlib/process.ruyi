@@ -1,0 +1,12 @@
+(module process
+  (fn run ((program string) (args (slice string)))
+    (result (record (code i32) (signal i32) (stderr string) (stdout string)))
+    (effects process.exec)
+    (proc_run program args))
+  (fn run_with ((program string) (args (slice string)) (cwd string) (input string) (env (slice string)))
+    (result (record (code i32) (signal i32) (stderr string) (stdout string)))
+    (effects process.exec)
+    (proc_run_with program args
+      (record_of ((cwd string cwd)
+                  (stdin string input)
+                  (env (slice string) env))))))

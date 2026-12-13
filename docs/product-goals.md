@@ -8,7 +8,9 @@
 | --- | --- |
 | `ruyi verify [FILE\|-]` | 增量验证源码。省略输入或传 `-` 时读取标准输入，输出前缀反馈和最终验证状态。 |
 | `ruyi compile FILE [-o FILE.rbc]` | 将源码编译为 `.rbc` 字节码。`-o` 指定输出路径。 |
-| `ruyi run FILE.ruyi\|FILE.rbc [--entry FUNCTION]` | 在虚拟机中运行源码或已编译的字节码。默认调用根模块的 `start`，可用 `--entry` 选择其他函数。入口签名为 `() -> i32`，Linux 进程退出码取返回值的低 8 位。 |
+| `ruyi run FILE.ruyi\|FILE.rbc [--entry FUNCTION] [--steps N] [--tool-calls N] [--deadline-ms N] [--max-memory-mib N] [--allow-tool NAME]... [--allow-effect NAME]... [--allow-proc PATH]... [--allow-host HOST]... [--allow-env NAME]... [--trace-id ID] [--seed N] [--fixed-clock-ns N]` | 在虚拟机中运行源码或已编译的字节码。默认调用根模块的 `start`，可用 `--entry` 选择其他函数。入口签名为 `() -> i32`，Linux 进程退出码取返回值的低 8 位。工具、Effect、进程、网络、环境变量、内存和确定性来源均由上述选项控制。 |
+| `ruyi tools FILE.ruyi\|FILE.rbc` | 打印工具清单，包括类型表、工具描述和输入 schema。 |
+| `ruyi replay AUDIT_FILE` | 汇总审计流中的能力事件和工具调用。 |
 
 第一期的唯一编译产物是字节码。当前采用寄存器式字节码和解释执行它的虚拟机（VM）。独立可执行文件是后续编译目标。
 

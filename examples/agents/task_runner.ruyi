@@ -1,0 +1,89 @@
+(module agent
+  (import std.fs)
+  (import std.process)
+  (import std.io)
+  (import std.text)
+
+  (type ReadInput (record (path string)))
+  (fn read_text ((i ReadInput)) (result string)
+    (effects file.read)
+    (std.fs.read (field i path)))
+  (tool read_text "Read a UTF-8 file below the sandbox root")
+
+  (type WriteInput (record (path string) (text string)))
+  (fn write_text ((i WriteInput)) (result unit)
+    (effects file.write)
+    (std.fs.write (field i path) (field i text)))
+  (tool write_text "Write a UTF-8 file below the sandbox root")
+
+  (type ProcInput (record (program string) (args (slice string))))
+  (type ProcOutput (record (code i32) (signal i32) (stderr string) (stdout string)))
+  (fn run_program ((i ProcInput)) (result ProcOutput)
+    (effects process.exec)
+    (std.process.run (field i program) (field i args)))
+  (tool run_program "Run a program with an argument array, without a shell")
+
+  (fn log_result ((log StringBuilder) (name string) (out Json)) unit
+    (block
+      (sb_append log name)
+      (sb_append log " ")
+      (sb_append log (json_serialize out))
+      (sb_append log "\n")))
+
+  (fn log_error ((log StringBuilder) (name string)) unit
+    (block
+      (sb_append log name)
+      (sb_append log " {\"error\":\"tool\"}\n")))
+
+  (fn run_step ((log StringBuilder) (step Json)) unit
+    (effects tool.call)
+    (match (json_get step "tool")
+      (ok name_json
+        (match (json_as_string name_json)
+          (ok name
+            (match (json_get step "args")
+              (ok args
+                (match (tool_call name args)
+                  (ok out (log_result log name out))
+                  (err e (log_error log name))))
+              (err e (log_error log name))))
+          (err e (log_error log "step"))))
+      (err e (log_error log "step"))))
+
+  (fn run_steps ((log StringBuilder) (steps Json)) i32
+    (effects tool.call)
+    (block
+      (var i usize 0)
+      (let n usize (json_len steps))
+      (while (< i n)
+        (block
+          (match (json_index steps i)
+            (ok step (run_step log step))
+            (err e (log_error log "step")))
+          (set i (+ i 1))))
+      0))
+
+  (fn start ((argv (slice string))) i32
+    (effects file.read file.write io.write tool.call)
+    (if (< (len argv) 3)
+      (block
+        (write_err "usage: task_runner TASK OUT\n")
+        2)
+      (block
+        (let task_path string (at argv 1))
+        (let out_path string (at argv 2))
+        (match (std.fs.read task_path)
+          (ok text
+            (match (json_parse text)
+              (ok doc
+                (match (json_get doc "steps")
+                  (ok steps
+                    (block
+                      (let log StringBuilder (sb_new))
+                      (let status i32 (run_steps log steps))
+                      (match (std.fs.write out_path (sb_build log))
+                        (ok u status)
+                        (err e 1))))
+                  (err e 3)))
+              (err e 4)))
+          (err e 5))))))

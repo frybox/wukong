@@ -153,11 +153,16 @@ pub const Verify = struct {
         if (same(head, "let") or same(head, "var")) return 4;
         if (same(head, "set") or same(head, "while")) return 3;
         if (same(head, "return")) return 2;
-        if (same(head, "for") or same(head, "match")) return 4;
+        if (same(head, "for")) return 4;
+        if (same(head, "match")) return null;
         if (same(head, "int") or same(head, "float") or same(head, "convert")) return 3;
         if (same(head, "at") or same(head, "field") or same(head, ".")) return 3;
+        if (same(head, "vec_push") or same(head, "sb_append") or same(head, "sb_append_byte") or same(head, "json_get") or same(head, "json_index") or same(head, "json_validate")) return 3;
+        if (same(head, "vec_set")) return 4;
+        if (same(head, "vec_pop") or same(head, "vec_clear") or same(head, "vec_new") or same(head, "sb_build") or same(head, "sb_len") or same(head, "json_parse") or same(head, "json_serialize") or same(head, "json_type") or same(head, "json_len") or same(head, "json_as_string") or same(head, "json_as_int") or same(head, "json_as_float") or same(head, "json_as_bool") or same(head, "json_of_string") or same(head, "json_of_int") or same(head, "json_of_float") or same(head, "json_of_bool") or same(head, "to_string")) return 2;
         if (same(head, "ok") or same(head, "err") or same(head, "try")) return 2;
-        if (same(head, "read_byte") or same(head, "utf8_bytes") or same(head, "len")) return 2;
+        if (same(head, "read_byte") or same(head, "utf8_bytes") or same(head, "len") or same(head, "tool_list")) return 2;
+        if (same(head, "tool_call")) return 3;
         for ([_][]const u8{ "+", "-", "*", "/", "%", "=", "<", ">", "<=", ">=" }) |op| {
             if (same(head, op)) return 3;
         }
@@ -177,6 +182,10 @@ pub const Verify = struct {
         if (same(head, "module") or same(head, "import") or same(head, "errtype")) return 2;
         if (same(head, "fn")) return 4;
         if (same(head, "if")) return 3;
+        if (same(head, "type")) return 3;
+        if (same(head, "tool")) return 3;
+        if (same(head, "enum") or same(head, "record")) return 2;
+        if (same(head, "match")) return 3;
         if (same(head, "result") or same(head, "slice")) return 2;
         if (same(head, "array")) return 3;
         return fixedArityName(head);
@@ -185,6 +194,9 @@ pub const Verify = struct {
     /// 在此处补闭括号不会改变已有子节点的含义。
     fn ready(v: *const Verify, f: Frame, arity: ?usize) bool {
         if (v.tagged(f, "if")) return f.count == 4;
+        if (v.tagged(f, "match")) return f.count >= 3;
+        if (v.tagged(f, "type")) return f.count == 3;
+        if (v.tagged(f, "enum") or v.tagged(f, "record")) return f.count >= 2;
         if (arity) |count| return f.count == count;
         return false;
     }
@@ -266,7 +278,7 @@ pub const Verify = struct {
             }
             if (f.count > 2 and node.atom != null) return v.syntax(start, "expected declaration");
         }
-        if (depth == 2 and f.count == 1 and !(v.tagged(f.*, "fn") or v.tagged(f.*, "import") or v.tagged(f.*, "errtype"))) return v.syntax(start, "expected fn, errtype or import");
+        if (depth == 2 and f.count == 1 and !(v.tagged(f.*, "fn") or v.tagged(f.*, "import") or v.tagged(f.*, "errtype") or v.tagged(f.*, "type") or v.tagged(f.*, "tool"))) return v.syntax(start, "expected fn, errtype, type, tool or import");
         try v.mark(end);
     }
 
@@ -596,14 +608,17 @@ pub const Verify = struct {
                 }
             },
             .declaration => {
-                for ([_][]const u8{ "fn", "errtype", "import" }) |text| try add(a, &items, text, .form, "", prefix);
+                for ([_][]const u8{ "fn", "errtype", "type", "tool", "import" }) |text| try add(a, &items, text, .form, "", prefix);
+            },
+            .type_form => {
+                for ([_][]const u8{ "record", "enum" }) |text| try add(a, &items, text, .form, "", prefix);
             },
             .root => {
                 try add(a, &items, "module", .form, "", prefix);
             },
             .module_name => {},
             .effect => {
-                try add(a, &items, "file.read", .constant, "", prefix);
+                for (effectNames) |text| try add(a, &items, text, .constant, "", prefix);
             },
             .tag_decl => {
                 try add(a, &items, "includes", .form, "", prefix);
@@ -632,12 +647,13 @@ pub const Verify = struct {
         };
     }
 
-    const Class = enum { expression, types, tags, declaration, root, module_name, effect, tag_decl, suffix, none };
+    const Class = enum { expression, types, tags, declaration, type_form, root, module_name, effect, tag_decl, suffix, none };
 
     fn completionClass(kind: Text) Class {
         if (same(kind, "type")) return .types;
         if (same(kind, "tag")) return .tags;
         if (same(kind, "declaration")) return .declaration;
+        if (same(kind, "type-form")) return .type_form;
         if (same(kind, "root")) return .root;
         if (same(kind, "module-name")) return .module_name;
         if (same(kind, "effect")) return .effect;
@@ -665,6 +681,17 @@ pub const Verify = struct {
             return "expression";
         }
         if (same(head, "errtype")) return if (f.count == 1) "name" else "tag-decl";
+        if (same(head, "type")) {
+            if (f.count == 1) return "name";
+            if (f.count == 2) return "type-form";
+            return "types";
+        }
+        if (same(head, "tool")) {
+            if (f.count == 1) return "name";
+            if (f.count == 2) return "string";
+            return "suffix";
+        }
+        if (same(head, "enum") or same(head, "record")) return "none";
         if (same(head, "let") or same(head, "var")) {
             if (f.count == 1) return "name";
             if (f.count == 2) return "type";
@@ -692,12 +719,13 @@ pub const Verify = struct {
     }
 
     fn addTypeCompletions(v: *const Verify, a: Allocator, items: *std.ArrayList(Completion), prefix: Text) !void {
-        for ([_][]const u8{ "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "float", "string", "unit", "FileReadCap", "Error", "result", "slice", "array", "record", "fn" }) |text| {
+        for ([_][]const u8{ "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "float", "string", "unit", "IoReadCap", "NetConn", "NetListener", "StringBuilder", "Json", "Error", "result", "slice", "array", "vec", "record", "fn" }) |text| {
             try add(a, items, text, .type_name, "", prefix);
         }
         for (v.snapshot.errors) |error_type| {
             if (!same(error_type.name, "Error")) try add(a, items, error_type.name, .type_name, "", prefix);
         }
+        for (v.snapshot.types) |name| try add(a, items, name, .type_name, "", prefix);
     }
 
     fn addTags(v: *const Verify, a: Allocator, items: *std.ArrayList(Completion), owner: Text, prefix: Text, bare: bool) !void {
@@ -728,8 +756,24 @@ pub const Verify = struct {
 };
 
 const expressionForms = [_][]const u8{
-    "if",  "block", "let",      "var",       "set",   "while", "for", "return",  "match",      "try",       "ok", "err",
-    "int", "float", "array_of", "record_of", "field", "len",   "at",  "convert", "utf8_bytes", "read_byte",
+    "if",             "block",        "let",           "var",            "set",         "while",          "for",
+    "return",         "match",        "try",           "ok",             "err",         "int",            "float",
+    "array_of",       "record_of",    "field",         "len",            "at",          "convert",        "utf8_bytes",
+    "read_byte",      "write_out",    "write_err",     "host_args",      "host_env",    "stdin_cap",      "clock_mono_ns",
+    "clock_wall_ns",  "random_u64",   "fs_read_text",  "fs_read_bytes",  "fs_write",    "fs_append",      "fs_remove",
+    "fs_rename",      "fs_list",      "fs_cwd",        "fs_exists",      "proc_run",    "proc_run_with",  "net_connect",
+    "net_dns",        "net_read",     "net_write",     "net_close",      "net_listen",  "net_accept",     "vec_new",
+    "vec_of",         "vec_push",     "vec_set",       "vec_pop",        "vec_clear",   "format",         "text_join",
+    "to_string",      "sb_new",       "sb_append",     "sb_append_byte", "sb_build",    "sb_len",         "json_parse",
+    "json_serialize", "json_type",    "json_get",      "json_index",     "json_len",    "json_as_string", "json_as_int",
+    "json_as_float",  "json_as_bool", "json_null",     "json_of_string", "json_of_int", "json_of_float",  "json_of_bool",
+    "json_array",     "json_object",  "json_validate", "tool_list",      "tool_call",
+};
+
+const effectNames = [_][]const u8{
+    "file.read",   "io.read",     "io.write",   "env.read",
+    "clock.read",  "random.read", "file.write", "process.exec",
+    "net.connect", "net.listen",  "tool.call",
 };
 
 fn same(x: Text, y: Text) bool {
@@ -974,6 +1018,17 @@ test "completion follows syntactic type and error tag positions" {
     try std.testing.expect(hasCompletion(type_items.items, "i32"));
     try std.testing.expect(hasCompletion(type_items.items, "AppError"));
     try std.testing.expect(hasCompletion(type_items.items, "result"));
+}
+
+test "effect completions cover the full host surface" {
+    var v = Verify.init(std.testing.allocator, "app.ruyi");
+    defer v.deinit();
+    var diag: Text = "";
+    try v.feed("(module app (fn start () i32 (effects ", &diag);
+    const items = try v.completions(std.testing.allocator);
+    defer items.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("effect", items.focus_kind);
+    for (effectNames) |name| try std.testing.expect(hasCompletion(items.items, name));
 }
 
 test "forward error types stay unresolved until the declaration arrives" {
