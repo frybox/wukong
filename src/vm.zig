@@ -305,6 +305,32 @@ fn binary(type_flags: u8, op: u8, x: Value, y: Value) !Value {
     const b = y.integer;
     if ((op == 3 or op == 4) and b == 0) return error.DivisionByZero;
     if (op == 3 and type_flags == 12 and a == -2147483648 and b == -1) return error.IntegerOverflow;
+    if (op >= 10) {
+        const bits: u7 = switch (type_flags) {
+            10, 14 => 8,
+            11, 15 => 16,
+            12, 16 => 32,
+            13, 17, 18 => 64,
+            else => return error.InvalidBytecode,
+        };
+        const signed = type_flags <= 13;
+        const modulus: i128 = @as(i128, 1) << bits;
+        const mask = modulus - 1;
+        var value: i128 = switch (op) {
+            10 => (a & mask) & (b & mask),
+            11 => (a & mask) | (b & mask),
+            12 => (a & mask) ^ (b & mask),
+            13, 14 => blk: {
+                if (b < 0 or b >= bits) return error.IntegerOverflow;
+                if (op == 13) break :blk ((a & mask) << @intCast(b)) & mask;
+                break :blk if (signed) a >> @intCast(b) else (a & mask) >> @intCast(b);
+            },
+            else => return error.InvalidBytecode,
+        };
+        // 有符号右移已经保留符号位，不能再按宽度做一次符号扩展。
+        if (signed and op != 14 and (value & (modulus >> 1)) != 0) value -= modulus;
+        return .{ .integer = value };
+    }
     const result: Value = switch (op) {
         5 => .{ .boolean = a == b },
         6 => .{ .boolean = a < b },
@@ -1254,7 +1280,7 @@ const VM = struct {
                     release(regs[ins.a], vm.a);
                     regs[ins.a] = retain(regs[ins.b]);
                 },
-                .add, .sub, .mul, .div, .rem, .compare => {
+                .add, .sub, .mul, .div, .rem, .compare, .bit_and, .bit_or, .bit_xor, .shl, .shr => {
                     const v = try binary(ins.flags, @intCast(ins.c), regs[ins.a], regs[ins.b]);
                     release(regs[ins.dst], vm.a);
                     regs[ins.dst] = v;

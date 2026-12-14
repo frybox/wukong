@@ -12,6 +12,7 @@
 - 猴头把模型请求和响应写入自己的审计流，并用同一 trace id 关联如意的审计事件。
 - 如意程序需要模型结果时，通过工具调用、文件、命令行参数或宿主注入的输入获得；如意语言不接触模型协议。
 - 需要 HTTPS 的模型调用留在猴头进程；如意只保留 TCP、DNS 和本地进程能力。若后续要让如意程序直接访问 HTTPS，再单独增加 TLS 宿主能力并更新语言版本。
+- **token 与文本的转换归猴头。** 模型 tokenizer、token 流到 UTF-8 文本的解码、以及约束解码所需的 token 级掩码都由猴头按具体模型处理。如意编译器的输入继续是 UTF-8 文本，字节码保持 tokenizer 无关；如意不增加 token opcode 或 tokenizer 表。
 
 闭包、注释和语言内结构化并发继续按一期决定延期。程序间编排由猴头负责；如意保持单线程、可审计的执行单元。
 
@@ -34,7 +35,7 @@
 | M12 宿主隔离（部分完成） | 文件路径 `openat2(RESOLVE_BENEATH)`、进程/主机/环境允许名单、子进程 uid/gid；seccomp、cgroup、namespace 待后续 | 越界路径、符号链接逃逸、未授权程序/主机/环境读取被拒绝 |
 | M13 审计与回放（部分完成） | 审计序号、trace id、可注入种子和固定时钟、回放完整性检查；完整宿主调用重放待后续 | 同一审计流可检查连续性；模型事件由猴头按 trace id 关联 |
 | M14 诊断与生成集成（部分完成） | 字节码单字节变异测试；常量类型和长度字段的加载期校验；随机模糊测试和源码范围待后续 | 加载器遇到任意字节翻转都返回错误而不 panic |
-| M15 标准库与语言缺口（部分完成） | 已加入 `mkdir`/`stat`、`and`/`or`/`not`、`split`/`replace`/`substring`；流式文件、进程流式输出与取消、位运算、编码、跨包用户类型待后续 | 典型智能体任务不依赖外部运行时 |
+| M15 标准库与语言缺口（部分完成） | 已加入 `mkdir`/`stat`、`and`/`or`/`not`、位运算、`split`/`replace`/`substring`、十六进制编解码；流式文件、进程流式输出与取消、通用编码、跨包用户类型待后续 | 典型智能体任务不依赖外部运行时 |
 
 ## M9 验收细节
 
@@ -75,7 +76,7 @@
 - 环境变量：`--allow-env` 限制 `std.env.get`；`std.env.args` 不受影响。
 - 审计：每条事件带连续 `seq`；设置 `--trace-id` 或 `RUYI_TRACE_ID` 时带 `trace`。`ruyi replay` 校验序号连续性。
 - 确定性：`--seed N` 让 `random_u64` 走 SplitMix64；`--fixed-clock-ns N` 让两个时钟和截止时间检查使用同一固定值。
-- M15 已落地：`std.fs.mkdir` 走父目录 fd 的 `createDir`；`std.fs.stat` 走 `openat2(O_PATH)` 加 `fstat`，返回 `is_dir`/`is_file`/`size`；`and`/`or` 在字节码中短路，`not` 用布尔比较实现；`std.text` 增加按字节的 `substring`、按非空分隔串的 `split` 和全量 `replace`。流式文件与进程、位运算、编码和跨包用户类型仍待实现。
+- M15 已落地：`std.fs.mkdir` 走父目录 fd 的 `createDir`；`std.fs.stat` 走 `openat2(O_PATH)` 加 `fstat`，返回 `is_dir`/`is_file`/`size`；`and`/`or` 在字节码中短路，`not` 用布尔比较实现；`&`/`|`/`^`/`<<`/`>>` 按声明宽度执行整数位运算，有符号右移使用算术右移；`std.text` 增加按字节的 `substring`、按非空分隔串的 `split`、全量 `replace` 和 `to_hex`/`from_hex`。流式文件与进程、通用编码和跨包用户类型仍待实现。
 
 ## 风险
 

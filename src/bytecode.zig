@@ -119,6 +119,11 @@ pub const Op = enum(u8) {
     tool_list = 223,
     fs_mkdir = 224,
     fs_stat = 225,
+    bit_and = 226,
+    bit_or = 227,
+    bit_xor = 228,
+    shl = 229,
+    shr = 230,
 };
 
 pub const ConstantKind = enum(u8) { atom = 1, string = 2, symbol = 3, type_name = 4 };
@@ -976,12 +981,21 @@ const Lower = struct {
             l.patch(end, l.code.items.len);
             return r;
         }
-        const binary = [_][]const u8{ "+", "-", "*", "/", "%", "=", "<", ">", "<=", ">=" };
+        const binary = [_][]const u8{ "+", "-", "*", "/", "%", "=", "<", ">", "<=", ">=", "&", "|", "^", "<<", ">>" };
         for (binary, 0..) |symbol, i| if (std.mem.eql(u8, op, symbol)) {
             const r = try Lower.temp(f);
             const x = try l.scoped(f, p[1]);
             const y = try l.scoped(f, p[2]);
-            _ = try l.emit(if (i < 5) @as(Op, @fromBackingInt(@intCast(131 + i))) else .compare, @backingInt(typeCode(p[1].typ)), r, x, y, @intCast(i));
+            const tag: Op = switch (i) {
+                0...4 => @fromBackingInt(@intCast(131 + i)),
+                5...9 => .compare,
+                10 => .bit_and,
+                11 => .bit_or,
+                12 => .bit_xor,
+                13 => .shl,
+                else => .shr,
+            };
+            _ = try l.emit(tag, @backingInt(typeCode(p[1].typ)), r, x, y, @intCast(i));
             return r;
         };
         return l.applyLower(f, n);
@@ -1181,7 +1195,7 @@ fn verifyInstruction(p: Program, f: Function, effects: u16, ins: Instruction) !v
             try verifyRegister(f, ins.a);
             try verifyRegister(f, ins.b);
         },
-        .add, .sub, .mul, .div, .rem => {
+        .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => {
             try verifyRegister(f, ins.a);
             try verifyRegister(f, ins.b);
         },
@@ -1374,7 +1388,7 @@ pub fn load(a: Allocator, bytes: []const u8, diag: *Text) !Program {
     const code = try a.alloc(Instruction, ic);
     for (code) |*ins| {
         ins.* = .{ .op = try readInt(bytes, &p, u8), .flags = try readInt(bytes, &p, u8), .dst = try readInt(bytes, &p, u16), .a = try readInt(bytes, &p, u32), .b = try readInt(bytes, &p, u32), .c = try readInt(bytes, &p, u32) };
-        if (ins.op < 128 or ins.op == 156 or ins.op > @backingInt(Op.fs_stat)) return error.InvalidBytecode;
+        if (ins.op < 128 or ins.op == 156 or ins.op > @backingInt(Op.shr)) return error.InvalidBytecode;
     }
     diag.* = "";
     const program: Program = .{ .constants = constants, .types = types, .fields = fields, .functions = functions, .effects = effects, .code = code };

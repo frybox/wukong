@@ -40,6 +40,13 @@ cat > stdlib.ruyi <<'EOF'
       (match (std.text.substring "hi" 2 1)
         (ok part (write_out "substring-bad=yes\n"))
         (err e (write_out "substring-bad=no\n")))
+      (write_out (format "hex={}\n" (std.text.to_hex "Hi")))
+      (match (std.text.from_hex "4869")
+        (ok decoded (write_out (format "unhex={}\n" decoded)))
+        (err e (write_out "unhex=err\n")))
+      (match (std.text.from_hex "4")
+        (ok decoded (write_out "unhex-bad=yes\n"))
+        (err e (write_out "unhex-bad=no\n")))
       (match (std.json.parse "{\"n\":7,\"s\":\"x\",\"flag\":true,\"items\":[10,20]}")
         (ok doc
           (block
@@ -96,6 +103,9 @@ split=a|b|c
 replace=x-b-x
 substring=ell
 substring-bad=no
+hex=4869
+unhex=Hi
+unhex-bad=no
 int=7
 string=x
 bool=yes

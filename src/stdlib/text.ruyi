@@ -188,6 +188,38 @@
         (sb_append_byte out (at bytes j))
         (set j (+ j 1))))
     (sb_build out))
+  (fn hex_digit ((n u8)) u8
+    (if (< n (int u8 10)) (+ (int u8 48) n) (+ (int u8 87) n)))
+  (fn to_hex ((s string)) string
+    (let bytes (slice u8) (utf8_bytes s))
+    (let out StringBuilder (sb_new))
+    (for b bytes
+      (block
+        (sb_append_byte out (hex_digit (>> b (int u8 4))))
+        (sb_append_byte out (hex_digit (& b (int u8 15))))))
+    (sb_build out))
+  (fn hex_value ((c u8)) (result u8)
+    (if (if (>= c (int u8 48)) (<= c (int u8 57)) false)
+      (return (ok (- c (int u8 48)))))
+    (if (if (>= c (int u8 97)) (<= c (int u8 102)) false)
+      (return (ok (- c (int u8 87)))))
+    (if (if (>= c (int u8 65)) (<= c (int u8 70)) false)
+      (return (ok (- c (int u8 55)))))
+    (err .Invalid))
+  (fn from_hex ((s string)) (result string)
+    (let bytes (slice u8) (utf8_bytes s))
+    (if (= (% (len bytes) (int usize 2)) (int usize 0))
+      (block
+        (let out StringBuilder (sb_new))
+        (var i usize 0)
+        (while (< i (len bytes))
+          (block
+            (let hi u8 (try (hex_value (at bytes i))))
+            (let lo u8 (try (hex_value (at bytes (+ i (int usize 1))))))
+            (sb_append_byte out (| (<< hi (int u8 4)) lo))
+            (set i (+ i (int usize 2)))))
+        (ok (sb_build out)))
+      (err .Invalid)))
   (fn builder () StringBuilder
     (sb_new))
   (fn append ((b StringBuilder) (s string)) unit

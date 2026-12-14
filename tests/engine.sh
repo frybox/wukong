@@ -406,6 +406,37 @@ cat > bool_short.ruyi <<'EOF'
     (if (if a false (if b true false)) 0 1)))
 EOF
 "$compiler" run bool_short.ruyi >/dev/null 2>err
+cat > bit_ops.ruyi <<'EOF'
+(module bitops
+  (fn start () i32
+    (let a u8 (& (int u8 12) (int u8 10)))
+    (let b u8 (| (int u8 12) (int u8 10)))
+    (let c u8 (^ (int u8 12) (int u8 10)))
+    (let d u8 (<< (int u8 1) (int u8 3)))
+    (let e u8 (>> (int u8 8) (int u8 3)))
+    (let f i8 (>> (int i8 -8) (int i8 2)))
+    (let g i8 (& (int i8 -1) (int i8 15)))
+    (if (if (= a (int u8 8))
+          (if (= b (int u8 14))
+            (if (= c (int u8 6))
+              (if (= d (int u8 8))
+                (if (= e (int u8 1))
+                  (if (= f (int i8 -2)) (= g (int i8 15)) false)
+                  false)
+                false)
+              false)
+            false)
+          false)
+      0 1)))
+EOF
+"$compiler" run bit_ops.ruyi >/dev/null 2>err
+cat > bit_shift.ruyi <<'EOF'
+(module bitshift
+  (fn start () i32
+    (let x u8 (<< (int u8 1) (int u8 8)))
+    (if (= x (int u8 0)) 0 1)))
+EOF
+if "$compiler" run bit_shift.ruyi >/dev/null 2>err; then exit 1; fi
 printf 'hello world' > sandbox/data.txt
 "$compiler" compile fs_read.ruyi -o fs_read.rbc
 "$compiler" run fs_read.rbc --root sandbox >out 2>err

@@ -61,7 +61,8 @@ fn integer(t: Text) bool {
 fn binaryOp(op: Text) bool {
     return same(op, "+") or same(op, "-") or same(op, "*") or same(op, "/") or same(op, "%") or
         same(op, "=") or same(op, "<") or same(op, ">") or same(op, "<=") or same(op, ">=") or
-        same(op, "and") or same(op, "or");
+        same(op, "and") or same(op, "or") or same(op, "&") or same(op, "|") or same(op, "^") or
+        same(op, "<<") or same(op, ">>");
 }
 fn tagged(n: Node, tag: Text) bool {
     return n.atom == null and n.children.len > 0 and same(n.children[0].atom orelse "", tag);
@@ -1190,7 +1191,8 @@ const Compiler = struct {
             _ = try c.scopedExpr(&p[2], "bool");
             return .{ .typ = "bool" };
         }
-        const arithmetic = same(op, "+") or same(op, "-") or same(op, "*") or same(op, "/") or same(op, "%");
+        const bitwise = same(op, "&") or same(op, "|") or same(op, "^") or same(op, "<<") or same(op, ">>");
+        const arithmetic = same(op, "+") or same(op, "-") or same(op, "*") or same(op, "/") or same(op, "%") or bitwise;
         const equality = same(op, "=");
         if (p[1].hole or p[2].hole) {
             if (!p[1].hole) _ = try c.scopedExpr(&p[1], null);
@@ -1214,7 +1216,7 @@ const Compiler = struct {
         } else {
             _ = try c.scopedExpr(&p[2], left.typ);
         }
-        if (same(op, "%") and !integer(left.typ)) return c.fail(p[1], "% requires integer operands", .{});
+        if ((same(op, "%") or bitwise) and !integer(left.typ)) return c.fail(p[1], "{s} requires integer operands", .{op});
         return .{ .typ = if (arithmetic) left.typ else "bool" };
     }
 
@@ -2037,6 +2039,29 @@ test "logical operators require bool operands" {
         "(module m (fn main () i32 (if (and true (int i32 1)) 0 1)))",
         "(module m (fn main () i32 (if (or (int i32 0) false) 0 1)))",
         "(module m (fn main () i32 (if (not (int i32 1)) 0 1)))",
+    };
+    for (invalid) |source| {
+        var diag: Text = "";
+        try std.testing.expectError(error.InvalidSource, validateSource(a, source, &diag));
+        try std.testing.expect(diag.len != 0);
+    }
+}
+
+test "bitwise operators require integer operands of one type" {
+    const a = std.testing.allocator;
+    const valid = [_]Text{
+        "(module m (fn main () i32 (let v u8 (& (int u8 12) (int u8 10))) 0))",
+        "(module m (fn main () i32 (let v i8 (>> (int i8 -8) (int i8 2))) 0))",
+        "(module m (fn main () i32 (let v u64 (<< (int u64 1) (int u64 3))) 0))",
+    };
+    for (valid) |source| {
+        var diag: Text = "";
+        try validateSource(a, source, &diag);
+    }
+    const invalid = [_]Text{
+        "(module m (fn main () i32 (let v f64 (& (float f64 1) (float f64 2))) 0))",
+        "(module m (fn main () i32 (let v u8 (& (int u8 1) (int u16 2))) 0))",
+        "(module m (fn main () i32 (let v i8 (<< (int i8 1) (int u8 2))) 0))",
     };
     for (invalid) |source| {
         var diag: Text = "";
