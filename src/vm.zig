@@ -58,6 +58,8 @@ pub const Host = struct {
     fs: ?*const fn (*anyopaque, FsOp, []const u8, []const u8) FsResult = null,
     /// 进程执行统一走一个回调；宿主负责参数、环境、cwd、管道和超时策略。
     proc: ?*const fn (*anyopaque, ProcRequest) ProcResult = null,
+    /// 流式进程使用独立回调；句柄由宿主分配，close 释放，kill 取消。
+    proc_stream: ?*const fn (*anyopaque, ProcStreamRequest) ProcStreamResult = null,
     /// 网络调用统一走一个回调；连接和监听句柄由宿主分配与回收。
     net: ?*const fn (*anyopaque, NetRequest) NetResult = null,
     /// 工具调用统一走一个回调；宿主按声明授权并记录审计事件。
@@ -88,6 +90,31 @@ pub const ProcCompleted = struct {
 };
 
 pub const ProcResult = union(enum) { completed: ProcCompleted, err: ErrorCode };
+
+/// 流式进程的通道。stdin 只用于写入，stdout 和 stderr 只用于读取。
+pub const ProcChannel = enum { stdin, stdout, stderr };
+pub const ProcStreamOp = enum { spawn, read, write, wait, kill, close };
+
+pub const ProcStreamRequest = struct {
+    op: ProcStreamOp,
+    handle: u32 = 0,
+    channel: ProcChannel = .stdout,
+    program: []const u8 = "",
+    args: []const []const u8 = &.{},
+    cwd: ?[]const u8 = null,
+    env: ?[]const []const u8 = null,
+    data: []const u8 = "",
+    count: usize = 0,
+};
+
+pub const ProcTerm = struct { code: i32, signal: i32 };
+pub const ProcStreamResult = union(enum) {
+    handle: u32,
+    bytes: []const u8,
+    term: ProcTerm,
+    unit,
+    err: ErrorCode,
+};
 
 pub const NetOp = enum { connect, dns, read, write, close, listen, accept };
 
@@ -1539,6 +1566,99 @@ const VM = struct {
                         .err => |e| regs[ins.dst] = try failure(vm.a, e),
                     }
                 },
+                .proc_spawn => {
+                    const program = aggregateBytes(regs[ins.a]) orelse return error.InvalidBytecode;
+                    const arg_values = (aggregate(regs[ins.b]) orelse return error.InvalidBytecode).values;
+                    var proc_args: std.ArrayList([]const u8) = .empty;
+                    defer proc_args.deinit(vm.a);
+                    for (arg_values) |item| {
+                        const arg = aggregateBytes(item) orelse return error.InvalidBytecode;
+                        proc_args.append(vm.a, arg) catch return error.OutOfMemory;
+                    }
+                    var request: ProcStreamRequest = .{ .op = .spawn, .program = program, .args = proc_args.items };
+                    var proc_env: std.ArrayList([]const u8) = .empty;
+                    defer proc_env.deinit(vm.a);
+                    const options = (aggregate(regs[ins.c]) orelse return error.InvalidBytecode).values;
+                    if (options.len != 2) return error.InvalidBytecode;
+                    const cwd = aggregateBytes(options[0]) orelse return error.InvalidBytecode;
+                    const env_values = (aggregate(options[1]) orelse return error.InvalidBytecode).values;
+                    if (cwd.len != 0) request.cwd = cwd;
+                    for (env_values) |item| {
+                        const entry = aggregateBytes(item) orelse return error.InvalidBytecode;
+                        proc_env.append(vm.a, entry) catch return error.OutOfMemory;
+                    }
+                    request.env = proc_env.items;
+                    const result = hostProcStream(vm, request);
+                    release(regs[ins.dst], vm.a);
+                    switch (result) {
+                        .handle => |id| regs[ins.dst] = try ok(vm.a, .{ .handle = id }),
+                        .err => |e| regs[ins.dst] = try failure(vm.a, e),
+                        else => return error.InvalidBytecode,
+                    }
+                },
+                .proc_read_out, .proc_read_err => {
+                    const handle = netHandle(regs[ins.a]) orelse return error.InvalidBytecode;
+                    const count = switch (regs[ins.b]) {
+                        .integer => |n| n,
+                        else => return error.InvalidBytecode,
+                    };
+                    if (count < 0 or count > std.math.maxInt(usize)) return error.InvalidBytecode;
+                    const result = hostProcStream(vm, .{
+                        .op = .read,
+                        .handle = handle,
+                        .channel = if (op == .proc_read_out) .stdout else .stderr,
+                        .count = @intCast(count),
+                    });
+                    release(regs[ins.dst], vm.a);
+                    switch (result) {
+                        .bytes => |bytes| {
+                            const out = try makeBytes(vm.a, bytes);
+                            defer release(out, vm.a);
+                            regs[ins.dst] = try ok(vm.a, out);
+                        },
+                        .err => |e| regs[ins.dst] = try failure(vm.a, e),
+                        else => return error.InvalidBytecode,
+                    }
+                },
+                .proc_write_in => {
+                    const handle = netHandle(regs[ins.a]) orelse return error.InvalidBytecode;
+                    const payload = aggregateBytes(regs[ins.b]) orelse return error.InvalidBytecode;
+                    const result = hostProcStream(vm, .{ .op = .write, .handle = handle, .channel = .stdin, .data = payload });
+                    release(regs[ins.dst], vm.a);
+                    switch (result) {
+                        .unit => regs[ins.dst] = try ok(vm.a, .{ .unit = {} }),
+                        .err => |e| regs[ins.dst] = try failure(vm.a, e),
+                        else => return error.InvalidBytecode,
+                    }
+                },
+                .proc_wait => {
+                    const handle = netHandle(regs[ins.a]) orelse return error.InvalidBytecode;
+                    const result = hostProcStream(vm, .{ .op = .wait, .handle = handle });
+                    release(regs[ins.dst], vm.a);
+                    switch (result) {
+                        .term => |term| {
+                            const fields = [2]Value{
+                                .{ .integer = term.code },
+                                .{ .integer = term.signal },
+                            };
+                            const record = try makeAggregate(vm.a, &fields, false);
+                            defer release(record, vm.a);
+                            regs[ins.dst] = try ok(vm.a, record);
+                        },
+                        .err => |e| regs[ins.dst] = try failure(vm.a, e),
+                        else => return error.InvalidBytecode,
+                    }
+                },
+                .proc_kill, .proc_close => {
+                    const handle = netHandle(regs[ins.a]) orelse return error.InvalidBytecode;
+                    const result = hostProcStream(vm, .{ .op = if (op == .proc_kill) .kill else .close, .handle = handle });
+                    release(regs[ins.dst], vm.a);
+                    switch (result) {
+                        .unit => regs[ins.dst] = try ok(vm.a, .{ .unit = {} }),
+                        .err => |e| regs[ins.dst] = try failure(vm.a, e),
+                        else => return error.InvalidBytecode,
+                    }
+                },
                 .net_connect, .net_listen => {
                     const host = aggregateBytes(regs[ins.a]) orelse return error.InvalidBytecode;
                     const port_value = switch (regs[ins.b]) {
@@ -2053,6 +2173,12 @@ fn hostFs(vm: *VM, op: FsOp, a: []const u8, b: []const u8) FsResult {
 fn hostProc(vm: *VM, request: ProcRequest) ProcResult {
     const host = vm.host orelse return .{ .err = .Denied };
     const callback = host.proc orelse return .{ .err = .Denied };
+    return callback(host.context, request);
+}
+
+fn hostProcStream(vm: *VM, request: ProcStreamRequest) ProcStreamResult {
+    const host = vm.host orelse return .{ .err = .Denied };
+    const callback = host.proc_stream orelse return .{ .err = .Denied };
     return callback(host.context, request);
 }
 

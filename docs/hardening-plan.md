@@ -35,7 +35,7 @@
 | M12 宿主隔离（部分完成） | 文件路径 `openat2(RESOLVE_BENEATH)`、进程/主机/环境允许名单、子进程 uid/gid；seccomp、cgroup、namespace 待后续 | 越界路径、符号链接逃逸、未授权程序/主机/环境读取被拒绝 |
 | M13 审计与回放（部分完成） | 审计序号、trace id、可注入种子和固定时钟、回放完整性检查；完整宿主调用重放待后续 | 同一审计流可检查连续性；模型事件由猴头按 trace id 关联 |
 | M14 诊断与生成集成（部分完成） | 字节码单字节变异测试；常量类型和长度字段的加载期校验；随机模糊测试和源码范围待后续 | 加载器遇到任意字节翻转都返回错误而不 panic |
-| M15 标准库与语言缺口（部分完成） | 已加入 `mkdir`/`stat`、`and`/`or`/`not`、位运算、`split`/`replace`/`substring`、十六进制编解码；流式文件、进程流式输出与取消、通用编码、跨包用户类型待后续 | 典型智能体任务不依赖外部运行时 |
+| M15 标准库与语言缺口（部分完成） | 已加入 `mkdir`/`stat`、`and`/`or`/`not`、位运算、`split`/`replace`/`substring`、十六进制编解码、进程流式输出与取消；流式文件、通用编码、跨包用户类型待后续 | 典型智能体任务不依赖外部运行时 |
 
 ## M9 验收细节
 
@@ -76,7 +76,7 @@
 - 环境变量：`--allow-env` 限制 `std.env.get`；`std.env.args` 不受影响。
 - 审计：每条事件带连续 `seq`；设置 `--trace-id` 或 `RUYI_TRACE_ID` 时带 `trace`。`ruyi replay` 校验序号连续性。
 - 确定性：`--seed N` 让 `random_u64` 走 SplitMix64；`--fixed-clock-ns N` 让两个时钟和截止时间检查使用同一固定值。
-- M15 已落地：`std.fs.mkdir` 走父目录 fd 的 `createDir`；`std.fs.stat` 走 `openat2(O_PATH)` 加 `fstat`，返回 `is_dir`/`is_file`/`size`；`and`/`or` 在字节码中短路，`not` 用布尔比较实现；`&`/`|`/`^`/`<<`/`>>` 按声明宽度执行整数位运算，有符号右移使用算术右移；`std.text` 增加按字节的 `substring`、按非空分隔串的 `split`、全量 `replace` 和 `to_hex`/`from_hex`。流式文件与进程、通用编码和跨包用户类型仍待实现。
+- M15 已落地：`std.fs.mkdir` 走父目录 fd 的 `createDir`；`std.fs.stat` 走 `openat2(O_PATH)` 加 `fstat`，返回 `is_dir`/`is_file`/`size`；`and`/`or` 在字节码中短路，`not` 用布尔比较实现；`&`/`|`/`^`/`<<`/`>>` 按声明宽度执行整数位运算，有符号右移使用算术右移；`std.text` 增加按字节的 `substring`、按非空分隔串的 `split`、全量 `replace` 和 `to_hex`/`from_hex`；`std.process.spawn` 启动三条管道，`read_stdout`/`read_stderr`/`write_stdin` 流式读写，`wait` 取退出状态，`kill` 取消子进程，`close` 释放句柄。流式文件、通用编码和跨包用户类型仍待实现。
 
 ## 风险
 

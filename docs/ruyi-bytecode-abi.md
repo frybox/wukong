@@ -145,8 +145,15 @@ RUYI v3 是寄存器式指令流。函数的寄存器编号从 0 开始，参数
 228 bit_xor       按 flags 的类型宽度计算寄存器 a 与 b 的按位异或，写入 dst
 229 shl           将寄存器 a 左移 b 位，按 flags 的类型宽度截断，写入 dst
 230 shr           将寄存器 a 右移 b 位；有符号类型做算术右移，无符号类型做逻辑右移
+231 proc_spawn    用寄存器 a 的程序、b 的参数数组和 c 的选项记录启动子进程，句柄 Result 写入 dst
+232 proc_read_out 从寄存器 a 的进程句柄读取 b 字节标准输出，字节 Result 写入 dst
+233 proc_read_err 从寄存器 a 的进程句柄读取 b 字节标准错误，字节 Result 写入 dst
+234 proc_write_in 将寄存器 b 的数据写入寄存器 a 的进程标准输入，Result 写入 dst
+235 proc_wait     等待寄存器 a 的进程结束，code/signal 记录 Result 写入 dst
+236 proc_kill     终止寄存器 a 的进程，Result 写入 dst
+237 proc_close    释放寄存器 a 的进程句柄，仍在运行时先终止，Result 写入 dst
 
-128 以下、156 和 230 以上的 opcode 加载器必须拒绝。新增 opcode 只能在后续格式版本中定义。
+128 以下、156 和 237 以上的 opcode 加载器必须拒绝。新增 opcode 只能在后续格式版本中定义。
 
 枚举值是独立的聚合值，带变体编号和一个可选载荷。`enum_new` 的 32 位变体编号由编译器按类型声明顺序分配；`enum_tag` 只读取编号，`enum_value` 要求载荷存在。类型名为 `REnumN` 的规范化文本只用于编译期类型统一，字节码不携带枚举表；变体编号和载荷类型完全由编译期检查保证。入口函数的 flags 位 0 表示唯一参数接收宿主参数列表，此时参数类型固定为 `[]const RString`。
 

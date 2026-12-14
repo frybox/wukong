@@ -124,6 +124,13 @@ pub const Op = enum(u8) {
     bit_xor = 228,
     shl = 229,
     shr = 230,
+    proc_spawn = 231,
+    proc_read_out = 232,
+    proc_read_err = 233,
+    proc_write_in = 234,
+    proc_wait = 235,
+    proc_kill = 236,
+    proc_close = 237,
 };
 
 pub const ConstantKind = enum(u8) { atom = 1, string = 2, symbol = 3, type_name = 4 };
@@ -717,6 +724,36 @@ const Lower = struct {
             _ = try l.emit(tag, 0, r, program, args, options);
             return r;
         }
+        if (std.mem.eql(u8, op, "proc_spawn")) {
+            const r = try Lower.temp(f);
+            const program = try l.scoped(f, p[1]);
+            const args = try l.scoped(f, p[2]);
+            const options = try l.scoped(f, p[3]);
+            _ = try l.emit(.proc_spawn, 0, r, program, args, options);
+            return r;
+        }
+        if (std.mem.eql(u8, op, "proc_read_out") or std.mem.eql(u8, op, "proc_read_err")) {
+            const tag: Op = if (std.mem.eql(u8, op, "proc_read_out")) .proc_read_out else .proc_read_err;
+            const r = try Lower.temp(f);
+            const handle = try l.scoped(f, p[1]);
+            const count = try l.scoped(f, p[2]);
+            _ = try l.emit(tag, 0, r, handle, count, 0);
+            return r;
+        }
+        if (std.mem.eql(u8, op, "proc_write_in")) {
+            const r = try Lower.temp(f);
+            const handle = try l.scoped(f, p[1]);
+            const data = try l.scoped(f, p[2]);
+            _ = try l.emit(.proc_write_in, 0, r, handle, data, 0);
+            return r;
+        }
+        if (std.mem.eql(u8, op, "proc_wait") or std.mem.eql(u8, op, "proc_kill") or std.mem.eql(u8, op, "proc_close")) {
+            const tag: Op = if (std.mem.eql(u8, op, "proc_wait")) .proc_wait else if (std.mem.eql(u8, op, "proc_kill")) .proc_kill else .proc_close;
+            const r = try Lower.temp(f);
+            const handle = try l.scoped(f, p[1]);
+            _ = try l.emit(tag, 0, r, handle, 0, 0);
+            return r;
+        }
         if (std.mem.eql(u8, op, "net_connect") or std.mem.eql(u8, op, "net_listen")) {
             const tag: Op = if (std.mem.eql(u8, op, "net_connect")) .net_connect else .net_listen;
             const r = try Lower.temp(f);
@@ -1172,7 +1209,7 @@ fn opEffect(op: Op) u16 {
         .random_u64 => random_read,
         .fs_read_text, .fs_read_bytes, .fs_list, .fs_cwd, .fs_exists, .fs_stat => file_read,
         .fs_write, .fs_append, .fs_remove, .fs_rename, .fs_mkdir => file_write,
-        .proc_run, .proc_run_with => process_exec,
+        .proc_run, .proc_run_with, .proc_spawn, .proc_read_out, .proc_read_err, .proc_write_in, .proc_wait, .proc_kill, .proc_close => process_exec,
         .net_connect, .net_dns, .net_read, .net_write, .net_close => net_connect,
         .net_listen, .net_accept => net_listen,
         .tool_call, .tool_list => tool_call,
@@ -1261,6 +1298,16 @@ fn verifyInstruction(p: Program, f: Function, effects: u16, ins: Instruction) !v
             try verifyRegister(f, ins.b);
             try verifyRegister(f, ins.c);
         },
+        .proc_spawn => {
+            try verifyRegister(f, ins.a);
+            try verifyRegister(f, ins.b);
+            try verifyRegister(f, ins.c);
+        },
+        .proc_read_out, .proc_read_err, .proc_write_in => {
+            try verifyRegister(f, ins.a);
+            try verifyRegister(f, ins.b);
+        },
+        .proc_wait, .proc_kill, .proc_close => try verifyRegister(f, ins.a),
         .net_connect, .net_read, .net_write, .net_listen => {
             try verifyRegister(f, ins.a);
             try verifyRegister(f, ins.b);
@@ -1388,7 +1435,7 @@ pub fn load(a: Allocator, bytes: []const u8, diag: *Text) !Program {
     const code = try a.alloc(Instruction, ic);
     for (code) |*ins| {
         ins.* = .{ .op = try readInt(bytes, &p, u8), .flags = try readInt(bytes, &p, u8), .dst = try readInt(bytes, &p, u16), .a = try readInt(bytes, &p, u32), .b = try readInt(bytes, &p, u32), .c = try readInt(bytes, &p, u32) };
-        if (ins.op < 128 or ins.op == 156 or ins.op > @backingInt(Op.shr)) return error.InvalidBytecode;
+        if (ins.op < 128 or ins.op == 156 or ins.op > @backingInt(Op.proc_close)) return error.InvalidBytecode;
     }
     diag.* = "";
     const program: Program = .{ .constants = constants, .types = types, .fields = fields, .functions = functions, .effects = effects, .code = code };

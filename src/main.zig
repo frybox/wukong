@@ -26,6 +26,9 @@ const max_proc_input: usize = 1 << 20;
 const max_proc_output: usize = 1 << 20;
 const max_proc_env: usize = 64;
 const max_proc_env_bytes: usize = 64 << 10;
+const max_proc_handles: usize = 64;
+/// 单次流式读取的最长等待。没有数据时返回空切片，而不是伪造 EOF。
+const proc_read_window_ns: i96 = 100 * std.time.ns_per_ms;
 const default_proc_timeout_ns: i96 = 30 * std.time.ns_per_s;
 const max_proc_timeout_ns: i96 = 300 * std.time.ns_per_s;
 const max_net_host: usize = 4096;
@@ -115,6 +118,12 @@ const StdinReader = struct {
     }
 };
 
+/// 流式进程保留子进程和三条管道；term 缓存已经回收的退出状态。
+const ProcStream = struct {
+    child: std.process.Child,
+    term: ?vm.ProcTerm = null,
+};
+
 /// 宿主把标准输出、标准错误和环境变量暴露给 VM；VM 不直接接触文件描述符。
 const HostContext = struct {
     io: std.Io,
@@ -130,7 +139,9 @@ const HostContext = struct {
     net_timeout_ns: i96 = default_net_timeout_ns,
     conns: std.AutoHashMapUnmanaged(u32, std.Io.net.Stream) = .empty,
     listeners: std.AutoHashMapUnmanaged(u32, std.Io.net.Server) = .empty,
+    procs: std.AutoHashMapUnmanaged(u32, ProcStream) = .empty,
     next_net_handle: u32 = 1,
+    next_proc_handle: u32 = 1,
     net_read_bytes: usize = 0,
     net_written_bytes: usize = 0,
     /// 非空时只允许名单里的工具；空表示允许清单里声明的全部工具。
@@ -481,6 +492,222 @@ const HostContext = struct {
         return result;
     }
 
+    fn procStreamCall(context: *anyopaque, request: vm.ProcStreamRequest) vm.ProcStreamResult {
+        const self: *HostContext = @ptrCast(@alignCast(context));
+        const start = std.Io.Clock.awake.now(self.io).nanoseconds;
+        const result = self.runProcStream(request);
+        const ok = switch (result) {
+            .err => false,
+            else => true,
+        };
+        const cap: []const u8 = switch (request.op) {
+            .spawn => "process.spawn",
+            .read => "process.read",
+            .write => "process.write",
+            .wait => "process.wait",
+            .kill => "process.kill",
+            .close => "process.close",
+        };
+        const arg = switch (request.op) {
+            .spawn => request.program,
+            .write => request.data,
+            else => "",
+        };
+        self.auditEvent(cap, arg, ok, start);
+        return result;
+    }
+
+    fn allocProcHandle(self: *HostContext) ?u32 {
+        if (self.procs.count() >= max_proc_handles) return null;
+        var guard: usize = 0;
+        while (guard < max_proc_handles * 2) : (guard += 1) {
+            const id = self.next_proc_handle;
+            self.next_proc_handle +%= 1;
+            if (self.next_proc_handle == 0) self.next_proc_handle = 1;
+            if (!self.procs.contains(id) and !self.conns.contains(id) and !self.listeners.contains(id)) return id;
+        }
+        return null;
+    }
+
+    fn closeProcPipes(self: *HostContext, stream: *ProcStream) void {
+        if (stream.child.stdin) |file| file.close(self.io);
+        stream.child.stdin = null;
+        if (stream.child.stdout) |file| file.close(self.io);
+        stream.child.stdout = null;
+        if (stream.child.stderr) |file| file.close(self.io);
+        stream.child.stderr = null;
+    }
+
+    fn finishProcStream(self: *HostContext, stream: *ProcStream) void {
+        // 子进程已经退出，stdin 不再需要；stdout/stderr 保留到 close，
+        // 这样调用方仍可在 wait 之后读取缓冲过的输出。
+        if (stream.child.stdin) |file| file.close(self.io);
+        stream.child.stdin = null;
+        stream.child.id = null;
+    }
+
+    fn procTermFromStatus(status: u32) vm.ProcTerm {
+        if (std.posix.W.IFEXITED(status)) return .{ .code = std.posix.W.EXITSTATUS(status), .signal = 0 };
+        if (std.posix.W.IFSIGNALED(status)) return .{ .code = 0, .signal = @intCast(@backingInt(std.posix.W.TERMSIG(status))) };
+        if (std.posix.W.IFSTOPPED(status)) return .{ .code = 0, .signal = @intCast(@backingInt(std.posix.W.STOPSIG(status))) };
+        return .{ .code = -1, .signal = 0 };
+    }
+
+    fn runProcStream(self: *HostContext, request: vm.ProcStreamRequest) vm.ProcStreamResult {
+        switch (request.op) {
+            .spawn => {
+                if (!self.programAllowed(request.program)) return .{ .err = .Denied };
+                if (request.program.len == 0 or request.program.len > max_proc_program) return .{ .err = .Invalid };
+                if (std.mem.indexOfScalar(u8, request.program, 0) != null) return .{ .err = .Invalid };
+                if (request.args.len > max_proc_args) return .{ .err = .Invalid };
+                var arg_bytes: usize = 0;
+                for (request.args) |arg| {
+                    if (arg.len > max_proc_arg_bytes or std.mem.indexOfScalar(u8, arg, 0) != null) return .{ .err = .Invalid };
+                    arg_bytes += arg.len;
+                    if (arg_bytes > max_proc_arg_bytes) return .{ .err = .Invalid };
+                }
+
+                var argv: std.ArrayList([]const u8) = .empty;
+                defer argv.deinit(self.a);
+                argv.append(self.a, request.program) catch return .{ .err = .Io };
+                for (request.args) |arg| argv.append(self.a, arg) catch return .{ .err = .Io };
+
+                var child_env: std.process.Environ.Map = .init(self.a);
+                defer child_env.deinit();
+                if (request.env) |entries| {
+                    if (entries.len > max_proc_env) return .{ .err = .Invalid };
+                    var env_bytes: usize = 0;
+                    for (entries) |entry| {
+                        if (entry.len > max_proc_env_bytes) return .{ .err = .Invalid };
+                        env_bytes += entry.len;
+                        if (env_bytes > max_proc_env_bytes) return .{ .err = .Invalid };
+                        const split = std.mem.indexOfScalar(u8, entry, '=') orelse return .{ .err = .Invalid };
+                        if (split == 0 or split + 1 == entry.len) return .{ .err = .Invalid };
+                        const name = entry[0..split];
+                        const value = entry[split + 1 ..];
+                        if (!std.process.Environ.Map.validateKeyForPut(name)) return .{ .err = .Invalid };
+                        if (std.mem.indexOfScalar(u8, value, 0) != null) return .{ .err = .Invalid };
+                        child_env.put(name, value) catch return .{ .err = .Io };
+                    }
+                }
+
+                const cwd: std.process.Child.Cwd = if (request.cwd) |path| blk: {
+                    const target = switch (self.resolveExisting(path)) {
+                        .ok => |abs| abs,
+                        .err => |e| return .{ .err = e },
+                    };
+                    break :blk .{ .path = target };
+                } else .inherit;
+
+                var child = std.process.spawn(self.io, .{
+                    .argv = argv.items,
+                    .cwd = cwd,
+                    .environ_map = if (request.env != null) &child_env else null,
+                    .stdin = .pipe,
+                    .stdout = .pipe,
+                    .stderr = .pipe,
+                    .uid = self.proc_uid,
+                    .gid = self.proc_gid,
+                }) catch |err| return .{ .err = mapProcError(err) };
+                const id = self.allocProcHandle() orelse {
+                    child.kill(self.io);
+                    return .{ .err = .Denied };
+                };
+                self.procs.put(self.a, id, .{ .child = child }) catch {
+                    child.kill(self.io);
+                    return .{ .err = .Io };
+                };
+                return .{ .handle = id };
+            },
+            .read => {
+                if (request.count == 0 or request.count > max_proc_output) return .{ .err = .Invalid };
+                const stream = self.procs.getPtr(request.handle) orelse return .{ .err = .NotFound };
+                const file = switch (request.channel) {
+                    .stdout => stream.child.stdout orelse return .{ .err = .EndOfInput },
+                    .stderr => stream.child.stderr orelse return .{ .err = .EndOfInput },
+                    .stdin => return .{ .err = .Invalid },
+                };
+                const buffer = self.a.alloc(u8, request.count) catch return .{ .err = .Io };
+                var iov = [_][]u8{buffer};
+                const timeout: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = proc_read_window_ns } } };
+                const result = std.Io.operateTimeout(self.io, .{ .file_read_streaming = .{
+                    .file = file,
+                    .data = &iov,
+                } }, timeout) catch |err| switch (err) {
+                    error.Timeout => return .{ .bytes = &.{} },
+                    else => return .{ .err = mapProcError(err) },
+                };
+                const n = result.file_read_streaming catch |err| switch (err) {
+                    error.EndOfStream => return .{ .err = .EndOfInput },
+                    error.WouldBlock => return .{ .bytes = &.{} },
+                    else => return .{ .err = mapProcError(err) },
+                };
+                if (n == 0) return .{ .bytes = &.{} };
+                return .{ .bytes = buffer[0..n] };
+            },
+            .write => {
+                if (request.data.len == 0 or request.data.len > max_proc_input) return .{ .err = .Invalid };
+                const stream = self.procs.getPtr(request.handle) orelse return .{ .err = .NotFound };
+                const file = stream.child.stdin orelse return .{ .err = .Io };
+                const timeout: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .{ .nanoseconds = self.proc_timeout_ns } } };
+                var sent: usize = 0;
+                while (sent < request.data.len) {
+                    const result = std.Io.operateTimeout(self.io, .{ .file_write_streaming = .{
+                        .file = file,
+                        .data = &.{request.data[sent..]},
+                    } }, timeout) catch |err| return .{ .err = mapProcError(err) };
+                    const n = result.file_write_streaming catch |err| return .{ .err = mapProcError(err) };
+                    if (n == 0) return .{ .err = .Io };
+                    sent += n;
+                }
+                return .{ .unit = {} };
+            },
+            .wait => {
+                const stream = self.procs.getPtr(request.handle) orelse return .{ .err = .NotFound };
+                if (stream.term) |term| return .{ .term = term };
+                const pid = stream.child.id orelse return .{ .err = .NotFound };
+                const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + self.proc_timeout_ns;
+                while (true) {
+                    var status: i32 = 0;
+                    const rc = std.os.linux.waitpid(pid, &status, std.posix.W.NOHANG);
+                    switch (std.posix.errno(rc)) {
+                        .SUCCESS => {
+                            if (rc == 0) {
+                                if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline) return .{ .err = .Io };
+                                std.Io.sleep(self.io, std.Io.Duration.fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
+                                continue;
+                            }
+                            const term = procTermFromStatus(@bitCast(status));
+                            self.finishProcStream(stream);
+                            stream.term = term;
+                            return .{ .term = term };
+                        },
+                        .INTR => continue,
+                        .CHILD => return .{ .err = .NotFound },
+                        else => return .{ .err = .Io },
+                    }
+                }
+            },
+            .kill => {
+                const stream = self.procs.getPtr(request.handle) orelse return .{ .err = .NotFound };
+                if (stream.term != null) return .{ .unit = {} };
+                if (stream.child.id == null) return .{ .unit = {} };
+                stream.child.kill(self.io);
+                stream.term = .{ .code = 0, .signal = @intCast(@backingInt(std.posix.SIG.TERM)) };
+                return .{ .unit = {} };
+            },
+            .close => {
+                var stream = self.procs.fetchRemove(request.handle) orelse return .{ .err = .NotFound };
+                if (stream.value.child.id != null) {
+                    stream.value.child.kill(self.io);
+                } else {
+                    self.closeProcPipes(&stream.value);
+                }
+                return .{ .unit = {} };
+            },
+        }
+    }
+
     fn runProcess(self: *HostContext, request: vm.ProcRequest) vm.ProcResult {
         if (!self.programAllowed(request.program)) return .{ .err = .Denied };
         if (request.program.len == 0 or request.program.len > max_proc_program) return .{ .err = .Invalid };
@@ -625,7 +852,7 @@ const HostContext = struct {
             const id = self.next_net_handle;
             self.next_net_handle +%= 1;
             if (self.next_net_handle == 0) self.next_net_handle = 1;
-            if (!self.conns.contains(id) and !self.listeners.contains(id)) return id;
+            if (!self.conns.contains(id) and !self.listeners.contains(id) and !self.procs.contains(id)) return id;
         }
         return null;
     }
@@ -739,13 +966,22 @@ const HostContext = struct {
         }
     }
 
-    fn closeNet(self: *HostContext) void {
+    fn closeHost(self: *HostContext) void {
         var streams = self.conns.valueIterator();
         while (streams.next()) |stream| stream.close(self.io);
         var servers = self.listeners.valueIterator();
         while (servers.next()) |server| server.deinit(self.io);
+        var procs = self.procs.valueIterator();
+        while (procs.next()) |stream| {
+            if (stream.child.id != null) {
+                stream.child.kill(self.io);
+            } else {
+                self.closeProcPipes(stream);
+            }
+        }
         self.conns.deinit(self.a);
         self.listeners.deinit(self.a);
+        self.procs.deinit(self.a);
     }
 
     fn mapProcError(err: anyerror) vm.ErrorCode {
@@ -1048,7 +1284,7 @@ fn run(init: std.process.Init) !u8 {
         if (ms > 0 and ms <= @as(u64, @intCast(@divTrunc(max_net_timeout_ns, std.time.ns_per_ms))))
             context.net_timeout_ns = @intCast(ms * std.time.ns_per_ms);
     }
-    defer context.closeNet();
+    defer context.closeHost();
     var stdin_reader = StdinReader{ .io = io };
     const host = vm.Host{
         .context = &context,
@@ -1064,6 +1300,7 @@ fn run(init: std.process.Init) !u8 {
         .random_u64 = HostContext.randomU64,
         .fs = HostContext.fsCall,
         .proc = HostContext.procCall,
+        .proc_stream = HostContext.procStreamCall,
         .net = HostContext.netCall,
         .tool = HostContext.toolEvent,
     };

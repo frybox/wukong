@@ -449,7 +449,7 @@ const Compiler = struct {
         }
         const typ: Text = blk: {
             if (n.atom) |s| {
-                if (integer(s) or data.isFloat(s) or same(s, "bool") or same(s, "IoReadCap") or same(s, "NetConn") or same(s, "NetListener") or same(s, "StringBuilder") or same(s, "Json") or same(s, "unit")) break :blk s;
+                if (integer(s) or data.isFloat(s) or same(s, "bool") or same(s, "IoReadCap") or same(s, "NetConn") or same(s, "NetListener") or same(s, "ProcHandle") or same(s, "StringBuilder") or same(s, "Json") or same(s, "unit")) break :blk s;
                 if (same(s, "Error") or c.error_types.contains(s)) break :blk try c.a.dupe(u8, s);
                 if (c.userType(n.origin, s)) |declared| break :blk switch (declared) {
                     .record => |typ| typ,
@@ -578,6 +578,20 @@ const Compiler = struct {
         fields[1] = .{ .name = "env", .typ = "[]const RString" };
         fields[2] = .{ .name = "stdin", .typ = "RString" };
         return c.records.intern(c.a, fields);
+    }
+
+    fn procSpawnOptionsType(c: *Compiler) !Text {
+        const fields = try c.a.alloc(data.Field, 2);
+        fields[0] = .{ .name = "cwd", .typ = "RString" };
+        fields[1] = .{ .name = "env", .typ = "[]const RString" };
+        return c.records.intern(c.a, fields);
+    }
+
+    fn procStatusType(c: *Compiler) !Text {
+        const fields = try c.a.alloc(data.Field, 2);
+        fields[0] = .{ .name = "code", .typ = "i32" };
+        fields[1] = .{ .name = "signal", .typ = "i32" };
+        return c.resultType(try c.records.intern(c.a, fields), "Error");
     }
 
     fn isErrorType(c: *const Compiler, t: Text) bool {
@@ -1636,6 +1650,36 @@ const Compiler = struct {
                 if (p.len == 4) _ = try c.scopedExpr(&p[3], try c.procOptionsType());
                 return .{ .typ = try c.procOutputType() };
             }
+            if (same(op, "proc_spawn") and p.len == 4) {
+                if (!c.effects.process_exec and !p[1].hole) return c.fail(n, "proc_spawn requires effect process.exec", .{});
+                _ = try c.scopedExpr(&p[1], "RString");
+                _ = try c.scopedExpr(&p[2], "[]const RString");
+                _ = try c.scopedExpr(&p[3], try c.procSpawnOptionsType());
+                return .{ .typ = try c.resultType("ProcHandle", "Error") };
+            }
+            if ((same(op, "proc_read_out") or same(op, "proc_read_err")) and p.len == 3) {
+                if (!c.effects.process_exec and !p[1].hole) return c.fail(n, "{s} requires effect process.exec", .{op});
+                _ = try c.scopedExpr(&p[1], "ProcHandle");
+                _ = try c.scopedExpr(&p[2], "usize");
+                return .{ .typ = try c.resultType("[]const u8", "Error") };
+            }
+            if (same(op, "proc_write_in") and p.len == 3) {
+                if (!c.effects.process_exec and !p[1].hole and !p[2].hole) return c.fail(n, "proc_write_in requires effect process.exec", .{});
+                _ = try c.scopedExpr(&p[1], "ProcHandle");
+                const payload = try c.scopedExpr(&p[2], null);
+                if (!c.assignable(payload.typ, "RString") and !c.assignable(payload.typ, "[]const u8")) return c.fail(p[2], "expected string or byte slice", .{});
+                return .{ .typ = try c.resultType("unit", "Error") };
+            }
+            if (same(op, "proc_wait") and p.len == 2) {
+                if (!c.effects.process_exec and !p[1].hole) return c.fail(n, "proc_wait requires effect process.exec", .{});
+                _ = try c.scopedExpr(&p[1], "ProcHandle");
+                return .{ .typ = try c.procStatusType() };
+            }
+            if ((same(op, "proc_kill") or same(op, "proc_close")) and p.len == 2) {
+                if (!c.effects.process_exec and !p[1].hole) return c.fail(n, "{s} requires effect process.exec", .{op});
+                _ = try c.scopedExpr(&p[1], "ProcHandle");
+                return .{ .typ = try c.resultType("unit", "Error") };
+            }
             if (same(op, "net_connect") and p.len == 3) {
                 if (!c.effects.net_connect and !p[1].hole) return c.fail(n, "net_connect requires effect net.connect", .{});
                 _ = try c.scopedExpr(&p[1], "RString");
@@ -2081,6 +2125,8 @@ test "host operations require their declared effects" {
         "(module m (fn main () i32 (effects file.read file.write) (let a (result string) (fs_read_text \"a\")) (let b (result (slice u8)) (fs_read_bytes \"a\")) (let c (result unit) (fs_write \"a\" \"x\")) (let d (result unit) (fs_append \"a\" \"y\")) (let e (result unit) (fs_remove \"a\")) (let f (result unit) (fs_rename \"a\" \"b\")) (let g (result (slice string)) (fs_list \".\")) (let h (result string) (fs_cwd)) (let i (result bool) (fs_exists \"a\")) (let j (result unit) (fs_mkdir \"d\")) (let k (result (record (is_dir bool) (is_file bool) (size u64))) (fs_stat \"d\")) 0))",
         "(module m (fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run \"/bin/echo\" (array_of string \"x\"))) 0))",
         "(module m (fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run_with \"/bin/cat\" (array_of string) (record_of ((cwd string \"\") (stdin string \"x\") (env (slice string) (array_of string)))))) 0))",
+        "(module m (fn main () i32 (effects process.exec) (let h (result ProcHandle) (proc_spawn \"/bin/echo\" (array_of string) (record_of ((cwd string \"\") (env (slice string) (array_of string)))))) 0))",
+        "(module m (fn main () i32 (effects process.exec) (match (proc_spawn \"/bin/echo\" (array_of string) (record_of ((cwd string \"\") (env (slice string) (array_of string))))) (ok h (block (let a (result (slice u8)) (proc_read_out h (int usize 4))) (let b (result (slice u8)) (proc_read_err h (int usize 4))) (let c (result unit) (proc_write_in h \"x\")) (let d (result (record (code i32) (signal i32))) (proc_wait h)) (let e (result unit) (proc_kill h)) (let f (result unit) (proc_close h)) 0)) (err e 1))))",
         "(module m (fn main () i32 (effects net.connect) (let c (result NetConn) (net_connect \"127.0.0.1\" (int u16 1))) (let d (result (slice string)) (net_dns \"127.0.0.1\")) 0))",
         "(module m (fn main () i32 (effects net.connect) (match (net_connect \"127.0.0.1\" (int u16 1)) (ok c (block (let u (result unit) (net_write c \"x\")) 0)) (err e 1))))",
         "(module m (fn main () i32 (effects net.listen) (match (net_listen \"127.0.0.1\" (int u16 0)) (ok l (block (let a (result NetConn) (net_accept l)) 0)) (err e 1))))",
@@ -2116,6 +2162,10 @@ test "host operations require their declared effects" {
         "(module m (fn main () i32 (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run \"/bin/echo\" (array_of string))) 0))",
         "(module m (fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run \"/bin/echo\" true)) 0))",
         "(module m (fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32) (stderr string) (stdout string))) (proc_run_with \"/bin/echo\" (array_of string) (record_of ((cwd i32 0) (env (slice string) (array_of string)) (stdin string \"\"))))) 0))",
+        "(module m (fn main () i32 (let h (result ProcHandle) (proc_spawn \"/bin/echo\" (array_of string) (record_of ((cwd string \"\") (env (slice string) (array_of string)))))) 0))",
+        "(module m (fn main () i32 (effects process.exec) (let a (result (slice u8)) (proc_read_out \"x\" (int usize 4))) 0))",
+        "(module m (fn main () i32 (effects process.exec) (let a (result unit) (proc_write_in \"x\" \"y\")) 0))",
+        "(module m (fn main () i32 (effects process.exec) (let a (result (record (code i32) (signal i32))) (proc_wait \"x\")) 0))",
         "(module m (fn main () i32 (let c (result NetConn) (net_connect \"127.0.0.1\" (int u16 1))) 0))",
         "(module m (fn main () i32 (let l (result NetListener) (net_listen \"127.0.0.1\" (int u16 0))) 0))",
         "(module m (fn main () i32 (effects net.connect) (let c (result NetConn) (net_connect \"127.0.0.1\" (int u16 70000))) 0))",

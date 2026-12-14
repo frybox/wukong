@@ -536,6 +536,118 @@ cat > proc_sleep.ruyi <<'RUYI'
 RUYI
 status=0; RUYI_PROC_TIMEOUT_MS=100 "$compiler" run proc_sleep.ruyi >/dev/null 2>err || status=$?
 test "$status" -eq 0
+
+cat > proc_stream.ruyi <<'RUYI'
+(module procstream (import std.process) (import std.io)
+  (fn start () i32 (effects process.exec io.write)
+    (match (std.process.spawn "/bin/sh" (array_of string "-c" "printf hello; exit 7") "" (array_of string))
+      (ok h (block
+        (let out StringBuilder (sb_new))
+        (var done bool false)
+        (while (not done)
+          (block
+            (match (std.process.read_stdout h (int usize 64))
+              (ok chunk
+                (if (= (len chunk) (int usize 0))
+                  (set done true)
+                  (for b chunk (sb_append_byte out b))))
+              (err e (set done true)))))
+        (let w (result unit) (std.io.print (sb_build out)))
+        (match (std.process.wait h)
+          (ok st (if (= (field st code) (int i32 7))
+                  (block (let c (result unit) (std.process.close h)) 0)
+                  1))
+          (err e 2))))
+      (err e 3))))
+RUYI
+status=0; "$compiler" run proc_stream.ruyi --audit proc-stream-audit.jsonl >out 2>err || status=$?
+test "$status" -eq 0
+test "$(cat out)" = "hello"
+cat > proc_stream_buffered.ruyi <<'RUYI'
+(module procstreambuffered (import std.process) (import std.io)
+  (fn start () i32 (effects process.exec io.write)
+    (match (std.process.spawn "/bin/echo" (array_of string "after") "" (array_of string))
+      (ok h (block
+        (match (std.process.wait h)
+          (ok st (block
+            (let got StringBuilder (sb_new))
+            (var done bool false)
+            (while (not done)
+              (block
+                (match (std.process.read_stdout h (int usize 64))
+                  (ok chunk
+                    (if (= (len chunk) (int usize 0))
+                      (set done true)
+                      (for b chunk (sb_append_byte got b))))
+                  (err e (set done true)))))
+            (let w (result unit) (std.io.print (sb_build got)))
+            (let c (result unit) (std.process.close h))
+            0))
+          (err e 1))))
+      (err e 2))))
+RUYI
+status=0; "$compiler" run proc_stream_buffered.ruyi >out 2>err || status=$?
+test "$status" -eq 0
+test "$(cat out)" = "after"
+grep -q '"cap":"process.spawn"' proc-stream-audit.jsonl
+grep -q '"cap":"process.wait"' proc-stream-audit.jsonl
+cat > proc_stream_err.ruyi <<'RUYI'
+(module procstreamerr (import std.process) (import std.io)
+  (fn start () i32 (effects process.exec io.write)
+    (match (std.process.spawn "/bin/sh" (array_of string "-c" "printf oops >&2; exit 3") "" (array_of string))
+      (ok h (block
+        (let got StringBuilder (sb_new))
+        (var done bool false)
+        (while (not done)
+          (block
+            (match (std.process.read_stderr h (int usize 64))
+              (ok chunk
+                (if (= (len chunk) (int usize 0))
+                  (set done true)
+                  (for b chunk (sb_append_byte got b))))
+              (err e (set done true)))))
+        (let w (result unit) (std.io.print (sb_build got)))
+        (match (std.process.wait h)
+          (ok st (if (= (field st code) (int i32 3))
+                  (block (let c (result unit) (std.process.close h)) 0)
+                  1))
+          (err e 2))))
+      (err e 3))))
+RUYI
+status=0; "$compiler" run proc_stream_err.ruyi >out 2>err || status=$?
+test "$status" -eq 0
+test "$(cat out)" = "oops"
+cat > proc_stream_cancel.ruyi <<'RUYI'
+(module procstreamkill (import std.process) (import std.text)
+  (fn start () i32 (effects process.exec)
+    (match (std.process.spawn "/bin/cat" (array_of string) "" (array_of string))
+      (ok h (block
+        (let w (result unit) (std.process.write_stdin h "abc"))
+        (let got StringBuilder (sb_new))
+        (var done bool false)
+        (while (not done)
+          (block
+            (match (std.process.read_stdout h (int usize 3))
+              (ok chunk
+                (if (= (len chunk) (int usize 0))
+                  (set done true)
+                  (for b chunk (sb_append_byte got b))))
+              (err e (set done true)))))
+        (let text string (sb_build got))
+        (let k (result unit) (std.process.kill h))
+        (if (std.text.equals text "abc")
+          (match (std.process.wait h)
+            (ok st (if (= (field st signal) (int i32 15))
+                    (block (let c (result unit) (std.process.close h)) 0)
+                    1))
+            (err e 2))
+          (block (let c (result unit) (std.process.close h)) 2))))
+      (err e 3))))
+RUYI
+status=0; "$compiler" run proc_stream_cancel.ruyi --audit proc-cancel-audit.jsonl >/dev/null 2>err || status=$?
+test "$status" -eq 0
+grep -q '"cap":"process.write"' proc-cancel-audit.jsonl
+grep -q '"cap":"process.kill"' proc-cancel-audit.jsonl
 status=0; "$compiler" run proc_out.ruyi --audit proc-audit.jsonl >/dev/null 2>err || status=$?
 test "$status" -eq 0
 grep -q '"cap":"process.exec"' proc-audit.jsonl

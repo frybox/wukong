@@ -719,7 +719,7 @@ pub const Verify = struct {
     }
 
     fn addTypeCompletions(v: *const Verify, a: Allocator, items: *std.ArrayList(Completion), prefix: Text) !void {
-        for ([_][]const u8{ "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "float", "string", "unit", "IoReadCap", "NetConn", "NetListener", "StringBuilder", "Json", "Error", "result", "slice", "array", "vec", "record", "fn" }) |text| {
+        for ([_][]const u8{ "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "f32", "f64", "float", "string", "unit", "IoReadCap", "NetConn", "NetListener", "ProcHandle", "StringBuilder", "Json", "Error", "result", "slice", "array", "vec", "record", "fn" }) |text| {
             try add(a, items, text, .type_name, "", prefix);
         }
         for (v.snapshot.errors) |error_type| {

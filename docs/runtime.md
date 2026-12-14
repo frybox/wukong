@@ -47,11 +47,13 @@ VM 的读取通道入口是 `vm.runWithReadGrant`。宿主提供上下文指针�
 
 ## 宿主接口
 
-标准输出、标准错误、环境变量、命令行参数、标准输入和文件系统通过 `vm.Host` 暴露给程序。宿主提供上下文指针和写标准输出、写标准错误、读取环境变量三个回调，另有只读参数列表、可选的 `ReadGrant`、单调时钟、墙钟、不写审计的 `now_ns`、加密随机源回调，以及统一的文件系统回调 `fs`、进程回调 `proc`、网络回调 `net` 和工具回调 `tool`。VM 把回调结果复制成内部值，因此宿主可以在调用返回后释放或复用缓冲区。没有宿主时，`write_out`、`write_err`、`host_args`、`host_env`、全部 `fs_*`、进程和网络操作返回 `Denied`；写失败返回 `Io`。`ruyi run` 把标准输入接到 `Host.read`，`std.io.stdin` 返回能力值，`read_byte` 再通过该授权逐字节读取；读取标准输入的函数声明 `io.read`，读取文件路径的函数声明 `file.read`，EOF 映射为 `EndOfInput`。时钟回调使用 `std.Io.Clock.awake` 和 `std.Io.Clock.real`，随机回调使用 `std.Io.randomSecure`；宿主拒绝或系统调用失败时返回 `Denied`。
+标准输出、标准错误、环境变量、命令行参数、标准输入和文件系统通过 `vm.Host` 暴露给程序。宿主提供上下文指针和写标准输出、写标准错误、读取环境变量三个回调，另有只读参数列表、可选的 `ReadGrant`、单调时钟、墙钟、不写审计的 `now_ns`、加密随机源回调，以及统一的文件系统回调 `fs`、进程回调 `proc`、流式进程回调 `proc_stream`、网络回调 `net` 和工具回调 `tool`。VM 把回调结果复制成内部值，因此宿主可以在调用返回后释放或复用缓冲区。没有宿主时，`write_out`、`write_err`、`host_args`、`host_env`、全部 `fs_*`、进程和网络操作返回 `Denied`；写失败返回 `Io`。`ruyi run` 把标准输入接到 `Host.read`，`std.io.stdin` 返回能力值，`read_byte` 再通过该授权逐字节读取；读取标准输入的函数声明 `io.read`，读取文件路径的函数声明 `file.read`，EOF 映射为 `EndOfInput`。时钟回调使用 `std.Io.Clock.awake` 和 `std.Io.Clock.real`，随机回调使用 `std.Io.randomSecure`；宿主拒绝或系统调用失败时返回 `Denied`。
 
 文件系统回调接收操作码、一个或两个路径参数，返回字节、目录项列表、布尔值、文件状态（大小与文件类型）、unit 或错误码。`std.fs.mkdir` 通过父目录 fd 创建单个目录；`std.fs.stat` 先用 `openat2(O_PATH)` 打开目标，再对 fd 执行 `fstat`，不在打开前单独解析路径。VM 不持有 fd，也不自行解析路径。`ruyi run --root DIR` 在启动时把 `DIR` 解析为真实路径并打开为根目录；所有相对路径先经过词法检查，再解析真实路径并确认仍在根目录内。默认根是进程当前目录。`std.fs.cwd` 返回该根的真实路径，而非进程原始工作目录。
 
 进程回调接收程序、参数数组、可选的相对 cwd、标准输入字节和可选的环境项列表。VM 不持有原始进程句柄，也不拼接 shell 字符串。宿主用 `std.process.spawn` 直接执行程序，stdout 和 stderr 通过管道同时收集，退出状态、信号和两路输出组成记录返回。cwd 先经过与文件系统相同的沙箱解析；环境项必须是 `NAME=VALUE`，且完整替换子进程环境。第一版采用阻塞宿主调用加超时：默认 30 秒，`RUYI_PROC_TIMEOUT_MS` 可调整，超时后终止子进程并返回 `Io`。
+
+流式进程回调使用宿主分配的整数句柄管理子进程，VM 只保存句柄，不接触文件描述符。`proc_spawn` 用 `std.process.spawn` 建立 stdin、stdout、stderr 三条管道；`proc_read_out`/`proc_read_err` 通过 `std.Io.operateTimeout` 读取，当前 100 毫秒窗口内没有数据时返回空切片，管道关闭返回 `EndOfInput`；`proc_write_in` 写入 stdin；`proc_wait` 用非阻塞 `waitpid` 轮询退出状态，超过进程超时返回 `Io` 且句柄保留；`proc_kill` 发送 SIGTERM 并回收，`proc_close` 释放句柄并在必要时先终止。句柄上限 64 个，宿主退出时统一终止并回收。
 
 网络回调使用宿主分配的整数句柄管理 TCP 连接和监听器，VM 只保存句柄，不接触文件描述符。`std.net.connect` 通过 `std.Io.net.IpAddress.resolve` 解析主机名并建立流；`listen` 绑定地址；`accept` 阻塞等待一个连接。读取和写入通过 `std.Io.operateTimeout` 应用超时；连接建立没有单独的超时，由操作系统决定。单次和累计配额由宿主检查。句柄在 `net_close` 或进程结束时关闭。TLS 不在本版本内。
 
@@ -97,6 +99,7 @@ Effect 表记录编译期检查的结果，本身不是证明。被篡改的 `.r
 | `ReadGrant.read` | `ReadResult` | 当前不逐字节记录 | 无 |
 | `fs` | `FsResult` | `fs.read`、`fs.write`、`fs.append`、`fs.remove`、`fs.rename`、`fs.list`、`fs.cwd`、`fs.exists` | 单文件读写 8 MiB，目录 4096 项 |
 | `proc` | `ProcResult` | `process.exec` | 30 秒，64 个参数、总长 64 KiB，stdin 和每路输出各 1 MiB |
+| `proc_stream` | `ProcStreamResult` | `process.spawn`、`process.read`、`process.write`、`process.wait`、`process.kill`、`process.close` | 64 个句柄，单次读写 1 MiB，读取窗口 100 ms，等待超时 30 秒 |
 | `net` | `NetResult` | `net.connect`、`net.dns`、`net.read`、`net.write`、`net.close`、`net.listen`、`net.accept` | 256 个句柄，单次 1 MiB，累计读写各 64 MiB |
 | `tool` | `ToolDecision` | `tool.call` 的 begin 和 end | 每次运行 1000 次调用 |
 | `clock_mono_ns`、`clock_wall_ns` | `?u64`，null 映射为 `Denied` | `clock.mono`、`clock.wall` | 无 |
@@ -134,9 +137,9 @@ Effect 表记录编译期检查的结果，本身不是证明。被篡改的 `.r
 
 `ruyi run --audit FILE` 把每次宿主调用写成一行 JSON：`cap`、参数长度 `arg_bytes`、参数 Wyhash `arg_hash`、`ok` 和耗时 `ns`。日志不保存参数原文。审计写失败不会改变程序结果，只在结束时向标准错误报告。
 
-宿主对单次写设置 1 MiB 上限、对进程总写设置 16 MiB 上限，环境变量名上限 4 KiB、值上限 64 KiB，单文件读取和单次写入上限 8 MiB，单目录遍历上限 4096 项，进程参数最多 64 个且总长 64 KiB，标准输入和每路进程输出上限 1 MiB，进程环境最多 64 项且总长 64 KiB，网络句柄最多 256 个，单次读写 1 MiB，累计读写各 64 MiB。超限的写返回 `Io`，超限或超长的环境变量读取返回 `Denied`，超限的文件和目录返回 `Invalid`。
+宿主对单次写设置 1 MiB 上限、对进程总写设置 16 MiB 上限，环境变量名上限 4 KiB、值上限 64 KiB，单文件读取和单次写入上限 8 MiB，单目录遍历上限 4096 项，进程参数最多 64 个且总长 64 KiB，标准输入和每路进程输出上限 1 MiB，进程环境最多 64 项且总长 64 KiB，流式进程句柄最多 64 个，网络句柄最多 256 个，单次读写 1 MiB，累计读写各 64 MiB。超限的写返回 `Io`，超限或超长的环境变量读取返回 `Denied`，超限的文件和目录返回 `Invalid`。
 
-文件系统调用也写审计事件：`fs.read`、`fs.write`、`fs.append`、`fs.remove`、`fs.rename`、`fs.list`、`fs.cwd`、`fs.exists`。进程调用写 `process.exec`，摘要使用程序名；网络调用写 `net.connect`、`net.dns`、`net.read`、`net.write`、`net.close`、`net.listen` 和 `net.accept`。工具调用为每次尝试写一对 `tool.call` 事件，字段包括 `tool`、`phase`（`begin` 或 `end`）、`arg_bytes`、`arg_hash`、`ok` 和 `ns`；未知工具、拒绝和配额耗尽也写 begin，已执行的调用再写 end。事件只记录参数的长度和哈希。
+文件系统调用也写审计事件：`fs.read`、`fs.write`、`fs.append`、`fs.remove`、`fs.rename`、`fs.list`、`fs.cwd`、`fs.exists`。进程调用写 `process.exec`，摘要使用程序名；流式进程写 `process.spawn`、`process.read`、`process.write`、`process.wait`、`process.kill`、`process.close`；网络调用写 `net.connect`、`net.dns`、`net.read`、`net.write`、`net.close`、`net.listen` 和 `net.accept`。工具调用为每次尝试写一对 `tool.call` 事件，字段包括 `tool`、`phase`（`begin` 或 `end`）、`arg_bytes`、`arg_hash`、`ok` 和 `ns`；未知工具、拒绝和配额耗尽也写 begin，已执行的调用再写 end。事件只记录参数的长度和哈希。
 
 `ruyi replay AUDIT_FILE` 读取同一 JSONL 流，输出事件总数、按能力名计数，以及每个工具的 begin/end/denied/failed 计数。它不重新执行程序，也不恢复参数原文。
 
