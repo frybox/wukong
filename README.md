@@ -41,7 +41,7 @@ ruyi compile /tmp/hello.ruyi -o /tmp/hello.rbc
 
 ## 本地推理引擎与模型选型
 
-`wukong` 命令负责探测本机硬件并规划 `houtou` 推理引擎与模型。设计见[硬件探测与 houtou 选型](docs/hardware-selection.md)。
+`wukong` 命令负责探测本机硬件并规划 `houtou` 调推一体引擎（推理与 LoRA 微调）与模型。设计见[硬件探测与 houtou 选型](docs/hardware-selection.md)。
 
 ```sh
 zig build

@@ -1,16 +1,17 @@
 # 悟空硬件探测与 houtou 选型
 
-本文定义悟空根据本机软硬件配置选择 `houtou` 推理引擎、推荐模型以及从固定站点路径下载的设计。选型逻辑由数据驱动：女娲目录提供 `houtou` 构建与支持模型，本机探测结果提供资源约束，站点测速结果决定下载来源。
+本文定义悟空根据本机软硬件配置选择 `houtou` 调推一体引擎（本地推理与 LoRA 微调）、推荐模型以及从固定站点路径下载的设计。选型逻辑由数据驱动：女娲目录提供 `houtou` 构建与支持模型（含调推能力与调推元数据），本机探测结果提供资源约束，站点测速结果决定下载来源。本地推理/调推的实现约束见 houtou 仓库的 `docs/product-direction.md`、`docs/requirements.md` 与 `docs/tuning-design.md`。
 
 ## 总体流程
 
 1. 探测本机硬件，生成 `HardwareFingerprint`。
-2. 从女娲（`nuwa.ruyiai.dev`）获取 `houtou` 版本目录，选出匹配本机的构建。
+2. 从女娲（`nuwa.ruyiai.dev`）获取 `houtou` 版本目录，选出匹配本机的构建；若需要本地调推，优先选择声明了 `capabilities.tuning.supported=true` 的构建。
 3. 对 `hf`、`hf-mirror`、`ms` 三个站点测速，选出最合适的站点。
-4. 从所选 `houtou` 构建对应的明确支持模型清单中筛选模型；该清单由 `houtou` 项目声明，随女娲目录提供。
-5. 按本机显存、内存和硬盘空间估算每个模型的占用与适配等级，默认推荐最适合本机的一款。
+4. 从所选 `houtou` 构建对应的明确支持模型清单中筛选模型；该清单由 `houtou` 项目声明，随女娲目录提供。调推模式下同时检查模型条目的 `tuning` 元数据。
+5. 按本机显存、内存和硬盘空间估算每个模型的运行占用与适配等级；调推模式下另外读取训练显存要求和主机卸载要求，并显示可调推/仅推理/不适合的结论。默认推荐最适合本机的一款。
 6. 用户确认模型，或选择本机已经下载的模型。
 7. 根据所选站点，使用模型中记录的固定路径，直接从该站点下载。
+8. 运行时由悟空托管 `houtou` 进程；空闲时段按调推能力与资源预算触发训练/评测，并按 adapter 清单原子切换或回滚。
 
 三个站点都对应同一套明确的模型路径，模型条目为每个站点记录固定路径，下载时直接使用：
 
@@ -91,10 +92,18 @@ cpu_features
 capabilities: {
   quant_types, model_architectures,
   max_context, partial_offload,
-  tensor_split, tool_calling
+  tensor_split, tool_calling,
+  tuning?: {
+    supported, methods, adapter_formats, adapter_dtypes,
+    base_quant_types, host_offload,
+    gradient_checkpointing, chunked_cross_entropy,
+    gradient_accumulation, lora_dropout, max_seq_len
+  }
 }
 size_bytes, sha256, url, mirrors
 ```
+
+`capabilities.tuning` 为可选扩展：缺失或 `supported=false` 的构建只作纯推理构建；调推模式下悟空优先选择声明了调推能力的构建。字段的权威定义由 houtou 的能力清单纯声明，女娲目录只做发布与传递。
 
 选型优先级：
 
@@ -112,9 +121,9 @@ CPU 构建按指令集匹配：
 - arm64：`dotprod/i8mm/sve` > 基础 NEON
 - riscv64：`rvv` > 标量版
 
-硬性条件包括操作系统、架构、系统版本、驱动和运行时版本、计算能力或 gfx 架构、CPU 特性和 ABI。满足硬性条件后，比较主 GPU 后端优先级、能力匹配程度和 `houtou` 版本。
+硬性条件包括操作系统、架构、系统版本、驱动和运行时版本、计算能力或 gfx 架构、CPU 特性和 ABI。满足硬性条件后，比较主 GPU 后端优先级、能力匹配程度、调推能力（调推模式下）和 `houtou` 版本。没有匹配的调推构建时明确提示，并回退到纯推理构建（若可用）。
 
-多 GPU 机器先为每个 GPU 与构建的配对打分，选出最佳主 GPU。构建声明支持 `tensor_split` 时，可以进一步评估多卡合并显存。没有可用 GPU 构建时回退到匹配的 CPU 构建，并明确提示。
+多 GPU 机器先为每个 GPU 与构建的配对打分，选出最佳主 GPU。构建声明支持 `tensor_split` 时，可以进一步评估多卡合并显存；对于专家权重需要主机卸载或跨卡切分的大模型（如 Qwen3.8-Flash-Next 在 24 GB 卡上），选型结果必须标注“需要主机卸载/训练受限”，不能按全显存驻留估算。
 
 ## 三个站点测速与固定路径
 
@@ -134,8 +143,39 @@ quant, format, model_arch, context_max,
 kv_bytes_per_token, tool_calling, multimodal,
 quality: { agentic, coding, general },
 min_houtou_version,
+tuning?: {
+  supported, methods, adapter_format,
+  default_rank, max_rank, default_alpha, default_dropout, targets,
+  train_min_vram_bytes, train_recommended_vram_bytes,
+  host_offload_required, notes
+},
 paths: { hf, hf-mirror, ms }
 ```
+
+`tuning` 字段缺失时按仅推理处理；`methods` 首期支持 `lora`，`adapter_format` 首期为 `gguf`。`targets` 使用 houtou 定义的逻辑模块名（如 `attn_q`、`attn_k`、`attn_v`、`attn_output`、`ffn_gate`、`ffn_up`、`ffn_down`；`qwen4exp` 采用 SelfForge 风格共享主干集合，含 GDN 投影、HC/残差混合与共享专家模块）。已确认默认值：`qwen35` 为 rank 8 / alpha 16 / dropout 0；`qwen4exp` 为 rank 64 / alpha 128 / dropout 0.05（冻结全部路由专家、Router、PLE 表等）。训练显存字段由 houtou 实测基准填写；未实测的模型不得用占位值宣称支持本机训练。
+
+## 调推能力选择与悟空 / houtou 协作
+
+### 调推选型规则（已确认，实现待开发）
+
+1. **构建选择**：基础硬性条件通过后，调推模式要求 `build.capabilities.tuning.supported == true`；多个候选仍按 GPU 后端优先级、能力匹配度和版本排序。没有调推构建时回退到纯推理构建并提示。
+2. **模型选择**：调推模式要求模型 `tuning.supported == true`，且 `build.capabilities.tuning.base_quant_types` 与模型 `quant`、`build.capabilities.model_architectures` 与模型 `model_arch` 兼容。按 `train_min_vram_bytes` / `train_recommended_vram_bytes` 与设备可用显存、主机内存估算比较：
+   - 显存/内存满足推荐值：可本地全流程调推；
+   - 仅满足最小值或需要 `host_offload_required=true`：标记为受限调推（训练更慢，建议只在空闲窗口或降低目标层/序列长度）；
+   - 都不满足：标记为仅推理，不把该模型放入本地训练候选。
+3. **不虚报**：默认推荐仍以推理适配等级和质量分为主；调推候选额外展示“调推：全量/受限/不支持”和原因。24 GB 卡上的 Qwen3.8-Flash-Next 等大模型必须按 houtou 资源评估显示主机卸载限制，不能显示为全显存可训练。
+
+### 运行时协作流程（已确认，实现待开发）
+
+1. **托管**：悟空按女娲目录拉取 `houtou` 构建与模型后，启动并监督 `houtou` 进程；进程版本/模型/adapter 信息写入悟空审计与回放记录。
+2. **能力核对**：悟空可运行 `houtou caps --json`，核对实际二进制的模型架构、量化、后端与调推能力是否与女娲目录一致，不一致时拒绝启用本地调推。
+3. **反馈采集与 Golden Set**：悟空/如意执行任务后，把 `verify`/`compile`/`run`/测试结果按共享事件合同（见 houtou `docs/tuning-design.md` §2.3）写入 `$WUKONG_HOME/tuning/events/`，`trace_id` 与推理请求关联。**RuyiBench / Golden Set 由悟空/如意侧提供并维护**（默认位于 `$WUKONG_HOME/tuning/golden/`，也可由命令行传入路径），houtou 只读消费并执行评测；houtou 仅保留通用内核/数值测试与最小冒烟回归。
+4. **共享状态与隐私默认值**：`WUKONG_HOME` 可由环境变量覆盖；Linux 默认 `${XDG_STATE_HOME:-$HOME/.local/state}/wukong`，macOS `$HOME/Library/Application Support/wukong`，Windows `%LOCALAPPDATA%\wukong`。默认目录 0700、文件 0600；`events/` 由悟空写、`adapters/active.json` 由悟空原子更新、`golden/` 由悟空提供；`datasets/`、`runs/`、`adapters/<id>/` 由 houtou 写。默认采集模式 `verified`（仅验证通过轨迹保留完整训练文本，其余只留哈希/元数据）；事件保留 30 天或 2 GiB，其余清理规则详见 houtou 设计文档 §2.3。
+5. **触发与训练**：悟空主导调度。空闲/样本量满足条件时，悟空调用 `houtou tune`（独立模式下 houtou 本地调度仅用于开发/CI/离线验证）读取数据集，输出候选 adapter 与训练清单；训练前释放或隔离推理显存，失败不改变活动版本。`qwen4exp` 采用 SelfForge 风格 Targeted MoE LoRA（冻结全部路由专家与 Router、只训共享主干模块），先 SFT、后 DPO 两阶段（DPO 排在独立里程碑）。
+6. **评测与门禁**：悟空调用 `houtou eval` 对候选与活动 adapter 在 Golden Set 上对比，门禁检查目标任务提升、通用回归、格式/重复/空输出等；不通过则丢弃候选并保留旧版本。
+7. **切换与回滚**：悟空主导判定并通过原子替换 `$WUKONG_HOME/tuning/adapters/active.json` 切换活动 adapter，新请求使用新版本；houtou 校验候选清单并按指针加载。悟空保留版本清单，可在异常时立即切回旧版本。基座 GGUF 始终只读。
+
+共享对象（事件 schema、数据集 manifest、adapter manifest、能力清单）带版本号，权威字段定义在 houtou 仓库的 `docs/tuning-design.md`；悟空侧实现解析、校验和编排时以其为准。adapter 采用 GGUF adapter 约定（`general.type=adapter`、`adapter.type=lora`、`adapter.lora.alpha`、`<tensor>.lora_a/.lora_b` 及 houtou 扩展元数据）。
 
 ## 显存、内存和硬盘估算
 
@@ -151,6 +191,16 @@ M_total  = W_mem + KV + Compute + Fixed
 ```
 
 默认上下文取 `min(模型最大上下文, 用户或智能体默认值)`，上下文变化后重新计算 `KV` 和适配等级。
+
+调推模式额外估算（使用模型 `tuning` 字段；具体算法由 houtou 基准校准）：
+
+```text
+W_base_mem = 基座在显存/主机侧的驻留量（含需主机卸载的专家可扩展字段）
+Train_mem  = max(train_min_vram_bytes, W_base_mem 对应的训练占用)
+适配条件   = 设备可用显存 V ≥ Train_mem 或（host_offload_required 且 V + R 满足训练预算）
+```
+
+模型条目中的训练显存值按固定基准配置测量（默认 rank=8、序列长度、梯度检查点、分块交叉熵配置记录在 `tuning.notes` 或 houtou 基准文档中）；悟空只做预算过滤和展示，不在本地重新推算未经校准的数字。
 
 可用预算：
 
@@ -174,6 +224,7 @@ M_total  = W_mem + KV + Compute + Fixed
 排序依据：
 
 - **适配等级**：全 GPU 优先于部分卸载，优先于仅 CPU。
+- **调推适配**（仅调推模式）：全流程调推优先于受限调推；不支持的模型不进入调推推荐。
 - **质量分**：按任务类型取 `agentic`、`coding` 或 `general`，缺失时取已有分数的平均值。
 - **工具调用能力**：智能体场景默认要求 `tool_calling`。
 - **占用**：同等级、同质量时优先体积更小、速度更高的模型。
@@ -227,7 +278,20 @@ ProbeProvider → 返回 GenericGpu（厂商 ID、型号、显存、驱动、运
           "max_context": 131072,
           "partial_offload": true,
           "tensor_split": false,
-          "tool_calling": true
+          "tool_calling": true,
+          "tuning": {
+            "supported": true,
+            "methods": ["lora"],
+            "adapter_formats": ["gguf"],
+            "adapter_dtypes": ["f16", "bf16"],
+            "base_quant_types": ["Q4_K_M", "Q5_K_M", "Q8_0"],
+            "host_offload": true,
+            "gradient_checkpointing": true,
+            "chunked_cross_entropy": true,
+            "gradient_accumulation": true,
+            "lora_dropout": true,
+            "max_seq_len": 4096
+          }
         },
         "size_bytes": 104857600,
         "sha256": "...",
@@ -251,6 +315,20 @@ ProbeProvider → 返回 GenericGpu（厂商 ID、型号、显存、驱动、运
       "multimodal": false,
       "quality": { "agentic": 70, "coding": 72, "general": 75 },
       "min_houtou_version": "0.1.0",
+      "tuning": {
+        "supported": true,
+        "methods": ["lora"],
+        "adapter_format": "gguf",
+        "default_rank": 8,
+        "max_rank": 16,
+        "default_alpha": 16,
+        "default_dropout": 0.0,
+        "targets": ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"],
+        "train_min_vram_bytes": 6291456000,
+        "train_recommended_vram_bytes": 8589934592,
+        "host_offload_required": false,
+        "notes": "示例数值；发布时由 houtou 实测基准填入"
+      },
       "paths": {
         "hf": "models/qwen3/8b/qwen3-8b-q4_k_m.gguf",
         "hf-mirror": "models/qwen3/8b/qwen3-8b-q4_k_m.gguf",
@@ -284,6 +362,8 @@ wukong plan --catalog FILE [--json] [--context N] [--concurrency N]
 
 `detect` 输出本机硬件指纹。`plan` 读取女娲目录文件，选择匹配本机的 `houtou` 构建，估算模型显存/内存/磁盘占用并给出推荐。指定 `--site` 时按该站点的固定路径生成下载 URL；`--local-model` 支持模型文件或目录，命中后直接使用本机路径并跳过磁盘空间检查。`--site` 目前作为手动选择结果传入，HTTP 测速完成后由探测流程自动填充。
 
+调推选型的命令行扩展（已确认设计，待实现）：`wukong plan --tuning` 在构建/模型筛选与推荐中启用调推能力与训练显存条件，并在输出中标明“全流程调推 / 受限调推 / 仅推理”及原因。当前实现尚未解析 `capabilities.tuning` 与模型 `tuning` 字段；在这些字段缺失时保持现有推理选型行为。
+
 ## 当前实现状态
 
 当前已实现：
@@ -300,6 +380,8 @@ wukong plan --catalog FILE [--json] [--context N] [--concurrency N]
 
 后续阶段：
 
+- 调推能力字段：`capabilities.tuning` 与模型 `tuning` 的解析、校验、选型、`--tuning` 输出与测试。
+- `houtou caps --json` 实机核对；悟空与 houtou 的调推任务编排、共享事件/Adapter 清单读取、门禁与原子切换集成。
 - 女娲目录 HTTP 获取与校验签名。
 - 三站点 HTTP 测速探测与缓存。
 - 断点续传下载、校验和验证与原子落盘。
