@@ -39,6 +39,18 @@ ruyi compile /tmp/hello.ruyi -o /tmp/hello.rbc
 
 `compile` 默认将产物写在源码旁，例如 `app.ruyi` 生成 `app.rbc`；产物包含已解析的包依赖。`run` 默认调用 `start`，以返回值的低 8 位作为 Linux 进程退出状态；`--entry` 可以选择其他入口。入口的唯一参数声明为 `(slice string)` 时直接接收命令行参数列表，否则用 `std.env.args` 读取，两者首个元素都是脚本或字节码路径。`std.io.print`、`std.io.eprint`、`std.env.get` 分别写标准输出、标准错误和读取环境变量，声明对应 Effect 后使用。`std.fs` 提供读取、写入、追加、删除、重命名、目录遍历、目录创建、状态查询、路径检查和沙箱根查询；`--root DIR` 把文件操作限制在指定目录内。标准输入由 `std.io.stdin` 返回能力值，`std.io.read` 逐字节读取，两者需要 `io.read`；按路径读取文件需要 `file.read`。`std.process` 以参数数组直接执行程序并收集退出码、信号、标准输出和标准错误，可用 `run_with` 设置沙箱内工作目录、标准输入和替换环境；`spawn` 启动带管道的子进程，`read_stdout`/`read_stderr`/`write_stdin` 流式读写，`wait` 取退出状态，`kill` 与 `close` 负责取消和释放；`std.net` 提供 TCP 连接、监听、DNS、读写和关闭；`std.clock` 和 `std.random` 提供时钟与加密随机数，并有毫秒、秒和上界随机数辅助函数；`std.json` 提供解析、序列化、结构读取和类型化取值，`std.collections` 提供字符串切片查询；`--audit FILE` 输出逐次宿主调用的 JSON 审计记录，`ruyi replay` 可汇总这些事件。根模块用 `(tool FN "描述")` 把只接收一个记录参数的顶层函数声明为工具；编译器生成 JSON Schema 清单，`ruyi tools` 打印清单，`(tool_list)`/`(tool_call name args)` 和 `std.tool` 在程序内分发。宿主用 `--allow-tool NAME` 按名单授权，`--steps`、`--tool-calls` 和 `--deadline-ms` 限制执行资源，每次尝试写 `tool.call` 审计事件。数据层内置动态数组 `(vec T)`、`StringBuilder`、`format`、`text_join` 和 `Json`，支持 JSON 解析、序列化、类型读取、构造与 schema 校验；`std.text` 提供格式化、连接、标量转字符串、字节比较、前后缀、查找、裁剪、重复、按字节截取、拆分、替换和 ASCII 大小写转换；`and`/`or` 短路求值，`not` 取反；`&`、`|`、`^`、`<<`、`>>` 提供同宽整数位运算；`to_hex`/`from_hex` 提供十六进制编解码。`examples/agents/task_runner.ruyi` 演示不经过 shell 的端到端工具编排：读取任务 JSON，按步骤调用文件、进程工具，并把结果写成 JSONL；`tests/agent.sh` 覆盖授权、拒绝和审计。性能基准程序在 `bench/`，记录方式见[基准文档](docs/benchmarks.md)。语言层支持 `(type N (record ...))` 记录别名和 `(type N (enum ...))` 名义枚举，`match` 统一消除 Result、bool 和用户枚举，严格检查要求臂齐全。
 
+## 本地推理引擎与模型选型
+
+`wukong` 命令负责探测本机硬件并规划 `houtou` 推理引擎与模型。设计见[硬件探测与 houtou 选型](docs/hardware-selection.md)。
+
+```sh
+zig build
+wukong detect --json
+wukong plan --catalog catalog.json --site hf --disk-free 107374182400
+```
+
+当前实现离线探测、目录解析、引擎构建匹配、模型资源估算与推荐、固定路径 URL 生成以及本机已有模型匹配；女娲目录下载与站点测速在后续阶段接入。
+
 ## 开发资料
 
 - 用 `zig build` 构建工具，用 `zig build test` 运行仓库测试。
