@@ -184,6 +184,10 @@ def main():
         extend = compare_chat(on_port, off_port, {'model': 'qwen', 'temperature': 0,
                                                   'messages': list(with_assistant), 'max_completion_tokens': 16}, 'history2-extend')
         assert extend['usage']['prompt_tokens'] > first['usage']['prompt_tokens']
+        # 同一命中场景重复一次，覆盖上一轮 decode 残留控制块/终态保存后的第二次复用。
+        repeat_extend = compare_chat(on_port, off_port, {'model': 'qwen', 'temperature': 0,
+                                                         'messages': list(with_assistant), 'max_completion_tokens': 8}, 'history2-extend-repeat')
+        assert repeat_extend['usage']['prompt_tokens'] == extend['usage']['prompt_tokens']
         history.append({'role': 'assistant', 'content': msg['content']})
         history.append({'role': 'user', 'content': '我叫什么名字？请简短回答。'})
         second = compare_chat(on_port, off_port, {'model': 'qwen', 'temperature': 0,
@@ -272,6 +276,9 @@ def main():
             assert len(hits) >= 1, ('未观察到前缀命中', log_text[-2000:])
         # 多轮历史追加与图片后的文本请求也必须触发严格前缀复用。
         assert any('PREFIX hit=35 ' in line for line in hits), ('未观察到多轮历史前缀命中', log_text[-4000:])
+        # 同一 prompt 再次请求时旧终态比 prompt 长，按 MVP 规则从零重算并覆盖终态。
+        assert any('PREFIX hit=0 saved=52 prompt=45' in line for line in log_text.splitlines()), (
+            '重复命中场景未观察到命中后再次从零重算', log_text[-4000:])
         print(f'前缀复用开关两种构建的 HTTP 对拍一致，观察到 {len(hits)} 次命中；覆盖冷启动、重复、扩展、分叉、'
               '短提示、多轮、随机采样、停止/截断/流式、Responses/Anthropic 协议' +
               ('和图片路径。' if Image is not None and args.mmproj and Path(args.mmproj).exists() else '。'))
