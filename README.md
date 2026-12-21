@@ -52,7 +52,7 @@ zig build --cache-dir /mnt/tmp/wukong-cache
 | --- | --- |
 | `src/main.zig`、`src/cli/` | 命令分派、推理参数、GGUF 查看与聊天模板诊断、`caps`、`adapter` |
 | `src/engine.zig`、`src/root.zig` | 引擎加载与库模块公共接口 |
-| `src/engine/` | 硬件探测与 `wukong` 构建/模型选型（`detect`/`plan`） |
+| `src/selection/` | 硬件探测与 `wukong` 构建/模型选型（`detect`/`plan`） |
 | `src/engines/`、`src/backend.zig`、`src/backends/` | 各模型架构的前向与生成；执行接口与 CPU/CUDA 实现及 kernel |
 | `src/gguf.zig`、`src/tokenizer/`、`src/chat/`、`src/vision/` | GGUF 解析、分词、对话模板与输出解析、图像解码与视觉编码 |
 | `src/server/`、`src/tui/` | HTTP 服务与各 API 协议适配；交互式终端界面 |
@@ -65,4 +65,4 @@ zig build --cache-dir /mnt/tmp/wukong-cache
 - 内核开发规则、调试开关、性能分析与踩坑记录见[引擎开发总体要求](AGENTS-engine.md)。
 - 对话接口与模板渲染见[对话 API](docs/chat-api.md)；模型规范见 `docs/qwen35-spec.md`、`docs/qwen35-gdn.md`、`docs/quant-correctness.md`；性能分析见 `docs/perf-analysis.md`、`docs/cuda-bench*.md`。
 - 调推一体：[需求](docs/requirements.md)、[设计](docs/tuning-design.md)、[工作计划](docs/tuning-plan.md)。
-- 项目许可：代码仓库暂未声明许可证文件（`ruyilang` 项目使用 MIT 许可证，见其仓库 `LICENSE`）。
+- 项目许可：采用 [MIT 许可证](LICENSE)。

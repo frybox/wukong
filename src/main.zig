@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 
 const wk = @import("engine");
-const selectionMain = @import("engine/main.zig");
+const selectionMain = @import("selection/main.zig");
 const inspect = @import("cli/inspect.zig");
 const inference_args = @import("cli/inference_args.zig");
 const caps = @import("cli/caps.zig");

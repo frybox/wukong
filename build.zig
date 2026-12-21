@@ -776,7 +776,7 @@ pub fn build(b: *std.Build) void {
     // 硬件探测与选型模块的单元测试（不依赖引擎内核）。
     const selection_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/engine/main.zig"),
+            .root_source_file = b.path("src/selection/main.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
