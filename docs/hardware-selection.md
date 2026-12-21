@@ -1,6 +1,6 @@
 # 硬件探测与 wukong 选型
 
-本文定义 `wukong` 根据本机软硬件配置选择 `wukong` 构建变体、推荐模型以及从固定站点路径下载的设计。选型逻辑由数据驱动：女娲目录提供 `wukong` 构建与支持模型（含调推能力与调推元数据），本机探测结果提供资源约束，站点测速结果决定下载来源。本地推理/调推的实现约束见 `docs/product-direction.md`、`docs/requirements.md` 与 `docs/tuning-design.md`。
+本文定义 `wukong` 根据本机软硬件配置选择 `wukong` 构建变体、推荐模型以及从固定站点路径下载的设计。选型逻辑由数据驱动：女娲目录提供 `wukong` 构建与支持模型（含调推能力与调推元数据），本机探测结果提供资源约束，站点测速结果决定下载来源。本地推理/调推的实现约束见 `docs/product-goals.md`、`docs/requirements.md` 与 `docs/tuning-design.md`。
 
 ## 总体流程
 

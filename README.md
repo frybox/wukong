@@ -1,6 +1,6 @@
 # 悟空（wukong）· 本地调推一体引擎
 
-`wukong` 是运行在用户本机的**调推一体**引擎：用单个可执行文件完成 GGUF 模型的本地推理与 LoRA 微调，向上层智能体、IDE 和应用提供通用的 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 接口，面向消费级算力卡。它借鉴 Strata 一类引擎的形态，聚焦推理、微调、反馈数据闭环与版本管理；不实现智能体 harness，也不绑定某一种编程语言。产品定位与命令契约见[产品目标](docs/product-goals.md)，引擎方向见[产品方向](docs/product-direction.md)。
+`wukong` 是运行在用户本机的**调推一体**引擎：用单个可执行文件完成 GGUF 模型的本地推理与 LoRA 微调，向上层智能体、IDE 和应用提供通用的 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 接口，面向消费级算力卡。它借鉴 Strata 一类引擎的形态，聚焦推理、微调、反馈数据闭环与版本管理；不实现智能体 harness，也不绑定某一种编程语言。产品定位、命令契约与调推一体方向见[产品目标与方向](docs/product-goals.md)。
 
 > 2026-12-21 调整：原悟空项目的如意语言和 `ruyi` 工具链已迁出为独立的 `ruyilang` 项目；原 houtou 推理引擎已合入本仓库，统一为 `wukong` 可执行文件。
 

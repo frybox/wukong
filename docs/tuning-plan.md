@@ -1,7 +1,7 @@
 # wukong 调推一体工作计划
 
 > 状态：2026-12-16 初稿，已按首轮确认结果更新；待评审后进入开发。
-> 关联：[产品方向](product-direction.md)、[需求](requirements.md)、[调推一体设计](tuning-design.md)。
+> 关联：[产品目标与方向](product-goals.md)、[需求](requirements.md)、[调推一体设计](tuning-design.md)。
 > 跨项目：wukong `docs/product-goals.md`、`docs/hardware-selection.md`。
 
 本计划按“先正确、再闭环、后扩大模型和自动化”的顺序推进。每个阶段都要求有可复现的验收命令和数值测试；文档中的里程碑是计划，不代表已实现。开发启动前先完成 M0 文档评审。
@@ -31,7 +31,7 @@
 
 交付：
 
-- 本仓库 `docs/product-direction.md`、`docs/requirements.md`、`docs/tuning-design.md`、`docs/tuning-plan.md`。
+- 本仓库 `docs/product-goals.md`、`docs/requirements.md`、`docs/tuning-design.md`、`docs/tuning-plan.md`。
 - wukong 侧文档更新：`docs/product-goals.md` 明确 wukong 为调推一体引擎；`docs/hardware-selection.md` 增加女娲目录调推能力字段、模型调推元数据和wukong协作流程（实现状态标注为待实现）。
 - 已将 2026-12-16 的确认结果（首期目标、LoRA 配置、调度权、GGUF adapter、Golden Set 来源、共享目录/隐私默认值、SFT→DPO 两阶段）写入上述文档。
 
@@ -198,4 +198,4 @@
 - [x] Golden Set：由调用方提供，wukong 通过路径/接口消费；wukong 仅保留通用内核/数值测试与最小冒烟回归。
 - [x] 反馈日志存储/保留/隐私与wukong 写入路径：已选择 `$WUKONG_HOME/tuning/` 布局，wukong 写 `events/`、`adapters/active.json` 与提供 `golden/`，wukong 写 `datasets/`、`runs/`、`adapters/<id>/`；默认 `verified` 采集模式、0700/0600 权限、事件 30 天或 2 GiB 上限，详细规则见设计文档 §2.3。
 
-上述确认已写入 `docs/product-direction.md`、`docs/requirements.md`、`docs/tuning-design.md` 和本计划；评审通过后按 M1 开始开发。
+上述确认已写入 `docs/product-goals.md`、`docs/requirements.md`、`docs/tuning-design.md` 和本计划；评审通过后按 M1 开始开发。

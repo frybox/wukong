@@ -1,6 +1,6 @@
 # 悟空（wukong）开发指引
 
-- 规划里程碑、更改 `wukong` 的命令契约，或决定编译目标与权限边界时，以[产品目标与命令契约](docs/product-goals.md)为准；硬件选型与目录格式见[硬件探测与选型](docs/hardware-selection.md)。
+- 规划里程碑、更改 `wukong` 的命令契约，或决定编译目标与权限边界时，以[产品目标与方向](docs/product-goals.md)为准；硬件选型与目录格式见[硬件探测与选型](docs/hardware-selection.md)。
 - 更改推理引擎、内核、后端或构建约定时，先阅读[引擎开发总体要求](AGENTS-engine.md)，其中记录了内核语言、缓存路径、正确性测试与调试开关等长期规则。
 - 更改调推一体设计、事件/数据/Adapter 清单或状态目录布局时，同步更新 `docs/requirements.md`、`docs/tuning-design.md`、`docs/tuning-plan.md` 和相关测试。
 - 本仓库的引擎与上层调用方、外部验证器（如独立的 `ruyilang` 项目）解耦：适配层只消费通用清单与验证结果，不包含特定语言的语法规则。

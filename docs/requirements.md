@@ -1,7 +1,7 @@
 # wukong 调推一体需求
 
 > 状态：2026-12-16 初稿，已按首轮确认结果更新；待评审后进入实现。
-> 关联：[产品方向](product-direction.md)、[调推一体设计](tuning-design.md)、[调推一体工作计划](tuning-plan.md)、wukong项目的 `docs/product-goals.md` 与 `docs/hardware-selection.md`。
+> 关联：[产品目标与方向](product-goals.md)、[调推一体设计](tuning-design.md)、[调推一体工作计划](tuning-plan.md)、`docs/hardware-selection.md`。
 
 本文定义 wukong 从纯推理引擎扩展为“调推一体”引擎的需求。编号用于后续代码、测试和跨项目约定引用；实现状态以代码和测试为准，本文不把未实现项标成完成。
 
