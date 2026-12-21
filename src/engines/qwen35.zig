@@ -539,6 +539,10 @@ pub var prof_io: Io = undefined;
 pub var no_batch = false;
 /// 打开逐阶段计时报表（WUKONG_PROF）。
 pub var prof = false;
+/// 是否启用跨请求的单一终态前缀复用；`WUKONG_NO_PREFIX_CACHE` 可关闭。
+pub var prefix_cache_enabled = true;
+/// 打开前缀命中统计输出（WUKONG_PREFIX_STAT），供对拍测试确认复用确实发生。
+pub var prefix_stat = false;
 
 pub fn profReport() void {
     const tot: f64 = prof_emb + prof_gdn + prof_full + prof_mlp + prof_lm;
@@ -717,6 +721,10 @@ pub const Engine = struct {
     /// 施加到每个产出 token 上的采样策略。默认是 greedy（temperature 0），也就是
     /// 与历史行为完全一致；CLI 由 -t/-k/-s 设置它。
     sampler: Sampler = Sampler.init(.{}),
+    /// 上一次普通文本生成结尾保存的 token 数，以及本次生成复用的前缀长度（0 表示未命中）。
+    /// 仅用于诊断与对拍测试，不参与生成逻辑。
+    last_prefix_len: usize = 0,
+    last_prefix_hit: usize = 0,
     prefill_ms: f64 = 0,
 
     // ---- 推测解码的抽头（MTP 草稿头读取最后一层）----
@@ -748,6 +756,15 @@ pub const Engine = struct {
     /// `$WUKONG_SPEC_TRACE`: print each round's first proposal next to the
     /// target's own pick.  Set by `main.zig`; purely diagnostic.
     mtp_enabled: bool = false,
+    /// spec 的 tap 抽头是否处于启用状态（`specTapEnable` 之后为真）。
+    /// tap 的最后一个平面由 `forwardChunk` 写成本次前向的输入列，只有整个
+    /// prompt 都被前向过才成立；前缀命中跳过前半段时 spec 必须改用逐 token 路径。
+    taps_active: bool = false,
+    /// 上一次普通文本生成结束时的终态对应 token 序列（宿主侧，仅保存 ID）。
+    /// 与现有 KV/GDN 缓冲配对，只保留一份终态，不保存 256-token 快照。
+    prefix_tokens: []u32 = &.{},
+    prefix_len: usize = 0,
+    prefix_valid: bool = false,
     spec_trace_dbg: bool = false,
     /// `$WUKONG_SPEC_POSSTAT`: buckets each round by how many draft ids the
     /// verifier accepted (`0..max_draft`).
@@ -1175,6 +1192,9 @@ pub const Engine = struct {
         e.* = Engine{
             .limit = context_size orelse max_seq,
             .mtp_enabled = spec,
+            .prefix_tokens = &.{},
+            .prefix_len = 0,
+            .prefix_valid = false,
             .alloc = alloc,
             .cfg = cfg,
             .backend_kind = backend_kind,
@@ -1838,6 +1858,7 @@ pub const Engine = struct {
         // `tap_hidden` region itself is backend scratch and goes with
         // `freeScratch()` above).
         if (self.tap_layers.len > 0) a.free(self.tap_layers);
+        self.clearPrefix(true);
         // Transient activations are backend-owned (`Exec.allocBuf`), so
         // `exec.freeScratch()` above already released every one of them: the
         // engine must NOT free them individually (double free).
@@ -3246,6 +3267,56 @@ pub const Engine = struct {
             if (st.state.len > 0) self.exec.zeroBuf(self.gctx, st.state);
             st.conv_len = 0;
         }
+        self.prefix_valid = false;
+        self.prefix_len = 0;
+    }
+
+    fn clearPrefix(self: *Engine, free_memory: bool) void {
+        self.prefix_valid = false;
+        self.prefix_len = 0;
+        self.last_prefix_len = 0;
+        self.last_prefix_hit = 0;
+        if (free_memory and self.prefix_tokens.len > 0) {
+            self.alloc.free(self.prefix_tokens);
+        }
+        if (free_memory) self.prefix_tokens = &.{};
+    }
+
+    fn prefixHitLen(self: *const Engine, prompt: []const u32, rows: []const InputRow) usize {
+        if (!prefix_cache_enabled or !self.prefix_valid or rows.len != 0) return 0;
+        if (self.prefix_len == 0 or self.prefix_len >= prompt.len) return 0;
+        if (self.prefix_tokens.len < self.prefix_len) return 0;
+        if (!std.mem.eql(u32, prompt[0..self.prefix_len], self.prefix_tokens[0..self.prefix_len])) return 0;
+        return self.prefix_len;
+    }
+
+    fn savePrefix(self: *Engine, prompt: []const u32, out: []const u32, forwarded: usize) void {
+        if (!prefix_cache_enabled) {
+            self.clearPrefix(true);
+            return;
+        }
+        const forwarded_generated = @min(forwarded, out.len);
+        const total = prompt.len + forwarded_generated;
+        if (total == 0 or total >= self.limit) {
+            self.clearPrefix(true);
+            return;
+        }
+        if (self.prefix_tokens.len < total) {
+            const old = self.prefix_tokens;
+            const grown = self.alloc.alloc(u32, total) catch {
+                self.clearPrefix(true);
+                return;
+            };
+            if (old.len > 0) self.alloc.free(old);
+            self.prefix_tokens = grown;
+        }
+        @memcpy(self.prefix_tokens[0..prompt.len], prompt);
+        if (forwarded_generated > 0) {
+            @memcpy(self.prefix_tokens[prompt.len .. prompt.len + forwarded_generated], out[0..forwarded_generated]);
+        }
+        self.prefix_len = total;
+        self.prefix_valid = true;
+        self.last_prefix_len = total;
     }
 
     // -----------------------------------------------------------------
@@ -3610,6 +3681,7 @@ pub const Engine = struct {
         // `LayerWeights` 上踩过同一个坑（`layers` 的未初始化字段导致退出时
         // `free` 越界）。这里清零的代价是启动时一次 memset。
         self.exec.zeroBuf(self.gctx, self.tap_hidden);
+        self.taps_active = true;
         // Copy the indices: the caller's slice may be a temporary.
         const owned = try self.alloc.dupe(u32, layers);
         self.tap_layers = owned;
@@ -3980,19 +4052,44 @@ pub const Engine = struct {
     }
 
     fn generatePlainRows(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, rows: []const InputRow, next_position: u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const bool) !GenResult {
-        if (rows.len != 0 and rows.len != prompt.len) return error.InvalidInputRows;
+        if (rows.len != 0 and rows.len != prompt.len) {
+            self.clearPrefix(true);
+            return error.InvalidInputRows;
+        }
         // Restart the PRNG at its seed so every `generate` call (and every
         // process started with the same -s) samples identically.  The prompt
         // itself never draws (forwardLogits below), so the first coin spent
         // is the first generated token — on CPU and CUDA alike.
         self.sampler.reseed();
-        self.reset();
+        var hit_len = self.prefixHitLen(prompt, rows);
+        if (hit_len > 0 and self.taps_active) {
+            // spec 的 tap 平面要求整个 prompt 都被前向过（`generateSpecUntil`
+            // 开始时清零 `mtp_history` 并填充 ring）；前缀命中跳过了前半段，
+            // spec 路径会读到空的 tap。命中时直接丢弃缓存，本次照常全量前向。
+            self.clearPrefix(true);
+            hit_len = 0;
+        }
+        self.last_prefix_hit = hit_len;
+        if (hit_len == 0) {
+            self.reset();
+        } else {
+            // decode 图重放期间设备端的 KV/GDN 状态已推进，但主机侧
+            // `cache.len` 只在录制时走过一步；命中后后续 chunk prefill 的
+            // `forwardFullChunk`/`attnChunk` 以 `cache.len` 作为块起点，必须
+            // 先对齐到命中长度，否则写入行号与 attention 范围整体错位。
+            for (self.kv) |*cache| cache.len = @intCast(hit_len);
+            for (self.gdn) |*st| st.conv_len = @intCast(hit_len);
+        }
 
         // The KV cache is `Engine.max_seq` slots; the prompt must fit and leave
         // room for at least the sampled-but-not-yet-appended token, otherwise
         // the prefill loop would run past the end of the cache.
-        if (prompt.len == 0) return error.EmptyPrompt;
+        if (prompt.len == 0) {
+            self.clearPrefix(true);
+            return error.EmptyPrompt;
+        }
         if (prompt.len >= self.limit) {
+            self.clearPrefix(true);
             std.debug.print(
                 "generate: prompt is {d} tokens, but the context holds {d}\n",
                 .{ prompt.len, self.limit },
@@ -4001,6 +4098,7 @@ pub const Engine = struct {
         }
 
         const io = self.io;
+        errdefer self.clearPrefix(true);
         // Profiling covers prefill too: prof_phase used to be set only after
         // the prefill loop, so every prefill sample reported calls=0 and the
         // batched kernels -- exactly the part worth profiling -- were invisible.
@@ -4010,11 +4108,14 @@ pub const Engine = struct {
         var last_logits: Buf = Buf.empty;
         if (rows.len != 0) {
             for (prompt, rows, 0..) |token, row, slot| {
-                if (row.embedding.len != 0 and row.embedding.len != self.cfg.hidden) return error.InvalidEmbeddingWidth;
+                if (row.embedding.len != 0 and row.embedding.len != self.cfg.hidden) {
+                    self.clearPrefix(true);
+                    return error.InvalidEmbeddingWidth;
+                }
                 last_logits = self.forwardInputRow(token, @intCast(slot), row);
             }
         } else if (self.nbatch == 0) {
-            for (prompt, 0..) |t, i| {
+            for (prompt[@min(hit_len, prompt.len)..], @min(hit_len, prompt.len)..) |t, i| {
                 last_logits = self.forwardTokenEmbedded(t, @intCast(i));
             }
         } else {
@@ -4023,7 +4124,7 @@ pub const Engine = struct {
             // tokens; the KV cache / GDN state updates happen token-by-token in
             // the same order as the serial loop, so the resulting logits of the
             // last prompt token are bit-identical to the serial prefill.
-            var i: usize = 0;
+            var i: usize = hit_len;
             while (i < prompt.len) {
                 const n = @min(self.nbatch, prompt.len - i);
                 // 尾巴块可能只有 1 个 token（`prompt.len % nbatch == 1`）。两种
@@ -4044,7 +4145,10 @@ pub const Engine = struct {
         self.exec.profPrefillEnd();
 
         var out: std.ArrayList(u32) = .empty;
-        errdefer out.deinit(alloc);
+        errdefer {
+            self.clearPrefix(true);
+            out.deinit(alloc);
+        }
         var pos: u32 = @intCast(prompt.len);
         var generated: usize = 0;
         var gen_ns: i96 = 0;
@@ -4089,6 +4193,13 @@ pub const Engine = struct {
             generated += 1;
         }
         self.exec.profPhase(false);
+        if (rows.len == 0 and next_position == 0) {
+            // 保存的状态只覆盖实际前向过的生成 token；EOS 或 context 上限退出时，`next` 未前向。
+            const forwarded_generated = if (pos > prompt.len) @as(usize, pos - @as(u32, @intCast(prompt.len))) else 0;
+            self.savePrefix(prompt, out.items, forwarded_generated);
+        } else {
+            self.clearPrefix(true);
+        }
         const per: f64 = if (out.items.len > 0)
             @as(f64, @floatFromInt(gen_ns)) / 1e6 / @as(f64, @floatFromInt(out.items.len))
         else
@@ -4100,6 +4211,8 @@ pub const Engine = struct {
             .decode_ms = @as(f64, @floatFromInt(gen_ns)) / 1e6,
             .hit_eos = hit_eos,
             .hit_context_limit = hit_context_limit,
+            .prefix_hit = hit_len,
+            .prefix_saved = self.last_prefix_len,
         };
     }
 
@@ -4169,6 +4282,7 @@ pub const Engine = struct {
     ) !GenResult {
         self.sampler.reseed();
         self.reset();
+        self.clearPrefix(true);
 
         if (prompt.len == 0) return error.EmptyPrompt;
         if (prompt.len >= self.limit) {

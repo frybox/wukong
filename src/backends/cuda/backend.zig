@@ -6045,23 +6045,19 @@ pub const CudaBackend = struct {
                 // capture invalidates the graph (`cudaErrorStreamCaptureUnsupported`),
                 // which is what `copyFromHost` has to guard against.
                 if (self.ensureCtl()) |ctl_dev| {
-                    // `pos` / `base` reach `k_rope64_dpos` through the shared
-                    // per-step block, published once in `graphBegin`.  The
-                    // engine still passes them per call, so a step that changes
-                    // the theta mid-way (the rope-scaling threshold) publishes
-                    // again here -- `publishCtl` compares against the host
-                    // mirror, so the 448 per-head calls cost one launch in
-                    // total.
-                    // **必须基于 `ctl_host` 整体更新，不能只填 pos/base**：
-                    // `publishCtl` 是整块覆写，漏掉的字段（尤其 `tok[]` 与采样
-                    // 字段）会被清零。实测：这里只填 5 个字段时，`tok[0]` 被抹成
-                    // 0，图里的嵌入节点读到 token 0，`XD=1` 的输出变成
-                    // `101850 103783 103783 109048 101850…`（pos 在推进、结果不随
-                    // 之变化）。
-                    var rope_ctl = self.ctl_host;
-                    rope_ctl.pos = pos;
-                    rope_ctl.rope_base_bits = @bitCast(base);
-                    _ = self.publishCtl(rope_ctl, self.launchStream(), false);
+                    // `pos`/`base` 写进控制块只在**录制**相位做：图里的
+                    // `rope64_dpos` 节点从 `ctl_dev` 读它们，录制期这一轮的 pos
+                    // 就是重放期 ctl 的初始值。直通相位下控制块由引擎按整个前向
+                    // （块起始 pos / 单步 pos）发布，这里若仍用 `ctl_host` 补发，
+                    // 会把上次 decode 遗留的 pos 写回去（实测：前缀命中后首块
+                    // prefill pos 从 23 退回 21，attention 与后续 rope 全错）。
+                    // 整块更新，别把 `tok[]` 与采样字段清零。
+                    if (self.capturing(g) and self.ctl_host.pos != pos) {
+                        var rope_ctl = self.ctl_host;
+                        rope_ctl.pos = pos;
+                        rope_ctl.rope_base_bits = @bitCast(base);
+                        _ = self.publishCtl(rope_ctl, self.launchStream(), false);
+                    }
                     const rc = Launch.rope64_dpos(px, 1, @intCast(n), ctl_dev, self.launchStream());
                     if (rc == cudart.cudaSuccess) {
                         self.stat_rope_devices += 1;
@@ -6128,15 +6124,16 @@ pub const CudaBackend = struct {
         // `pos`/`base` are published into the same device channel the per-head
         // path uses (`ropeSetEnv` runs once per token, not once per call), so
         // the captured node reads them fresh on every replay.
-        // **永远走设备位置版本。** `pos` 已经在 ctl 里（引擎每步发布），这里只
-        // 兜底一次：若这一步的 ctl 还没更新到 `pos`（直通路径下调用方可能只
-        // 发布了块起始位置），补发一次。节点实参因此恒为常量。
         if (self.ensureCtl()) |ctl_dev| {
             {
-                // 只有当 ctl 里的 `pos` 与本次调用不一致时才补发。rope 每层要
-                // 被调 q/k 两次、每块 k 行各自一次 —— 全量比较 148 B 在这里是
-                // 可观测的主机开销（实测统一路径后 decode 51.1 → 50.4 tok/s）。
-                if (self.ctl_host.pos != pos) {
+                // rope 每层要按 q 和 k 各调一次：全量比较 148 B 在 decode 是
+                // 可观测的主机开销，先在主机侧比一下。
+                // 控制块**只在录制相位**由这里补写，理由与 `dRope64_body`
+                // 相同：直通相位（prefill 等）的 ctl 由引擎按整个前向发布，
+                // 这里若改 pos，会把块起点位置写成 21 之类的旧值（`ctl_host`
+                // 是上一次 decode 留下的），随后 KV 写入与块内 attention 都
+                // 用到错的 pos。
+                if (self.capturing(g) and self.ctl_host.pos != pos) {
                     // 整块更新，别把 `tok[]` 与采样字段清零。
                     var rope_ctl = self.ctl_host;
                     rope_ctl.pos = pos;

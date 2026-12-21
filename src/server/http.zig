@@ -208,6 +208,9 @@ const Service = struct {
     fn generate(e: anytype, req: *Request, a: Allocator, input: Input, prepared: vision.Prompt, run: *Run) !void {
         const prompt = prepared.ids;
         const res = try e.generateRows(a, prompt, prepared.rows, prepared.next, input.limit, Run.consume, run, &run.halt);
+        if (@TypeOf(e.*) == wk.engines.qwen35.Engine and wk.engines.qwen35.prefix_stat) {
+            std.debug.print("PREFIX hit={d} saved={d} prompt={d}\n", .{ e.last_prefix_hit, e.last_prefix_len, prompt.len });
+        }
         if (run.failure) |err| return err;
         const msg = try run.parser.finish(!res.hit_eos);
         const reason: Bytes = if (run.halt) "stop" else if (!res.hit_eos) "length" else if (msg.tool_calls.len > 0) "tool_calls" else "stop";

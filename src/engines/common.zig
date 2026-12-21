@@ -80,6 +80,10 @@ pub const GenResult = struct {
     ms_per_token: f64,
     hit_eos: bool,
     hit_context_limit: bool = false,
+    /// 本次生成复用的前缀长度（0 表示未命中）与生成结束时保存的前缀长度。
+    /// 仅作诊断，不参与生成。
+    prefix_hit: usize = 0,
+    prefix_saved: usize = 0,
     /// Speculative-decoding counters.  Zero for a plain run; `rounds == 0` is
     /// how a caller tells "no drafting happened" from "drafting happened and
     /// nothing was accepted".
