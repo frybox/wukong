@@ -1,7 +1,0 @@
-(module math
-  (fn min_i32 ((a i32) (b i32)) i32
-    (if (< a b) a b))
-  (fn max_i32 ((a i32) (b i32)) i32
-    (if (> a b) a b))
-  (fn square_i32 ((x i32)) i32
-    (* x x)))

@@ -1,9 +1,0 @@
-(module settings
-  (import std.text)
-  (fn parse_limit ((text string)) (result i32)
-    (let count u32 (try (std.text.parse_u32 text)))
-    (convert i32 count))
-  (fn start () i32
-    (match (parse_limit "42")
-      (ok limit limit)
-      (err reason 1))))

@@ -36,14 +36,14 @@ cat > catalog.json <<EOF
     "version": "0.1.0",
     "builds": [
       {
-        "id": "houtou-cpu-test",
+        "id": "wukong-cpu-test",
         "version": "0.1.0",
         "os": "$os",
         "arch": "$arch",
         "backend": "cpu",
         "cpu_features": [],
         "size_bytes": 10485760,
-        "url": "https://nuwa.example/houtou-cpu-test"
+        "url": "https://nuwa.example/wukong-cpu-test"
       }
     ]
   },
@@ -107,7 +107,7 @@ EOF
 
 # 固定路径拼接：站点 base_url 去掉尾部斜杠后与模型固定路径组合。
 "$wukong" plan --catalog catalog.json --json --site ms --model qwen3-8b --disk-free 100000000000 > plan.json
-grep -q '"id":"houtou-cpu-test"' plan.json
+grep -q '"id":"wukong-cpu-test"' plan.json
 grep -q '"site":"ms"' plan.json
 grep -q 'https://modelscope.cn/models/qwen3-8b.gguf' plan.json
 grep -q '"selected_model":{"id":"qwen3-8b"' plan.json
@@ -122,7 +122,7 @@ grep -q '固定路径' err.txt
 
 # 默认推荐输出包含完整候选和人类可读信息。
 "$wukong" plan --catalog catalog.json --disk-free 100000000000 > plan.txt
-grep -q '^houtou 构建: houtou-cpu-test' plan.txt
+grep -q '^wukong 构建: wukong-cpu-test' plan.txt
 grep -q '^模型候选 (3):' plan.txt
 grep -q 'qwen3-8b' plan.txt
 grep -q 'qwen3-1b' plan.txt

@@ -1,7 +1,0 @@
-(module tool
-  (fn list () Json
-    (effects tool.call)
-    (tool_list))
-  (fn call ((name string) (args Json)) (result Json)
-    (effects tool.call)
-    (tool_call name args)))

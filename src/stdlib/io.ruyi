@@ -1,9 +1,0 @@
-(module io
-  (fn print ((s string)) (result unit) (effects io.write)
-    (write_out s))
-  (fn eprint ((s string)) (result unit) (effects io.write)
-    (write_err s))
-  (fn read ((cap IoReadCap)) (result u8) (effects io.read)
-    (read_byte cap))
-  (fn stdin () IoReadCap (effects io.read)
-    (stdin_cap)))

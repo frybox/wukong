@@ -1,6 +1,0 @@
-(module bench_arith
-  (fn start () i32
-    (block
-      (var i i32 0)
-      (while (< i 5000000) (set i (+ i 1)))
-      0)))
