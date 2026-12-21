@@ -774,21 +774,21 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_exe_tests.step);
 
     // 硬件探测与选型模块的单元测试（不依赖引擎内核）。
-    const selection_tests = b.addTest(.{
+    const detect_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/selection/main.zig"),
+            .root_source_file = b.path("src/detect/cli.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
-    test_step.dependOn(&b.addRunArtifact(selection_tests).step);
+    test_step.dependOn(&b.addRunArtifact(detect_tests).step);
 
     // 选型命令行的验收测试。
-    const selection_acceptance = b.addSystemCommand(&.{"bash"});
-    selection_acceptance.addFileArg(b.path("tests/wukong.sh"));
-    selection_acceptance.addArtifactArg(exe);
-    test_step.dependOn(&selection_acceptance.step);
+    const detect_acceptance = b.addSystemCommand(&.{"bash"});
+    detect_acceptance.addFileArg(b.path("tests/wukong.sh"));
+    detect_acceptance.addArtifactArg(exe);
+    test_step.dependOn(&detect_acceptance.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //

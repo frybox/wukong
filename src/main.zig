@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 
 const wk = @import("engine");
-const selectionMain = @import("selection/main.zig");
+const detectCli = @import("detect/cli.zig");
 const inspect = @import("cli/inspect.zig");
 const inference_args = @import("cli/inference_args.zig");
 const caps = @import("cli/caps.zig");
@@ -92,7 +92,7 @@ fn runDetectCommand(a: std.mem.Allocator, io: Io, args: []const [:0]const u8) !v
     }
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
-    try selectionMain.runDetect(io, a, &out, json);
+    try detectCli.runDetect(io, a, &out, json);
     try Io.File.stdout().writeStreamingAll(io, out.items);
 }
 
@@ -100,7 +100,7 @@ fn runPlanCommand(a: std.mem.Allocator, io: Io, args: []const [:0]const u8) !voi
     const str_args: []const []const u8 = try a.dupe([]const u8, @as([]const []const u8, args));
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
-    _ = selectionMain.runPlan(io, a, &out, str_args) catch |err| switch (err) {
+    _ = detectCli.runPlan(io, a, &out, str_args) catch |err| switch (err) {
         error.BadArgs => return badArgs(),
         error.Reported => return error.Reported,
         else => return err,

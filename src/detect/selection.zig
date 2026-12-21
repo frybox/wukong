@@ -1,7 +1,7 @@
 // wukong 构建选择、模型资源估算与推荐、站点评分和固定路径解析。
 // 本模块保持纯计算，不直接发起网络请求，便于在测试中覆盖各种硬件组合。
 const std = @import("std");
-const hardware = @import("../hardware.zig");
+const hardware = @import("hardware.zig");
 const catalog = @import("catalog.zig");
 const Allocator = std.mem.Allocator;
 const Text = []const u8;

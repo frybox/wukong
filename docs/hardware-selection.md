@@ -376,7 +376,7 @@ wukong plan --catalog FILE [--json] [--context N] [--concurrency N]
 - 固定路径解析与模型下载 URL 生成。
 - 本机模型文件与目录匹配。
 - `wukong detect` 与 `wukong plan` 命令行、JSON 与人类可读输出。
-- `src/selection` 单元测试和 `tests/wukong.sh` 验收测试。
+- `src/detect` 单元测试和 `tests/wukong.sh` 验收测试。
 
 后续阶段：
 

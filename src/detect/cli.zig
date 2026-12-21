@@ -1,9 +1,9 @@
-// 悟空命令行入口：本机硬件探测与 wukong 引擎/模型选型。
+// 悟空 detect/plan 子命令入口：本机硬件探测、女娲目录解析与 wukong 构建/模型选型。
 // 网络获取、站点测速和下载在后续阶段接入，这里先完成可离线验证的探测与规划流程。
 const std = @import("std");
 const hardware = @import("hardware.zig");
-const catalog = @import("selection/catalog.zig");
-const selection = @import("selection/selection.zig");
+const catalog = @import("catalog.zig");
+const selection = @import("selection.zig");
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
 const File = std.Io.File;
