@@ -539,10 +539,14 @@ pub var prof_io: Io = undefined;
 pub var no_batch = false;
 /// 打开逐阶段计时报表（WUKONG_PROF）。
 pub var prof = false;
-/// 是否启用跨请求的单一终态前缀复用；`WUKONG_NO_PREFIX_CACHE` 可关闭。
+/// 是否启用跨请求的前缀复用；`WUKONG_NO_PREFIX_CACHE` 可关闭。
 pub var prefix_cache_enabled = true;
 /// 打开前缀命中统计输出（WUKONG_PREFIX_STAT），供对拍测试确认复用确实发生。
 pub var prefix_stat = false;
+/// 固定 slot 数（WUKONG_PREFIX_SLOTS，默认 4）。每个 slot 保存一份完整终态
+/// （全注意力 KV + GDN 状态 + token 序列）；命中取最长严格前缀（平手取最近
+/// 使用），槽位不足时按 LRU 淘汰。
+pub var prefix_slots: usize = 4;
 
 pub fn profReport() void {
     const tot: f64 = prof_emb + prof_gdn + prof_full + prof_mlp + prof_lm;
@@ -725,6 +729,16 @@ pub const Engine = struct {
     /// 仅用于诊断与对拍测试，不参与生成逻辑。
     last_prefix_len: usize = 0,
     last_prefix_hit: usize = 0,
+    /// 固定数量的前缀缓存 slot 元数据（`prefix_slot_meta.len == 0` 表示未初始化）。
+    prefix_slot_meta: []PrefixSlot = &.{},
+    /// 未绑定 slot 时使用的默认 KV/GDN 视图（关闭复用、rows 路径、tap/spec 路径）。
+    /// 与各 slot 一样由后端分配，`freeScratch` 统一回收；这里只保存视图与结构。
+    base_kv: []KvCache = &.{},
+    base_gdn: []GdnState = &.{},
+    /// 当前生成绑定的活跃 slot（-1 = 未绑定）；`self.kv`/`self.gdn` 指向它的区域。
+    prefix_active: i32 = -1,
+    /// 单调递增的使用序号，用于 LRU 选择（数值越小越久未用）。
+    prefix_tick: u64 = 0,
     prefill_ms: f64 = 0,
 
     // ---- 推测解码的抽头（MTP 草稿头读取最后一层）----
@@ -760,11 +774,6 @@ pub const Engine = struct {
     /// tap 的最后一个平面由 `forwardChunk` 写成本次前向的输入列，只有整个
     /// prompt 都被前向过才成立；前缀命中跳过前半段时 spec 必须改用逐 token 路径。
     taps_active: bool = false,
-    /// 上一次普通文本生成结束时的终态对应 token 序列（宿主侧，仅保存 ID）。
-    /// 与现有 KV/GDN 缓冲配对，只保留一份终态，不保存 256-token 快照。
-    prefix_tokens: []u32 = &.{},
-    prefix_len: usize = 0,
-    prefix_valid: bool = false,
     spec_trace_dbg: bool = false,
     /// `$WUKONG_SPEC_POSSTAT`: buckets each round by how many draft ids the
     /// verifier accepted (`0..max_draft`).
@@ -896,6 +905,27 @@ pub const Engine = struct {
         state_all: backend.Buf,
         /// 当前活跃块号。0 = 常规状态；1..K = verify 第 t 行之后的状态。
         rs_idx: u32,
+    };
+
+    /// 一个前缀缓存 slot：每层独立的全注意力 KV / GDN 区域 + token 序列。
+    ///
+    /// `kv_k`/`kv_v` 与 `gdn_conv`/`gdn_state_all`/`gdn_state` 与 `Engine.kv`/`gdn`
+    /// 同索引；`kv_cap` 是当前每层全注意力 KV 的容量行数（按实际需要动态
+    /// 增长，不按 `limit` 预分配）。非活跃 slot 的区域留在后端，活跃 slot 的
+    /// 区域绑定到 `Engine.kv`/`Engine.gdn` 供前向读写。
+    const PrefixSlot = struct {
+        valid: bool = false,
+        last_used: u64 = 0,
+        tokens: []u32 = &.{},
+        /// 已保存的有效 token 数与分配容量（`tokens_cap`）。
+        len: usize = 0,
+        tokens_cap: usize = 0,
+        kv_k: []backend.Buf = &.{},
+        kv_v: []backend.Buf = &.{},
+        kv_cap: u32 = 0,
+        gdn_conv: []backend.Buf = &.{},
+        gdn_state_all: []backend.Buf = &.{},
+        gdn_state: []backend.Buf = &.{},
     };
 
     /// One layer's pre-verify state, for the speculative rollback
@@ -1192,9 +1222,6 @@ pub const Engine = struct {
         e.* = Engine{
             .limit = context_size orelse max_seq,
             .mtp_enabled = spec,
-            .prefix_tokens = &.{},
-            .prefix_len = 0,
-            .prefix_valid = false,
             .alloc = alloc,
             .cfg = cfg,
             .backend_kind = backend_kind,
@@ -1326,6 +1353,7 @@ pub const Engine = struct {
                 // goes through the backend: a host `@memset` cannot reach it.
                 // 所有块一起清零：快照块在写入前也会被读（见 `rs_idx`）。
                 exec.zeroBuf(e.gctx, e.gdn[li].state_all);
+                exec.zeroBuf(e.gctx, e.gdn[li].conv);
             }
             inited += 1;
         }
@@ -1569,6 +1597,15 @@ pub const Engine = struct {
         // 推测解码在加载时就已确定，快照尺寸（`gdn[i].conv/state` 的长度）也
         // 在逐层分配时定下来了，所以一起在这里分配。普通运行两者都不分配。
         try e.allocSpecSnapshot(alloc, spec);
+        // 默认视图：未绑定前缀 slot 时使用；与 `e.kv`/`e.gdn` 指向同一批后端区域，
+        // 后续绑定 slot 只替换 `e.kv`/`e.gdn` 的视图，不改动这里。
+        e.base_kv = try alloc.dupe(KvCache, e.kv);
+        errdefer {
+            alloc.free(e.base_kv);
+            e.base_kv = &.{};
+        }
+        e.base_gdn = try alloc.dupe(GdnState, e.gdn);
+        try e.allocPrefixSlotMeta(alloc);
         prof_io = io;
     }
 
@@ -1838,6 +1875,7 @@ pub const Engine = struct {
         // `token_embd` / `output_weight` are zero-copy views into the mapping;
         // the layer `LinearW`s are the same (see `freeLayerWeights`).
         self.exec.freeVec(self.output_norm);
+        self.freePrefixSlots();
         self.exec.freeScratch();
         if (self.layers.len > 0) {
             for (self.layers) |lw| self.freeLayerWeights(lw);
@@ -1847,6 +1885,8 @@ pub const Engine = struct {
         self.freeCachesUpTo(self.nSlots());
         if (self.kv.len > 0) a.free(self.kv);
         if (self.gdn.len > 0) a.free(self.gdn);
+        if (self.base_kv.len > 0) a.free(self.base_kv);
+        if (self.base_gdn.len > 0) a.free(self.base_gdn);
         // `gdn_in` 与 `spec_snap` 只有 host 侧的数组本身要在这里回收：它们指向的
         // `qkv`/`gamma`/`conv`/`state` 是 `allocBuf` 区域，上面 `freeScratch()`
         // 已经连带释放。
@@ -1858,7 +1898,8 @@ pub const Engine = struct {
         // `tap_hidden` region itself is backend scratch and goes with
         // `freeScratch()` above).
         if (self.tap_layers.len > 0) a.free(self.tap_layers);
-        self.clearPrefix(true);
+        self.tap_layers = &.{};
+        self.clearPrefix(false);
         // Transient activations are backend-owned (`Exec.allocBuf`), so
         // `exec.freeScratch()` above already released every one of them: the
         // engine must NOT free them individually (double free).
@@ -3260,62 +3301,491 @@ pub const Engine = struct {
     // Generation
     // -----------------------------------------------------------------
 
+    /// 清空所有 KV/GDN 状态并解绑前缀 slot（保留各 slot 已存内容，标为失效）。
     pub fn reset(self: *Engine) void {
-        for (self.kv) |*cache| cache.len = 0;
-        for (self.gdn) |*st| {
-            if (st.conv.len > 0) self.exec.zeroBuf(self.gctx, st.conv);
-            if (st.state.len > 0) self.exec.zeroBuf(self.gctx, st.state);
-            st.conv_len = 0;
+        self.unbindSlot();
+        for (self.prefix_slot_meta) |*slot| {
+            slot.valid = false;
+            slot.len = 0;
         }
-        self.prefix_valid = false;
-        self.prefix_len = 0;
+        self.resetBaseState();
     }
 
+    /// 当前绑定前缀 slot 的指针（仅 `prefix_active` 有效且启用时非空）。
+    fn prefixSlotActive(self: *const Engine) ?*PrefixSlot {
+        if (!prefix_cache_enabled or self.prefix_active < 0) return null;
+        const idx: usize = @intCast(self.prefix_active);
+        if (idx >= self.prefix_slot_meta.len) return null;
+        return &self.prefix_slot_meta[idx];
+    }
+
+    fn gdnKvLen(self: *const Engine) usize {
+        const c = self.cfg;
+        return @as(usize, c.gdn_n_heads) * c.gdn_head_dim * c.gdn_head_dim;
+    }
+
+    fn gdnConvDim(self: *const Engine) usize {
+        const c = self.cfg;
+        return 2 * @as(usize, c.gdn_num_k_heads) * c.gdn_head_dim + @as(usize, c.gdn_n_heads) * c.gdn_head_dim;
+    }
+
+    fn gdnSlabs(self: *const Engine) usize {
+        return 1 + (if (self.mtp_enabled and self.nextn != null) spec_rs_seq else 0);
+    }
+
+    fn allocPrefixSlotMeta(self: *Engine, alloc: std.mem.Allocator) !void {
+        if (!prefix_cache_enabled or prefix_slots == 0 or self.prefix_slot_meta.len != 0) return;
+        const meta = try alloc.alloc(PrefixSlot, prefix_slots);
+        @memset(meta, .{});
+        self.prefix_slot_meta = meta;
+        self.prefix_active = -1;
+        self.prefix_tick = 0;
+    }
+
+    /// 解绑活跃 slot，再释放其主机数组与 KV 区域（GDN 区域归 `exec.freeScratch()`）。
+    fn freeSlotMemory(self: *Engine, slot: *PrefixSlot) void {
+        if (self.prefixSlotActive()) |active| {
+            if (active == slot) self.unbindSlot();
+        }
+        self.exec.invalidateGraphs();
+        const n = self.nSlots();
+        for (0..n) |li| {
+            if (li < slot.kv_k.len) self.exec.kvFree(slot.kv_k[li]);
+            if (li < slot.kv_v.len) self.exec.kvFree(slot.kv_v[li]);
+            if (li < slot.gdn_conv.len) self.exec.kvFree(slot.gdn_conv[li]);
+            if (li < slot.gdn_state_all.len) self.exec.kvFree(slot.gdn_state_all[li]);
+        }
+        if (slot.kv_k.len > 0) self.alloc.free(slot.kv_k);
+        if (slot.kv_v.len > 0) self.alloc.free(slot.kv_v);
+        if (slot.gdn_conv.len > 0) self.alloc.free(slot.gdn_conv);
+        if (slot.gdn_state_all.len > 0) self.alloc.free(slot.gdn_state_all);
+        if (slot.gdn_state.len > 0) self.alloc.free(slot.gdn_state);
+        if (slot.tokens.len > 0) self.alloc.free(slot.tokens);
+        slot.* = .{};
+    }
+
+    fn freePrefixSlots(self: *Engine) void {
+        if (self.prefix_slot_meta.len == 0) return;
+        self.unbindSlot();
+        for (self.prefix_slot_meta) |*slot| self.freeSlotMemory(slot);
+        self.alloc.free(self.prefix_slot_meta);
+        self.prefix_slot_meta = &.{};
+        self.prefix_active = -1;
+        self.prefix_tick = 0;
+    }
+
+    /// 把 slot 的后端区域绑定到 `Engine.kv`/`Engine.gdn`（只改视图，不搬运）；
+    /// 调用方已通过 `ensureSlotStorage` 保证区域就位。
+    fn bindSlot(self: *Engine, idx: usize) void {
+        // 绑定会改变图/内核读取的 KV 与 GDN 区域地址，先丢弃已录计算图。
+        self.exec.invalidateGraphs();
+        self.prefix_active = @intCast(idx);
+        const slot = &self.prefix_slot_meta[idx];
+        const n = self.nSlots();
+        for (0..n) |li| {
+            const full = li == self.cfg.n_layers or self.cfg.isFullAttention(@intCast(li));
+            if (full) {
+                self.kv[li].k = if (li < slot.kv_k.len) slot.kv_k[li] else backend.Buf.empty;
+                self.kv[li].v = if (li < slot.kv_v.len) slot.kv_v[li] else backend.Buf.empty;
+                self.kv[li].len = 0;
+                self.gdn[li] = .{ .conv = backend.Buf.empty, .conv_len = 0, .state = backend.Buf.empty, .state_all = backend.Buf.empty, .rs_idx = 0 };
+            } else {
+                self.kv[li] = .{ .k = backend.Buf.empty, .v = backend.Buf.empty, .len = 0 };
+                self.gdn[li] = .{
+                    .conv = if (li < slot.gdn_conv.len) slot.gdn_conv[li] else backend.Buf.empty,
+                    .conv_len = 0,
+                    .state_all = if (li < slot.gdn_state_all.len) slot.gdn_state_all[li] else backend.Buf.empty,
+                    .state = if (li < slot.gdn_state.len) slot.gdn_state[li] else backend.Buf.empty,
+                    .rs_idx = 0,
+                };
+            }
+        }
+    }
+
+    /// 解绑活跃 slot：恢复默认 KV/GDN 视图（清零并重置长度/记录号）。
+    fn unbindSlot(self: *Engine) void {
+        self.exec.invalidateGraphs();
+        self.prefix_active = -1;
+        if (self.base_kv.len == self.kv.len and self.base_gdn.len == self.gdn.len) {
+            for (self.base_kv, self.kv) |src, *dst| dst.* = src;
+            for (self.base_gdn, self.gdn) |src, *dst| dst.* = src;
+            self.resetBaseState();
+            return;
+        }
+        for (self.kv) |*cache| cache.* = .{ .k = backend.Buf.empty, .v = backend.Buf.empty, .len = 0 };
+        for (self.gdn) |*st| st.* = .{ .conv = backend.Buf.empty, .conv_len = 0, .state = backend.Buf.empty, .state_all = backend.Buf.empty, .rs_idx = 0 };
+    }
+
+    /// 清零默认 KV/GDN 视图的状态：全注意力层 `len=0`，GDN 层清零区域并重置长度/记录号。
+    fn resetBaseState(self: *Engine) void {
+        for (self.kv) |*cache| cache.len = 0;
+        for (0..self.gdn.len) |li| {
+            if (li == self.cfg.n_layers or self.cfg.isFullAttention(@intCast(li))) continue;
+            const st = &self.gdn[li];
+            if (st.conv.len > 0) self.exec.zeroBuf(self.gctx, st.conv);
+            if (st.state_all.len > 0) self.exec.zeroBuf(self.gctx, st.state_all);
+            st.conv_len = 0;
+            st.rs_idx = 0;
+            if (st.state_all.len >= self.gdnKvLen()) {
+                st.state = st.state_all.span(0, self.gdnKvLen());
+            }
+        }
+    }
+
+    fn zeroSlotGdn(self: *Engine, li: usize) void {
+        const st = &self.gdn[li];
+        if (st.conv.len > 0) self.exec.zeroBuf(self.gctx, st.conv);
+        if (st.state_all.len > 0) self.exec.zeroBuf(self.gctx, st.state_all);
+        st.conv_len = 0;
+        st.rs_idx = 0;
+        if (st.state_all.len > self.gdnKvLen()) {
+            st.state = st.state_all.span(0, self.gdnKvLen());
+        }
+    }
+
+    fn slotKvCap(slot: *const PrefixSlot) usize {
+        return @intCast(slot.kv_cap);
+    }
+
+    /// 保证 slot 的每层全注意力 KV 至少有 `rows` 行（上限 `self.limit`）。
+    /// 扩容器按 2 倍增长（首次 128 行），`keep_rows` 行从旧区域拷到新区域
+    /// 再释放旧区域；搬运期间目标在图里可能被引用，所以先丢弃所有已录图。
+    fn ensureSlotKv(self: *Engine, slot: *PrefixSlot, rows: usize, keep_rows: usize) !void {
+        const target = @min(rows, self.limit);
+        if (target <= slotKvCap(slot)) return;
+        var cap: usize = if (slot.kv_cap == 0) @min(@as(usize, 128), self.limit) else @intCast(slot.kv_cap);
+        while (cap < target) cap *= 2;
+        if (cap > self.limit) cap = self.limit;
+        const n = self.nSlots();
+        if (slot.kv_k.len != n) {
+            const k = try self.alloc.alloc(backend.Buf, n);
+            errdefer self.alloc.free(k);
+            const v = try self.alloc.alloc(backend.Buf, n);
+            @memset(k, backend.Buf.empty);
+            @memset(v, backend.Buf.empty);
+            if (slot.kv_k.len > 0) self.alloc.free(slot.kv_k);
+            if (slot.kv_v.len > 0) self.alloc.free(slot.kv_v);
+            slot.kv_k = k;
+            slot.kv_v = v;
+        }
+        const kv_dim = @as(usize, self.cfg.n_kv_heads) * self.cfg.head_dim;
+        const new_rows: u32 = @intCast(cap);
+        const keep: u32 = @intCast(@min(keep_rows, @min(target, cap)));
+        self.exec.invalidateGraphs();
+        // 先把所有满注意力层的新 K/V 区域分配完毕再搬运；失败时释放本批新
+        // 区域，旧区域、槽容量与活跃视图保持不变。
+        var staged: [64]backend.KvRegion = undefined;
+        var staged_n: usize = 0;
+        var alloc_failed = false;
+        for (0..n) |li| {
+            const full = li == self.cfg.n_layers or self.cfg.isFullAttention(@intCast(li));
+            if (!full) continue;
+            if (staged_n >= staged.len) {
+                alloc_failed = true;
+                break;
+            }
+            const region = self.exec.allocKv(kv_dim, new_rows) catch {
+                alloc_failed = true;
+                break;
+            };
+            staged[staged_n] = region;
+            staged_n += 1;
+        }
+        if (alloc_failed) {
+            for (staged[0..staged_n]) |region| {
+                self.exec.kvFree(region.k);
+                self.exec.kvFree(region.v);
+            }
+            return error.OutOfMemory;
+        }
+        var si: usize = 0;
+        for (0..n) |li| {
+            const full = li == self.cfg.n_layers or self.cfg.isFullAttention(@intCast(li));
+            if (!full) continue;
+            const region = staged[si];
+            si += 1;
+            const old_k = slot.kv_k[li];
+            const old_v = slot.kv_v[li];
+            if (keep > 0 and old_k.len > 0) {
+                self.exec.kvCopyRows(self.gctx, region.k, old_k, 0, 0, kv_dim, keep);
+                self.exec.kvCopyRows(self.gctx, region.v, old_v, 0, 0, kv_dim, keep);
+            }
+            slot.kv_k[li] = region.k;
+            slot.kv_v[li] = region.v;
+            if (old_k.len > 0) self.exec.kvFree(old_k);
+            if (old_v.len > 0) self.exec.kvFree(old_v);
+        }
+        slot.kv_cap = new_rows;
+        if (self.prefixSlotActive() == slot) {
+            for (0..n) |li| {
+                const full = li == self.cfg.n_layers or self.cfg.isFullAttention(@intCast(li));
+                if (!full) continue;
+                self.kv[li].k = slot.kv_k[li];
+                self.kv[li].v = slot.kv_v[li];
+            }
+        }
+    }
+
+    /// 保证 slot 的每层 GDN 区域已分配并清零；活跃 slot 同步刷新视图。
+    fn ensureSlotGdn(self: *Engine, slot: *PrefixSlot) !void {
+        const n = self.nSlots();
+        const n_layers = self.cfg.n_layers;
+        const conv_dim = self.gdnConvDim();
+        const conv_rows = @as(usize, self.cfg.conv_kernel) - 1;
+        const kv_len = self.gdnKvLen();
+        const slabs = self.gdnSlabs();
+        const need_conv = slot.gdn_conv.len == n;
+        const need_state = slot.gdn_state_all.len == n and slot.gdn_state.len == n;
+        if (!need_conv or !need_state) {
+            const c = try self.alloc.alloc(backend.Buf, n);
+            errdefer self.alloc.free(c);
+            const sa = try self.alloc.alloc(backend.Buf, n);
+            errdefer self.alloc.free(sa);
+            const st = try self.alloc.alloc(backend.Buf, n);
+            @memset(c, backend.Buf.empty);
+            @memset(sa, backend.Buf.empty);
+            @memset(st, backend.Buf.empty);
+            if (slot.gdn_conv.len > 0) self.alloc.free(slot.gdn_conv);
+            if (slot.gdn_state_all.len > 0) self.alloc.free(slot.gdn_state_all);
+            if (slot.gdn_state.len > 0) self.alloc.free(slot.gdn_state);
+            slot.gdn_conv = c;
+            slot.gdn_state_all = sa;
+            slot.gdn_state = st;
+        }
+        // 先分配所有缺失的 GDN 区域；全成功后再写入槽并刷新活跃视图，
+        // 失败时释放本批已分配区域，槽与视图保持旧状态。
+        var new_conv: [64]backend.Buf = undefined;
+        var new_state: [64]backend.Buf = undefined;
+        const cap_n = @min(n, 64);
+        for (0..cap_n) |li| {
+            new_conv[li] = backend.Buf.empty;
+            new_state[li] = backend.Buf.empty;
+        }
+        var ok = true;
+        for (0..n) |li| {
+            const full = li == n_layers or self.cfg.isFullAttention(@intCast(li));
+            if (full) continue;
+            if (li >= cap_n) {
+                ok = false;
+                break;
+            }
+            if (slot.gdn_conv[li].len == 0) {
+                new_conv[li] = self.exec.allocBuf(conv_dim * conv_rows) catch {
+                    ok = false;
+                    break;
+                };
+            }
+            if (slot.gdn_state_all[li].len == 0) {
+                new_state[li] = self.exec.allocBuf(kv_len * slabs) catch {
+                    ok = false;
+                    break;
+                };
+            }
+        }
+        if (!ok) {
+            for (0..cap_n) |li| {
+                if (new_conv[li].len > 0) self.exec.kvFree(new_conv[li]);
+                if (new_state[li].len > 0) self.exec.kvFree(new_state[li]);
+            }
+            return error.OutOfMemory;
+        }
+        for (0..n) |li| {
+            const full = li == n_layers or self.cfg.isFullAttention(@intCast(li));
+            if (full) continue;
+            if (slot.gdn_conv[li].len == 0 and new_conv[li].len > 0) slot.gdn_conv[li] = new_conv[li];
+            if (slot.gdn_state_all[li].len == 0 and new_state[li].len > 0) {
+                slot.gdn_state_all[li] = new_state[li];
+                slot.gdn_state[li] = slot.gdn_state_all[li].span(0, kv_len);
+            }
+        }
+        const active = self.prefixSlotActive() == slot;
+        for (0..n) |li| {
+            const full = li == n_layers or self.cfg.isFullAttention(@intCast(li));
+            if (full) continue;
+            if (active) {
+                self.gdn[li].conv = slot.gdn_conv[li];
+                self.gdn[li].state_all = slot.gdn_state_all[li];
+                self.gdn[li].state = slot.gdn_state[li];
+                if (self.gdn[li].state_all.len > kv_len) {
+                    self.gdn[li].state = self.gdn[li].state_all.span(0, kv_len);
+                }
+            }
+        }
+    }
+
+    fn ensureSlotTokens(self: *Engine, slot: *PrefixSlot, need: usize) bool {
+        if (slot.tokens_cap >= need and slot.tokens.len >= need) return true;
+        var cap: usize = @max(@as(usize, 128), slot.tokens_cap);
+        while (cap < need) cap *= 2;
+        const grown = self.alloc.alloc(u32, cap) catch return false;
+        if (slot.tokens.len > 0) self.alloc.free(slot.tokens);
+        slot.tokens = grown;
+        slot.tokens_cap = cap;
+        return true;
+    }
+
+    /// 在所有有效 slot 中选严格前缀最长的；同长选最近使用的（MRU），平手取下标小的。
+    fn findHitSlot(self: *const Engine, prompt: []const u32) ?usize {
+        var hit_idx: ?usize = null;
+        var hit_len: usize = 0;
+        var hit_used: u64 = 0;
+        for (self.prefix_slot_meta, 0..) |slot, i| {
+            if (!slot.valid) continue;
+            if (slot.len == 0 or slot.len >= prompt.len) continue;
+            if (slot.tokens.len < slot.len) continue;
+            if (!std.mem.eql(u32, slot.tokens[0..slot.len], prompt[0..slot.len])) continue;
+            if (hit_idx == null) {
+                hit_idx = i;
+                hit_len = slot.len;
+                hit_used = slot.last_used;
+            } else if (slot.len > hit_len or (slot.len == hit_len and slot.last_used > hit_used)) {
+                hit_idx = i;
+                hit_len = slot.len;
+                hit_used = slot.last_used;
+            }
+        }
+        return hit_idx;
+    }
+
+    /// 选槽：优先空槽（`!valid`），否则淘汰最久未用（LRU），平手取下标小的。
+    fn pickSlotForReuse(self: *Engine) usize {
+        for (self.prefix_slot_meta, 0..) |slot, i| {
+            if (!slot.valid) return i;
+        }
+        var best: usize = 0;
+        var best_used: u64 = std.math.maxInt(u64);
+        for (self.prefix_slot_meta, 0..) |slot, i| {
+            if (slot.last_used < best_used) {
+                best_used = slot.last_used;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+
+    /// 为一次请求准备活跃 slot：命中选最长严格前缀，否则空槽/LRU 淘汰。
+    /// 未启用或带输入行时仅让当前 slot 失效并解绑，返回 0。
+    /// 成功返回应跳过的 prompt token 数（未命中为 0）。
+    fn prepareSlotForRequest(self: *Engine, prompt: []const u32, rows: []const InputRow) usize {
+        if (!prefix_cache_enabled or self.prefix_slot_meta.len == 0 or rows.len != 0) {
+            self.invalidateActiveSlot();
+            self.unbindSlot();
+            self.last_prefix_hit = 0;
+            return 0;
+        }
+        if (self.taps_active) {
+            // tap 平面要求整段 prompt 都被前向过；开启 tap 时不复用任何 slot。
+            self.invalidateActiveSlot();
+            self.unbindSlot();
+            self.last_prefix_hit = 0;
+            return 0;
+        }
+        const hit_idx = self.findHitSlot(prompt);
+        const hit_len: usize = if (hit_idx) |hi| self.prefix_slot_meta[hi].len else 0;
+        const idx: usize = hit_idx orelse self.pickSlotForReuse();
+        const slot = &self.prefix_slot_meta[idx];
+        if (hit_idx == null) {
+            // 未命中：保留区域复用内存，清空有效标记与 GDN 状态。
+            slot.valid = false;
+            slot.len = 0;
+        }
+        const need_rows = @min(prompt.len + 1, self.limit);
+        const keep_rows: usize = if (hit_idx != null) hit_len else 0;
+        self.bindSlot(idx);
+        // 命中且区域已够用时无需扩容；容量不够才扩容（会丢图并搬运已有行）。
+        if (need_rows > slotKvCap(slot)) {
+            self.ensureSlotKv(slot, need_rows, keep_rows) catch {
+                self.invalidateActiveSlot();
+                self.unbindSlot();
+                self.last_prefix_hit = 0;
+                return 0;
+            };
+        }
+        self.ensureSlotGdn(slot) catch {
+            self.invalidateActiveSlot();
+            self.unbindSlot();
+            self.last_prefix_hit = 0;
+            return 0;
+        };
+        // 绑定后刷新视图（`ensureSlotGdn` 可能刚分配/刷新）。
+        self.bindSlot(idx);
+        if (hit_idx) |_| {
+            for (0..self.cfg.n_layers) |li| {
+                if (self.cfg.isFullAttention(@intCast(li))) {
+                    self.kv[li].len = @intCast(hit_len);
+                } else {
+                    const st = &self.gdn[li];
+                    st.conv_len = @intCast(hit_len);
+                    st.rs_idx = 0;
+                    if (st.state_all.len > 0) st.state = st.state_all.span(0, self.gdnKvLen());
+                }
+            }
+            slot.last_used = self.nextTick();
+            self.last_prefix_hit = hit_len;
+            return hit_len;
+        }
+        self.last_prefix_hit = 0;
+        // 未命中：本次从零前向，清零活跃 slot 的 GDN 状态与长度。
+        for (self.kv[0..self.cfg.n_layers]) |*cache| cache.len = 0;
+        for (0..self.cfg.n_layers) |li| {
+            if (!self.cfg.isFullAttention(@intCast(li))) self.zeroSlotGdn(li);
+        }
+        slot.valid = false;
+        slot.len = 0;
+        slot.last_used = self.nextTick();
+        return 0;
+    }
+
+    fn nextTick(self: *Engine) u64 {
+        self.prefix_tick += 1;
+        return self.prefix_tick;
+    }
+
+    /// 请求结束/出错时让当前活跃 slot 失效（其他 slot 保留）；`free_memory`
+    /// 为 true 时释放全部 slot 资源（仅销毁路径）。
     fn clearPrefix(self: *Engine, free_memory: bool) void {
-        self.prefix_valid = false;
-        self.prefix_len = 0;
         self.last_prefix_len = 0;
         self.last_prefix_hit = 0;
-        if (free_memory and self.prefix_tokens.len > 0) {
-            self.alloc.free(self.prefix_tokens);
+        if (self.prefix_slot_meta.len == 0) return;
+        self.invalidateActiveSlot();
+        if (free_memory) self.freePrefixSlots();
+    }
+
+    fn invalidateActiveSlot(self: *Engine) void {
+        if (self.prefixSlotActive()) |slot| {
+            slot.valid = false;
+            slot.len = 0;
         }
-        if (free_memory) self.prefix_tokens = &.{};
     }
 
-    fn prefixHitLen(self: *const Engine, prompt: []const u32, rows: []const InputRow) usize {
-        if (!prefix_cache_enabled or !self.prefix_valid or rows.len != 0) return 0;
-        if (self.prefix_len == 0 or self.prefix_len >= prompt.len) return 0;
-        if (self.prefix_tokens.len < self.prefix_len) return 0;
-        if (!std.mem.eql(u32, prompt[0..self.prefix_len], self.prefix_tokens[0..self.prefix_len])) return 0;
-        return self.prefix_len;
-    }
-
+    /// 保存本次生成终态到活跃 slot。`prompt` 与已前向的生成 token 构成新前缀。
     fn savePrefix(self: *Engine, prompt: []const u32, out: []const u32, forwarded: usize) void {
-        if (!prefix_cache_enabled) {
-            self.clearPrefix(true);
+        if (!prefix_cache_enabled or self.prefix_slot_meta.len == 0) {
+            self.clearPrefix(false);
             return;
         }
         const forwarded_generated = @min(forwarded, out.len);
         const total = prompt.len + forwarded_generated;
         if (total == 0 or total >= self.limit) {
-            self.clearPrefix(true);
+            self.invalidateActiveSlot();
+            self.last_prefix_len = 0;
             return;
         }
-        if (self.prefix_tokens.len < total) {
-            const old = self.prefix_tokens;
-            const grown = self.alloc.alloc(u32, total) catch {
-                self.clearPrefix(true);
-                return;
-            };
-            if (old.len > 0) self.alloc.free(old);
-            self.prefix_tokens = grown;
+        const idx = self.prefix_active;
+        if (idx < 0) return;
+        const slot = &self.prefix_slot_meta[@intCast(idx)];
+        if (!self.ensureSlotTokens(slot, total)) {
+            self.invalidateActiveSlot();
+            return;
         }
-        @memcpy(self.prefix_tokens[0..prompt.len], prompt);
+        @memcpy(slot.tokens[0..prompt.len], prompt);
         if (forwarded_generated > 0) {
-            @memcpy(self.prefix_tokens[prompt.len .. prompt.len + forwarded_generated], out[0..forwarded_generated]);
+            @memcpy(slot.tokens[prompt.len .. prompt.len + forwarded_generated], out[0..forwarded_generated]);
         }
-        self.prefix_len = total;
-        self.prefix_valid = true;
+        slot.len = total;
+        slot.valid = true;
+        slot.last_used = self.nextTick();
         self.last_prefix_len = total;
     }
 
@@ -3661,9 +4131,12 @@ pub const Engine = struct {
     }
 
     pub fn specTapEnable(self: *Engine, layers: []const u32) !void {
-        self.tap_layers = &.{};
-        self.tap_hidden = backend.Buf.empty;
-        if (layers.len == 0) return;
+        if (layers.len == 0) {
+            self.tap_layers = &.{};
+            self.tap_hidden = backend.Buf.empty;
+            self.taps_active = false;
+            return;
+        }
         // `nbatch` is 0 when batching is disabled (`WUKONG_NO_BATCH`), and a
         // zero-sized tap buffer would silently disable the taps.  Refuse rather
         // than allocate nothing: the caller asked for observation.
@@ -4051,9 +4524,31 @@ pub const Engine = struct {
         return self.generatePlainRows(alloc, prompt, rows, next_position, n_predict, progress, progress_ctx, halt);
     }
 
+    /// 在每次前向前保证活跃 slot 的 KV 容量覆盖 `rows_needed`（不超过上限）；
+    /// 扩容后重新绑定视图并把已前向进度（`kv.len`/`conv_len`）恢复回去。
+    fn ensureActiveKv(self: *Engine, rows_needed: usize, pos: usize) !void {
+        const slot = self.prefixSlotActive() orelse return;
+        if (rows_needed > self.limit) return error.ContextLengthExceeded;
+        if (rows_needed <= slotKvCap(slot)) return;
+        // 扩容前先记录各全注意力层的活跃行数：调用设置 `pos` 是下一行位置，
+        // 已完成的前向行数即 `pos`（prefill 块为块起点，decode 为当前位置）。
+        const keep_rows = @min(pos, self.limit);
+        self.ensureSlotKv(slot, rows_needed, keep_rows) catch {
+            self.invalidateActiveSlot();
+            self.unbindSlot();
+            return error.OutOfMemory;
+        };
+        // 扩容只替换 KV 区域视图；`kv.len` 与 GDN 状态保持调用前的进度。
+        for (self.kv) |*cache| {
+            if (cache.k.len > 0 and @as(usize, cache.len) > slotKvCap(slot)) {
+                cache.len = @intCast(@min(cache.len, slotKvCap(slot)));
+            }
+        }
+    }
+
     fn generatePlainRows(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, rows: []const InputRow, next_position: u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const bool) !GenResult {
         if (rows.len != 0 and rows.len != prompt.len) {
-            self.clearPrefix(true);
+            self.clearPrefix(false);
             return error.InvalidInputRows;
         }
         // Restart the PRNG at its seed so every `generate` call (and every
@@ -4061,44 +4556,22 @@ pub const Engine = struct {
         // itself never draws (forwardLogits below), so the first coin spent
         // is the first generated token — on CPU and CUDA alike.
         self.sampler.reseed();
-        var hit_len = self.prefixHitLen(prompt, rows);
-        if (hit_len > 0 and self.taps_active) {
-            // spec 的 tap 平面要求整个 prompt 都被前向过（`generateSpecUntil`
-            // 开始时清零 `mtp_history` 并填充 ring）；前缀命中跳过了前半段，
-            // spec 路径会读到空的 tap。命中时直接丢弃缓存，本次照常全量前向。
-            self.clearPrefix(true);
-            hit_len = 0;
-        }
-        self.last_prefix_hit = hit_len;
-        if (hit_len == 0) {
-            self.reset();
-        } else {
-            // decode 图重放期间设备端的 KV/GDN 状态已推进，但主机侧
-            // `cache.len` 只在录制时走过一步；命中后后续 chunk prefill 的
-            // `forwardFullChunk`/`attnChunk` 以 `cache.len` 作为块起点，必须
-            // 先对齐到命中长度，否则写入行号与 attention 范围整体错位。
-            for (self.kv) |*cache| cache.len = @intCast(hit_len);
-            for (self.gdn) |*st| st.conv_len = @intCast(hit_len);
-        }
-
-        // The KV cache is `Engine.max_seq` slots; the prompt must fit and leave
-        // room for at least the sampled-but-not-yet-appended token, otherwise
-        // the prefill loop would run past the end of the cache.
         if (prompt.len == 0) {
-            self.clearPrefix(true);
+            self.clearPrefix(false);
             return error.EmptyPrompt;
         }
         if (prompt.len >= self.limit) {
-            self.clearPrefix(true);
+            self.clearPrefix(false);
             std.debug.print(
                 "generate: prompt is {d} tokens, but the context holds {d}\n",
                 .{ prompt.len, self.limit },
             );
             return error.ContextLengthExceeded;
         }
+        const hit_len = self.prepareSlotForRequest(prompt, rows);
 
         const io = self.io;
-        errdefer self.clearPrefix(true);
+        errdefer self.clearPrefix(false);
         // Profiling covers prefill too: prof_phase used to be set only after
         // the prefill loop, so every prefill sample reported calls=0 and the
         // batched kernels -- exactly the part worth profiling -- were invisible.
@@ -4109,13 +4582,14 @@ pub const Engine = struct {
         if (rows.len != 0) {
             for (prompt, rows, 0..) |token, row, slot| {
                 if (row.embedding.len != 0 and row.embedding.len != self.cfg.hidden) {
-                    self.clearPrefix(true);
+                    self.clearPrefix(false);
                     return error.InvalidEmbeddingWidth;
                 }
                 last_logits = self.forwardInputRow(token, @intCast(slot), row);
             }
         } else if (self.nbatch == 0) {
             for (prompt[@min(hit_len, prompt.len)..], @min(hit_len, prompt.len)..) |t, i| {
+                try self.ensureActiveKv(i + 1, i);
                 last_logits = self.forwardTokenEmbedded(t, @intCast(i));
             }
         } else {
@@ -4130,6 +4604,7 @@ pub const Engine = struct {
                 // 尾巴块可能只有 1 个 token（`prompt.len % nbatch == 1`）。两种
                 // 形状是**并列**的：`forwardChunk` 只断言 k > 1、内部不转发，
                 // 单行一律由调用方走 `forwardLogits`。
+                try self.ensureActiveKv(i + n, i);
                 if (n == 1) {
                     last_logits = self.forwardTokenEmbedded(prompt[i], @intCast(i));
                 } else {
@@ -4146,7 +4621,7 @@ pub const Engine = struct {
 
         var out: std.ArrayList(u32) = .empty;
         errdefer {
-            self.clearPrefix(true);
+            self.clearPrefix(false);
             out.deinit(alloc);
         }
         var pos: u32 = @intCast(prompt.len);
@@ -4187,7 +4662,10 @@ pub const Engine = struct {
                 const logical = next_position + @as(u32, @intCast(generated));
                 const logits = self.forwardInputRow(next, pos, .{ .axes = @splat(logical) });
                 next = self.sampleTargetRow(logits, 0, pos, next);
-            } else next = self.step(next, pos);
+            } else {
+                try self.ensureActiveKv(@as(usize, pos) + 1, pos);
+                next = self.step(next, pos);
+            }
             gen_ns += t0.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             pos += 1;
             generated += 1;
@@ -4198,7 +4676,7 @@ pub const Engine = struct {
             const forwarded_generated = if (pos > prompt.len) @as(usize, pos - @as(u32, @intCast(prompt.len))) else 0;
             self.savePrefix(prompt, out.items, forwarded_generated);
         } else {
-            self.clearPrefix(true);
+            self.clearPrefix(false);
         }
         const per: f64 = if (out.items.len > 0)
             @as(f64, @floatFromInt(gen_ns)) / 1e6 / @as(f64, @floatFromInt(out.items.len))
@@ -4281,16 +4759,59 @@ pub const Engine = struct {
         halt: ?*const bool,
     ) !GenResult {
         self.sampler.reseed();
-        self.reset();
-        self.clearPrefix(true);
-
-        if (prompt.len == 0) return error.EmptyPrompt;
+        self.last_prefix_hit = 0;
+        self.last_prefix_len = 0;
+        // 推测解码不参与前缀复用：让当前 slot 失效（其他 slot 保留）并解绑，
+        // 本次前向使用空缓存；结束后也不保存。
+        self.invalidateActiveSlot();
+        self.taps_active = true;
+        self.unbindSlot();
         if (prompt.len >= self.limit) {
+            self.invalidateActiveSlot();
+            self.unbindSlot();
+            self.taps_active = false;
             std.debug.print(
                 "generateSpec: prompt is {d} tokens, but the context holds {d}\n",
                 .{ prompt.len, self.limit },
             );
             return error.ContextLengthExceeded;
+        }
+        if (prompt.len == 0) {
+            self.invalidateActiveSlot();
+            self.unbindSlot();
+            self.taps_active = false;
+            return error.EmptyPrompt;
+        }
+        if (self.prefix_slot_meta.len > 0) {
+            const idx = self.pickSlotForReuse();
+            const slot = &self.prefix_slot_meta[idx];
+            slot.valid = false;
+            slot.len = 0;
+            self.bindSlot(idx);
+            self.ensureSlotKv(slot, @min(prompt.len + 1, self.limit), 0) catch {
+                self.invalidateActiveSlot();
+                self.unbindSlot();
+                self.taps_active = false;
+                return error.OutOfMemory;
+            };
+            self.ensureSlotGdn(slot) catch {
+                self.invalidateActiveSlot();
+                self.unbindSlot();
+                self.taps_active = false;
+                return error.OutOfMemory;
+            };
+            self.bindSlot(idx);
+            for (0..self.cfg.n_layers) |li| {
+                if (!self.cfg.isFullAttention(@intCast(li))) self.zeroSlotGdn(li);
+            }
+            defer {
+                // spec 自身不参与前缀复用；正常或错误退出时使当前 slot 失效并解绑。
+                self.invalidateActiveSlot();
+                self.unbindSlot();
+                self.taps_active = false;
+            }
+        } else {
+            defer self.taps_active = false;
         }
         const io = self.io;
         self.exec.profReset();
@@ -4300,6 +4821,7 @@ pub const Engine = struct {
         if (self.mtp_history) |h| self.exec.zeroBuf(self.gctx, h.hidden);
         if (self.nbatch == 0) {
             for (prompt, 0..) |t, i| {
+                try self.ensureActiveKv(i + 1, i);
                 last_logits = self.forwardTokenEmbedded(t, @intCast(i));
             }
         } else {
@@ -4309,6 +4831,7 @@ pub const Engine = struct {
                 // 尾巴块可能只有 1 个 token（`prompt.len % nbatch == 1`）。两种
                 // 形状是**并列**的：`forwardChunk` 只断言 k > 1、内部不转发，
                 // 单行一律由调用方走 `forwardLogits`。
+                try self.ensureActiveKv(i + n, i);
                 if (n == 1) {
                     last_logits = self.forwardTokenEmbedded(prompt[i], @intCast(i));
                 } else {
@@ -4395,6 +4918,7 @@ pub const Engine = struct {
                     var vbuf: [spec_verify_rows]u32 = undefined;
                     var n_verify: usize = 0;
                     const room_verify = @min(n_draft + 1, spec_verify_rows);
+                    try self.ensureActiveKv(@as(usize, pos) + room_verify, pos);
                     vbuf[n_verify] = next;
                     n_verify += 1;
                     while (n_verify < room_verify) : (n_verify += 1) {
@@ -4454,6 +4978,7 @@ pub const Engine = struct {
                 // Nothing was drafted this round: one ordinary step, exactly as
                 // plain decode would do.
                 const anchor = next;
+                try self.ensureActiveKv(@as(usize, pos) + 1, pos);
                 next = self.step(next, pos);
                 self.appendMtpHistory(&.{anchor}, pos, 0);
                 self.specRingPush();

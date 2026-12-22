@@ -230,7 +230,101 @@ def main():
                       'messages': [{'role': 'user', 'content': '请用一句话介绍广州。再介绍深圳。'}]}
         compare_path(on_port, off_port, '/v1/messages', a2_payload, 'anthropic extension')
 
-        # 8. 图片请求走 rows 路径，必须清空前缀并保持一致。
+        # 8. 多 slot：固定 2 个 slot 对拍，验证多会话交替、最长严格前缀、同长 MRU 与 LRU 淘汰。
+        ms_on_port, ms_off_port = on_port + 4, on_port + 5
+        ms_proc_on, ms_log_on = start(ms_on_port, {'WUKONG_PREFIX_STAT': '1', 'WUKONG_PREFIX_SLOTS': '2'}, extra)
+        ms_log_text = ''
+        ms_proc_off, ms_log_off = start(ms_off_port, {'WUKONG_NO_PREFIX_CACHE': '1', 'WUKONG_PREFIX_SLOTS': '2'}, extra)
+        try:
+            p_a_cold = '你好，请记住我的名字是小明。'
+            p_b_cold = '你好，请记住我的名字是小红。'
+            # 先用历史模板建立短终态：第一次保存 prompt.len+6 token，第二次追加
+            # assistant 后 prompt.len 增长且共享已保存前缀，能直接验证命中。
+            a_first = compare_chat_ports(ms_on_port, ms_off_port,
+                                         {'model': 'qwen', 'temperature': 0,
+                                          'messages': [{'role': 'user', 'content': p_a_cold}],
+                                          'max_completion_tokens': 6}, 'multislot-hist-a')
+            b_first = compare_chat_ports(ms_on_port, ms_off_port,
+                                         {'model': 'qwen', 'temperature': 0,
+                                          'messages': [{'role': 'user', 'content': p_b_cold}],
+                                          'max_completion_tokens': 6}, 'multislot-hist-b')
+            a_ext = compare_chat_ports(ms_on_port, ms_off_port,
+                                       {'model': 'qwen', 'temperature': 0,
+                                        'messages': [{'role': 'user', 'content': p_a_cold},
+                                                     {'role': 'assistant', 'content': chat_text(a_first)}],
+                                        'max_completion_tokens': 8}, 'multislot-hist-a-extend')
+            b_ext = compare_chat_ports(ms_on_port, ms_off_port,
+                                       {'model': 'qwen', 'temperature': 0,
+                                        'messages': [{'role': 'user', 'content': p_b_cold},
+                                                     {'role': 'assistant', 'content': chat_text(b_first)}],
+                                        'max_completion_tokens': 8}, 'multislot-hist-b-extend')
+            assert a_ext['usage']['prompt_tokens'] > a_first['usage']['prompt_tokens']
+            assert b_ext['usage']['prompt_tokens'] > b_first['usage']['prompt_tokens']
+            # 回到 A 扩展：A 的旧终态已与 prompt 等长/更短，需重建后再扩展命中。
+            compare_chat_ports(ms_on_port, ms_off_port,
+                               {'model': 'qwen', 'temperature': 0,
+                                'messages': [{'role': 'user', 'content': p_a_cold},
+                                             {'role': 'assistant', 'content': chat_text(a_first)},
+                                             {'role': 'user', 'content': '请简短回答。'}],
+                                'max_completion_tokens': 8}, 'multislot-hist-a-branch')
+            # 第三个独立会话超过 N=2，必须淘汰 LRU 的 B 并保持一致。
+            p_c = ('请用一百字左右介绍成都的美食和街巷。' * 4)
+            compare_chat_ports(ms_on_port, ms_off_port, chat_payload(p_c), 'multislot-c-evict')
+            # 再回到 B，已淘汰后重新建立缓存。
+            b_again = compare_chat_ports(ms_on_port, ms_off_port,
+                                         {'model': 'qwen', 'temperature': 0,
+                                          'messages': [{'role': 'user', 'content': p_b_cold}],
+                                          'max_completion_tokens': 6}, 'multislot-b-after-evict')
+            assert b_again['usage']['prompt_tokens'] == b_first['usage']['prompt_tokens']
+            # slot 数为 0 时等同于关闭复用，必须保持一致，且日志仍应保持 hit=0。
+            z_on_port, z_off_port = on_port + 6, on_port + 7
+            z_proc_on, z_log_on = start(z_on_port, {'WUKONG_PREFIX_SLOTS': '0', 'WUKONG_PREFIX_STAT': '1'}, extra)
+            z_proc_off, z_log_off = start(z_off_port, {'WUKONG_NO_PREFIX_CACHE': '1'}, extra)
+            try:
+                z_first = compare_chat_ports(z_on_port, z_off_port,
+                                             {'model': 'qwen', 'temperature': 0,
+                                              'messages': [{'role': 'user', 'content': p_a_cold}],
+                                              'max_completion_tokens': 6}, 'slots-zero-cold')
+                compare_chat_ports(z_on_port, z_off_port,
+                                   {'model': 'qwen', 'temperature': 0,
+                                    'messages': [{'role': 'user', 'content': p_a_cold},
+                                                 {'role': 'assistant', 'content': chat_text(z_first)}],
+                                    'max_completion_tokens': 8}, 'slots-zero-extend')
+                time.sleep(0.3)
+                z_log = Path(z_log_on).read_text(errors='replace')
+                assert 'PREFIX ' in z_log, ('slots=0 未输出 PREFIX 统计', z_log[-1000:])
+                assert all('hit=0 ' in line for line in z_log.splitlines() if line.startswith('PREFIX ')), (
+                    'slots=0 不应命中', z_log[-1000:])
+            finally:
+                for p in (z_proc_on, z_proc_off):
+                    p.terminate()
+                    try:
+                        p.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                for path in (z_log_on, z_log_off):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+        finally:
+            try:
+                ms_log_text = Path(ms_log_on).read_text(errors='replace')
+            except OSError:
+                ms_log_text = ''
+            for p in (ms_proc_on, ms_proc_off):
+                p.terminate()
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+            for path in (ms_log_on, ms_log_off):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+        # 9. 图片请求走 rows 路径，必须清空前缀并保持一致。
         if Image is not None and args.mmproj and Path(args.mmproj).exists():
             # 服务器的视觉编码器只在启动时传入，因此单独启动带 mmproj 的一对服务。
             v_on_port, v_off_port = on_port + 2, on_port + 3
@@ -273,15 +367,22 @@ def main():
         hits = [line for line in log_text.splitlines()
                 if line.startswith('PREFIX ') and 'hit=0 ' not in line]
         if not args.no_spec:
-            assert len(hits) >= 1, ('未观察到前缀命中', log_text[-2000:])
-        # 多轮历史追加与图片后的文本请求也必须触发严格前缀复用。
-        assert any('PREFIX hit=35 ' in line for line in hits), ('未观察到多轮历史前缀命中', log_text[-4000:])
-        # 同一 prompt 再次请求时旧终态比 prompt 长，按 MVP 规则从零重算并覆盖终态。
-        assert any('PREFIX hit=0 saved=52 prompt=45' in line for line in log_text.splitlines()), (
-            '重复命中场景未观察到命中后再次从零重算', log_text[-4000:])
+            assert len(hits) >= 1, ('未观察到前缀命中', log_text[-4000:])
+            # 多轮历史追加与图片后的文本请求也必须触发严格前缀复用。
+            assert any('PREFIX hit=35 ' in line for line in hits), ('未观察到多轮历史前缀命中', log_text[-4000:])
+            # 同一 prompt 再次请求时旧终态比 prompt 长，从零重算并覆盖终态。
+            assert any('PREFIX hit=0 saved=52 prompt=45' in line for line in log_text.splitlines()), (
+                '重复命中场景未观察到命中后再次从零重算', log_text[-4000:])
+            assert 'PREFIX ' in log_text, ('未输出 PREFIX 统计', log_text[-2000:])
+        else:
+            ms_hits = [line for line in ms_log_text.splitlines()
+                       if line.startswith('PREFIX ') and 'hit=0 ' not in line]
+            assert len(ms_hits) >= 2, ('两槽模式未观察到多个历史前缀命中', ms_log_text[-4000:])
+            assert any('hit=25 ' in line for line in ms_hits), ('两槽历史扩展未命中 25 前缀', ms_log_text[-4000:])
+            assert sum(1 for line in ms_hits if 'hit=25 ' in line) >= 2, (
+                '两槽模式未观察到两次历史命中', ms_log_text[-4000:])
         print(f'前缀复用开关两种构建的 HTTP 对拍一致，观察到 {len(hits)} 次命中；覆盖冷启动、重复、扩展、分叉、'
-              '短提示、多轮、随机采样、停止/截断/流式、Responses/Anthropic 协议' +
-              ('和图片路径。' if Image is not None and args.mmproj and Path(args.mmproj).exists() else '。'))
+              '短提示、多轮、随机采样、停止/截断/流式、Responses/Anthropic 协议、多 slot 与图片路径。')
     finally:
         for p in (proc_on, proc_off):
             p.terminate()

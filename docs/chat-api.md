@@ -77,17 +77,19 @@ zig-out/bin/wukong run "$model" '2+2 等于几？' --backend cpu --no-spec --thr
 
 引擎按 GGUF 声明复用循环层权重，每次层访问独立维护 KV 和短卷积历史。当前上下文上限为 4096 token，包含输入和输出。CUDA 后端在设备上执行矩阵投影、目标模型相对注意力，以及选中专家的上投影、SiTU、下投影和加权求和。KV 常驻显存，主机保留环形槽的备份以支持回滚。路由、短卷积和采样在 CPU 上执行。`chat` 的模板上下文和 Chat Completions 请求可以传 `reasoning_effort`，省略时采用模型模板默认值。当前多模态支持范围仍限于 Qwen3.5。
 
-`run`、`chat`、`serve` 在 CUDA 构建中默认使用 CUDA，CPU 构建使用 CPU。Inkling 默认从目标模型目录加载 `dspark-Inkling-2-Mini-Q8_0.gguf`，也可用 `--dspark FILE` 指定路径。带 nextn 头的 `qwen35` 架构以及 CUDA 上的 `qwen4exp` 默认启用 MTP。`--backend cpu` 或 `WUKONG_BACKEND=cpu` 可单独切换到 CPU，`--no-spec` 或 `WUKONG_SPEC=0` 可单独关闭推测解码。`--draft-max N` 可限制每轮草稿数，CUDA 默认 1，CPU 默认 2，上限取决于草稿模型的块宽。草稿模型读取目标模型的四路隐藏状态，使用自身的三层注意力和 Markov 头提出候选。目标模型批量验证，从左往右按用户的采样配置取 token，遇到首个分歧就采用目标 token 并截断状态。流式接口只发布已确认的 token。`run` 结束时的 `Spec` 行给出轮数、提出数和接受数。
+`run`、`chat`、`serve` 在 CUDA 构建中默认使用 CUDA，CPU 构建使用 CPU。Inkling 默认从目标模型目录加载 `dspark-Inkling-2-Mini-Q8_0.gguf`，也可用 `--dspark FILE` 指定路径。带 nextn 头的 `qwen35` 架构以及 CUDA 上的 `qwen4exp` 默认启用 MTP。跨请求前缀复用默认开启，并通过固定的 N 个缓存 slot 与 `previous_response_id`、Responses 协议会话缓存相互独立。`--backend cpu` 或 `WUKONG_BACKEND=cpu` 可单独切换到 CPU，`--no-spec` 或 `WUKONG_SPEC=0` 可单独关闭推测解码。`--draft-max N` 可限制每轮草稿数，CUDA 默认 1，CPU 默认 2，上限取决于草稿模型的块宽。草稿模型读取目标模型的四路隐藏状态，使用自身的三层注意力和 Markov 头提出候选。目标模型批量验证，从左往右按用户的采样配置取 token，遇到首个分歧就采用目标 token 并截断状态。流式接口只发布已确认的 token。`run` 结束时的 `Spec` 行给出轮数、提出数和接受数。
 
-## Qwen3.5 跨请求前缀复用（MVP）
+## Qwen3.5 跨请求前缀复用
 
-Qwen3.5 纯文本推理默认启用跨请求前缀复用。请求结束时只保留**一份**最新终态（KV cache 与 GDN 状态）及对应的 token 序列；下一次请求的 prompt 以该序列为严格前缀时，跳过已缓存前缀的前向，只计算新增后缀。完全相同的 prompt、分叉 prompt 都不会命中，会从零重算并覆盖旧终态。
+Qwen3.5 纯文本推理默认启用跨请求前缀复用。引擎固定保留 N 个缓存 slot（默认 4），每个 slot 独立保存一份完整终态（全注意力层 KV、GDN 卷积/递归状态及对应的 token 序列），因此多个智能体或会话交替推进时可以各自命中自己的缓存。
 
-- 复用开关：默认开启；设置 `WUKONG_NO_PREFIX_CACHE=1` 关闭。设置 `WUKONG_PREFIX_STAT=1` 后，CLI 标准错误与服务日志每次生成打印 `PREFIX hit=… saved=… prompt=…`。
-- 命中条件：上一轮为无输入行的纯文本生成，请求 prompt 长度严格大于已存前缀，且旧 token 序列等于新 prompt 的开头。命中后只对新增 token 做 prefill，位置、RoPE 与 KV/GDN 状态从旧终态继续。
-- 清空条件：带输入行的请求（图片等多模态输入）会清空前缀；请求出错、prompt 超过上下文上限、推理路径（MTP/推测解码）不参与复用并清空前缀。多模态请求不会写入前缀缓存。
-- 显存：只保留一份终态，不保存逐位置或每 256 token 的快照。128k token 上下文的 27B 纯文本模型，全注意力层 KV 约 32 MiB，GDN 状态约 32 MiB，合计约 64 MiB；若把每 256 token 的状态都存一份（512 份 × 约 32 MiB）才会达到约 16 GiB，本方案不这样做。
-- 对拍测试：`python3 tests/check_prefix_cache.py`（CPU）或 `python3 tests/check_prefix_cache.py --backend cuda --base-port 19090`（CUDA），分别启动关闭与开启前缀复用两个服务，比较生成结果，覆盖冷启动、重复、扩展、分叉、多轮、随机采样、停止/截断/流式及多模态请求。
+- 复用开关：默认开启；`WUKONG_PREFIX_SLOTS=N` 设置 slot 数（默认 4，0 表示关闭，上限 64）；`WUKONG_NO_PREFIX_CACHE=1` 关闭复用。设置 `WUKONG_PREFIX_STAT=1` 后，CLI 标准错误与服务日志每次生成打印 `PREFIX hit=… saved=… prompt=…`。
+- 命中规则：在已保存的 slot 中选与当前 prompt 共享最长严格前缀的 slot（旧序列必须严格短于新 prompt，至少重算最后一个 token 才有 logits；平手时取最近使用的 slot），跳过公共前缀的前向，只计算新增后缀，位置、RoPE、KV 与 GDN 状态从该 slot 的终态继续。命中后旧终态直接作为新请求的前缀基线，超出公共前缀的旧 token 不再参与计算，随后由本次前向覆盖对应位置。
+- 槽位不足时按 LRU 淘汰最久未使用的 slot；未命中的请求优先使用空槽，否则淘汰 LRU slot。
+- KV 动态增长：每个 slot 的全注意力 KV 初始只分配 128 行（不超过上下文上限），prefill 与解码追加 token 需要更多行时按 2 倍扩容并搬运已有行，直到上下文上限；不再按上下文上限为每个 slot 预分配。GDN 状态每层固定一份（含推测解码所需的快照块）。
+- 清空条件：带输入行的请求（图片等多模态输入）不复用也不写入 slot，并清空当前绑定 slot 的有效标记；请求出错或 prompt 超过上下文上限时使当前 slot 失效；推测解码（MTP/tap）不参与前缀复用并使当前 slot 失效，其他 slot 保留。其他 slot 的有效缓存不受影响。
+- 显存与内存：每 slot 的 KV 占用随实际使用长度增长。满 128k 上下文的 27B 纯文本模型，单 slot 全注意力层 KV 约 32 MiB、GDN 状态约 32 MiB，默认 4 个 slot 合计约 256 MiB，远低于按 256 token 逐份保存 GDN 状态（512 份 × 约 32 MiB ≈ 16 GiB）的方案。
+- 对拍测试：`python3 tests/check_prefix_cache.py`（CPU）或 `python3 tests/check_prefix_cache.py --backend cuda --base-port 19090`（CUDA），分别启动关闭与开启前缀复用的服务，比较生成结果，覆盖冷启动、重复、扩展、分叉、多轮、随机采样、停止/截断/流式、多模态请求，以及多 slot 场景（多会话交替命中、最长前缀优先、LRU 淘汰）。
 
 ## OpenAI Chat Completions
 

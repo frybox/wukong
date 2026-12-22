@@ -742,11 +742,14 @@ pub const KvDequantScratch = struct {
     v: []f32 = &.{},
 
     pub fn ensure(self: *KvDequantScratch, alloc: std.mem.Allocator, rows: usize) anyerror!void {
-        if (self.k.len >= rows) return;
+        if (self.k.len >= rows and self.v.len >= rows) return;
+        const nk = try alloc.alloc(f32, rows);
+        errdefer alloc.free(nk);
+        const nv = try alloc.alloc(f32, rows);
         if (self.k.len > 0) alloc.free(self.k);
         if (self.v.len > 0) alloc.free(self.v);
-        self.k = try alloc.alloc(f32, rows);
-        self.v = try alloc.alloc(f32, rows);
+        self.k = nk;
+        self.v = nv;
     }
 };
 
@@ -1127,7 +1130,10 @@ pub const CpuBackend = struct {
     fn vAllocBuf(ctx: *anyopaque, len: usize) anyerror!Buf {
         const self: *CpuBackend = @ptrCast(@alignCast(ctx));
         const s = try self.alloc.alloc(f32, len);
-        self.bufs.append(self.alloc, s) catch return error.OutOfMemory;
+        self.bufs.append(self.alloc, s) catch |e| {
+            self.alloc.free(s);
+            return e;
+        };
         return Buf.wrap(s);
     }
 
@@ -1157,24 +1163,20 @@ pub const CpuBackend = struct {
             self.alloc.free(kb);
             return error.OutOfMemory;
         };
+        errdefer {
+            self.alloc.free(kb);
+            self.alloc.free(vb);
+        }
         if (self.kv_type != .f32) {
+            // 多个 slot 各自按需扩容会多次调用 `vAllocKv`；`ensure` 保留
+            // 更大的已有区域，`attnDecodeKv` 只需覆盖当前 slot 的行数。
             try self.kv_scratch.ensure(self.alloc, max_seq * kv_dim);
         }
         const kview: []f32 = @as([*]f32, @ptrCast(@alignCast(kb.ptr)))[0..flen];
         const vview: []f32 = @as([*]f32, @ptrCast(@alignCast(vb.ptr)))[0..flen];
-        self.bufs.append(self.alloc, kview) catch {
-            self.alloc.free(kb);
-            self.alloc.free(vb);
-            return error.OutOfMemory;
-        };
-        self.bufs.append(self.alloc, vview) catch {
-            // kview is already tracked: untrack it, then free both regions
-            // (freeing the f32 views releases the underlying u8 allocations).
-            _ = self.bufs.pop();
-            self.alloc.free(kview);
-            self.alloc.free(vview);
-            return error.OutOfMemory;
-        };
+        self.bufs.append(self.alloc, kview) catch return error.OutOfMemory;
+        errdefer _ = self.bufs.pop();
+        self.bufs.append(self.alloc, vview) catch return error.OutOfMemory;
         return .{ .k = Buf.wrap(kview), .v = Buf.wrap(vview) };
     }
 
@@ -1183,6 +1185,50 @@ pub const CpuBackend = struct {
         _ = g;
         const self: *CpuBackend = @ptrCast(@alignCast(ctx));
         kvAppendRows(self.kv_type, dst, src, slot, kv_dim, rows);
+    }
+
+    /// `VTable.kvCopyRows`: 在两个 KV 区域间按行字节搬运。
+    fn vKvCopyRows(g: backend.StepCtx, ctx: *anyopaque, dst: Buf, src: Buf, dst_slot: usize, src_slot: usize, kv_dim: usize, rows: usize) void {
+        _ = g;
+        const self: *CpuBackend = @ptrCast(@alignCast(ctx));
+        if (rows == 0) return;
+        const row_bytes = backend.kvRowBytes(kv_dim, self.kv_type);
+        const n = rows * row_bytes;
+        const dbytes = dst.len * @sizeOf(f32);
+        const sbytes = src.len * @sizeOf(f32);
+        std.debug.assert(src_slot * row_bytes + n <= sbytes);
+        std.debug.assert(dst_slot * row_bytes + n <= dbytes);
+        const base_d: [*]u8 = @ptrCast(@alignCast(dst.ptr));
+        const base_s: [*]const u8 = @ptrCast(@alignCast(src.ptr));
+        const a = src_slot * row_bytes;
+        const b = dst_slot * row_bytes;
+        const d = base_d + b;
+        const s = base_s + a;
+        const d_addr = @intFromPtr(d);
+        const s_addr = @intFromPtr(s);
+        if (d_addr > s_addr and d_addr < s_addr + n) {
+            // 目标在源之后且区间重叠：反向搬运，避免覆盖尚未读出的源字节。
+            var left: usize = n;
+            while (left > 0) {
+                left -= 1;
+                d[left] = s[left];
+            }
+        } else if (d_addr != s_addr) {
+            std.mem.copyForwards(u8, d[0..n], s[0..n]);
+        }
+    }
+
+    /// `VTable.kvFree`: 释放 `vAllocKv` 分配的一个区域并从 `bufs` 注销。
+    fn vKvFree(ctx: *anyopaque, buf: Buf) void {
+        const self: *CpuBackend = @ptrCast(@alignCast(ctx));
+        if (buf.len == 0) return;
+        for (self.bufs.items, 0..) |item, i| {
+            if (@intFromPtr(item.ptr) == @intFromPtr(buf.ptr) and item.len == buf.len) {
+                _ = self.bufs.swapRemove(i);
+                self.alloc.free(item);
+                return;
+            }
+        }
     }
 
     fn vSetThreads(ctx: *anyopaque, io: Io, nt: usize) void {
@@ -1997,6 +2043,8 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         .setKvType = vSetKvType,
         .allocKv = vAllocKv,
         .kvAppend = vKvAppend,
+        .kvCopyRows = vKvCopyRows,
+        .kvFree = vKvFree,
         .attnDecode = vAttnDecode,
         .attnDecodeWindow = vAttnDecodeWindow,
         .attnChunk = vAttnChunk,

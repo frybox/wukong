@@ -53,6 +53,18 @@ pub fn configure(map: *const std.process.Environ.Map) void {
     if (map.get("WUKONG_NO_BATCH") != null) wk.engines.qwen35.no_batch = true;
     if (map.get("WUKONG_NO_PREFIX_CACHE") != null) wk.engines.qwen35.prefix_cache_enabled = false;
     if (map.get("WUKONG_PREFIX_STAT") != null) wk.engines.qwen35.prefix_stat = true;
+    if (map.get("WUKONG_PREFIX_SLOTS")) |raw| {
+        // 先按有符号解析，避免负数转 usize 回绕成巨大值；
+        // 0 等价于关闭复用，上限设 64 防止误配吃掉过多显存。
+        if (std.fmt.parseInt(i64, std.mem.trim(u8, raw, " \t\r\n"), 10)) |n| {
+            if (n <= 0) {
+                wk.engines.qwen35.prefix_slots = 0;
+                wk.engines.qwen35.prefix_cache_enabled = false;
+            } else {
+                wk.engines.qwen35.prefix_slots = @min(@as(usize, @intCast(n)), 64);
+            }
+        } else |_| {}
+    }
     if (map.get("WUKONG_PROF") != null) {
         wk.engines.qwen35.prof = true;
         wk.backend_cpu.prof = true;
@@ -195,6 +207,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
     };
     if (arch == .qwen35 and wk.engines.qwen35.prefix_stat) {
         try err_out.print("PREFIX hit={d} saved={d} prompt={d}\n", .{ res.prefix_hit, res.prefix_saved, prompt.len });
+        try err_out.flush();
     }
     if (arch == .inkling2_loop) {
         try out.print("\nPrefill: {d} tokens in {d:.3} s\nGenerate: {d} tokens in {d:.3} s\n", .{ prompt.len, res.prefill_ms / 1000, res.tokens.len, res.decode_ms / 1000 });

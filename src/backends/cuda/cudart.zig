@@ -114,6 +114,7 @@ pub const DeviceProp = extern struct {
 /// `cudaMemcpyKind`
 pub const MemcpyHostToDevice: c_int = 1;
 pub const MemcpyDeviceToHost: c_int = 2;
+pub const MemcpyDeviceToDevice: c_int = 3;
 
 /// `cudaStreamCreate`'s flags.  `NonBlocking` means "does not implicitly
 /// synchronise with the legacy default stream", which is what the graph's

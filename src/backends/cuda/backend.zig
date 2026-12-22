@@ -4313,6 +4313,83 @@ pub const CudaBackend = struct {
         cpu_mod.CpuBackend.vtable.kvAppend(.{}, @ptrCast(&self.cpu), dst, src, slot, kv_dim, rows);
     }
 
+    /// 在 KV 区域之间搬行（扩容/回退）。这里处理的是后端自己的
+    /// KV 字节格式，不能复用 f32 的 `copyRange`。
+    fn dKvCopyRows(g: backend.StepCtx, ctx: *anyopaque, dst: backend.Buf, src: backend.Buf, dst_slot: usize, src_slot: usize, kv_dim: usize, rows: usize) void {
+        _ = g;
+        const self = self_(ctx);
+        if (rows == 0) return;
+        const row_bytes = backend.kvRowBytes(kv_dim, self.kv_type);
+        const n = rows * row_bytes;
+        const dbytes = dst.len * @sizeOf(f32);
+        const sbytes = src.len * @sizeOf(f32);
+        if (src_slot * row_bytes + n > sbytes or dst_slot * row_bytes + n > dbytes) {
+            self.ewLaunchFail("kv_copy_rows", 1);
+            return;
+        }
+        if (self.cu != null and dBufPtr(dst) != null and dBufPtr(src) != null) {
+            const cu = &self.cu.?;
+            const pd: [*]u8 = @ptrCast(@alignCast(dBufPtr(dst).?));
+            const ps: [*]const u8 = @ptrCast(@alignCast(dBufPtr(src).?));
+            const a = src_slot * row_bytes;
+            const b = dst_slot * row_bytes;
+            const da = @intFromPtr(pd) + b;
+            const sa = @intFromPtr(ps) + a;
+            if (da == sa) return;
+            const overlaps = da < sa + n and sa < da + n;
+            const dst_after_src = da > sa;
+            const stream = self.launchStream();
+            if (overlaps and dst_after_src) {
+                // 目标在源之后且字节区间重叠：从后向前分块，块内区间已错开；
+                // 块长不超过两者起点差，避免同一 D2D 拷贝内部自我覆盖。
+                const delta = da - sa;
+                var done: usize = 0;
+                while (done < n) {
+                    const remain = n - done;
+                    const len = @min(remain, @min(delta, @as(usize, 1 << 20)));
+                    const from = (n - done) - len;
+                    const rc = cu.lib.MemcpyAsync(pd + b + from, ps + a + from, len, cudart.MemcpyDeviceToDevice, stream);
+                    if (rc != cudart.cudaSuccess) {
+                        self.ewLaunchFail("kv_copy_rows", rc);
+                        return;
+                    }
+                    done += len;
+                }
+            } else {
+                var done: usize = 0;
+                while (done < n) {
+                    const len = @min(n - done, @as(usize, 1 << 20));
+                    const rc = cu.lib.MemcpyAsync(pd + b + done, ps + a + done, len, cudart.MemcpyDeviceToDevice, stream);
+                    if (rc != cudart.cudaSuccess) {
+                        self.ewLaunchFail("kv_copy_rows", rc);
+                        return;
+                    }
+                    done += len;
+                }
+            }
+            return;
+        }
+        cpu_mod.CpuBackend.vtable.kvCopyRows(.{}, @ptrCast(&self.cpu), dst, src, dst_slot, src_slot, kv_dim, rows);
+    }
+
+    /// `VTable.kvFree`: 释放 `vAllocKv` 分配给某个 slot 的一个区域。
+    fn dKvFree(ctx: *anyopaque, buf: backend.Buf) void {
+        const self = self_(ctx);
+        if (buf.len == 0) return;
+        const cu = if (self.cu) |*c| c else return;
+        const base: usize = @intFromPtr(buf.ptr);
+        var found: ?usize = null;
+        for (self.dev_bufs.items, 0..) |r, i| {
+            if (@intFromPtr(r.ptr) == base and r.len == buf.len) {
+                found = i;
+                break;
+            }
+        }
+        const idx = found orelse return;
+        const r = self.dev_bufs.swapRemove(idx);
+        _ = cu.lib.Free(r.ptr);
+    }
+
     /// Release every region `dAllocBuf` handed out, plus the reusable scratch
     /// (`d_act`/`d_xq`/`d_out`/`d_deq`) and the resident constant copies.
     ///
@@ -7134,6 +7211,9 @@ pub const CudaBackend = struct {
     fn dInvalidateGraphs(ctx: *anyopaque) void {
         const self = self_(ctx);
         if (self.cu) |*cu| {
+            // 图重放/捕获可能仍在流上使用随之释放的区域；销毁图前同步。
+            if (cu.lib.StreamSynchronize(null) != cudart.cudaSuccess) _ = cu.lib.GetLastError();
+            if (self.g_stream) |st| _ = cu.lib.StreamSynchronize(st);
             for (&self.g_slots) |*sl| {
                 if (sl.gexec) |e| {
                     _ = cu.lib.GraphExecDestroy(e);
@@ -8662,6 +8742,8 @@ pub const vtable = backend.Exec.VTable{
     .setKvType = CudaBackend.vSetKvType,
     .allocKv = CudaBackend.vAllocKv,
     .kvAppend = CudaBackend.dKvAppend_body,
+    .kvCopyRows = CudaBackend.dKvCopyRows,
+    .kvFree = CudaBackend.dKvFree,
 
 };
 

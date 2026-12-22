@@ -421,6 +421,14 @@ pub const Exec = struct {
         /// historical `copyRangeSlot` KV append (which this replaces).  Prefill
         /// calls it with `rows = k` for the chunk, outside any capture.
         kvAppend: *const fn (g: StepCtx, ctx: *anyopaque, dst: Buf, src: Buf, slot: usize, kv_dim: usize, rows: usize) void,
+        /// 在 KV 区域之间搬运 `rows` 行：源从 `src_slot` 起，目标从
+        /// `dst_slot` 起。后端解释 `kv_dim` 与 `kv_type`，因此对 f32/f16/q8_0/q4_0
+        /// 都是按行字节搬运。`copyRange` 只能假设两个区域完全连续，扩容时
+        /// 旧/新区域的长度不同，所以单独成槽。
+        kvCopyRows: *const fn (g: StepCtx, ctx: *anyopaque, dst: Buf, src: Buf, dst_slot: usize, src_slot: usize, kv_dim: usize, rows: usize) void,
+        /// 释放 `allocKv` 交出的一个 KV 区域（多 slot 前缀缓存的淘汰/缩容用）。
+        /// `Buf.empty` 或长度 0 是空操作。
+        kvFree: *const fn (ctx: *anyopaque, buf: Buf) void,
 
         // ---- dequantization -------------------------------------------------
         /// Expand one row of a packed weight into `dst` (f32, `cols` wide).
@@ -959,6 +967,15 @@ pub const Exec = struct {
     /// `VTable.kvAppend`.
     pub fn kvAppend(self: Exec, g: StepCtx, dst: Buf, src: Buf, slot: usize, kv_dim: usize, rows: usize) void {
         self.vtable.kvAppend(g, self.ptr, dst, src, slot, kv_dim, rows);
+    }
+
+    /// KV 区域间搬行，见 `VTable.kvCopyRows`。
+    pub fn kvCopyRows(self: Exec, g: StepCtx, dst: Buf, src: Buf, dst_slot: usize, src_slot: usize, kv_dim: usize, rows: usize) void {
+        self.vtable.kvCopyRows(g, self.ptr, dst, src, dst_slot, src_slot, kv_dim, rows);
+    }
+    /// 释放一个 KV 区域，见 `VTable.kvFree`。
+    pub fn kvFree(self: Exec, buf: Buf) void {
+        self.vtable.kvFree(self.ptr, buf);
     }
     pub fn dequantRow(self: Exec, g: StepCtx, dst: Buf, w: QuantRow, row: usize) void {
         self.vtable.dequantRow(g, self.ptr, dst, w, row);
