@@ -5357,12 +5357,14 @@ const CudaGraph = struct {
         /// 波次槽，全部路由都在设备上算完；CPU 只兜底没有进波次的路由。
         /// 路由次数相同的专家使用相同估价。按频次从高到低分给上传流，
         /// 一直分到预计的 CPU 与 DMA 较慢一侧不能再缩短。
-        fn balanceShortExperts(counts: []usize, rows: usize, slots: usize, histogram: []usize) void {
+        fn balanceShortExperts(counts: []usize, rows: usize, slots: usize, histogram: []usize, default_gpu_w: f32) void {
             @memset(histogram, 0);
             // 成本模型可通过环境变量微调（仅为 A/B 调试）：CPU 处理一次路由
             // 记 cpu_scale，单个专家固定开销 cpu_base；GPU 处理一个专家记 gpu_w。
+            // 低显存卡（≤8 GiB）走 PCIe 上传 + 小 GPU，实测单个 GPU 专家的
+            // 相对代价接近 CPU 的 12 条路由，按更高权重让更多冷专家留在 CPU 并行算。
             const env = @import("../process_env.zig");
-            const gpu_w: f32 = if (env.get("WUKONG_QWEN4_BAL_GPU")) |v| std.fmt.parseFloat(f32, v) catch 4.0 else 4.0;
+            const gpu_w: f32 = if (env.get("WUKONG_QWEN4_BAL_GPU")) |v| std.fmt.parseFloat(f32, v) catch default_gpu_w else default_gpu_w;
             const cpu_scale: f32 = if (env.get("WUKONG_QWEN4_BAL_CPU_SCALE")) |v| std.fmt.parseFloat(f32, v) catch 1.0 else 1.0;
             const cpu_base: f32 = if (env.get("WUKONG_QWEN4_BAL_CPU_BASE")) |v| std.fmt.parseFloat(f32, v) catch 2.0 else 2.0;
             var cpu_cost: f32 = 0;
@@ -5414,7 +5416,10 @@ const CudaGraph = struct {
             if (kinds_ok and e.pf_active and layer_id < s.layers.len and e.pf_buf != null and
                 e.expertLayerPinned(w) and n >= 1)
                 return s.hybridExpertsBatchStream(g, w, layer_id, x, ids);
-            const grouped_ok = n >= CudaGraph.grouped_prefill_min and s.wave_upload != null and s.pin_batch != null and
+            // 小显存卡依赖 PCIe 搬运冷专家，逐层整波上传的开销大于 CPU 并行计算；
+            // 实测 512~2048 token 的批次在混合路径上快 15%~40%，只在非低显存
+            // 路径保留分组预填充。
+            const grouped_ok = !e.low_vram and n >= CudaGraph.grouped_prefill_min and s.wave_upload != null and s.pin_batch != null and
                 e.stage_gate_dev != null and e.stage_slots >= 2 and e.cache != null and e.expertLayerPinned(w) and kinds_ok;
             if (grouped_ok) {
                 // 预取流只覆盖主干层；NextN 层走波次槽分组路径，不能读 trunk
@@ -5706,7 +5711,7 @@ const CudaGraph = struct {
                 if (balanced) {
                     const histogram = try a.alloc(usize, n + 1);
                     defer a.free(histogram);
-                    balanceShortExperts(counts, n, e.stage_slots, histogram);
+                    balanceShortExperts(counts, n, e.stage_slots, histogram, if (e.low_vram) 12.0 else 4.0);
                 }
             }
             var cpu_rows = count - hot;
@@ -7525,8 +7530,17 @@ const CudaGraph = struct {
         }
         g.endReadOnlyProjections();
         // 长生成和小显存的混合模式在预填充后填入热专家，单词元基准默认跳过。
-        // WUKONG_QWEN4_FILL_CACHE=0/1 可覆盖默认值。
-        const fill_default: []const u8 = if (count >= 32 or (e.expertsOffloaded() and e.low_vram and count > 1)) "1" else "0";
+        // 低显存卡扩容并重填专家槽约 0.4~0.5 s，实测普通解码只提升约 2%、
+        // MTP 约 10%，短回复总耗时反而更长；按输出预算阈值启用，长回复才摊得回来。
+        // 长提示（cache_suspended）恢复后槽位是空的，必须填槽。
+        const fill_default: []const u8 = if (cache_suspended)
+            "1"
+        else if (e.expertsOffloaded() and e.low_vram)
+            (if (count >= (if (s.nextn != null) @as(usize, 160) else @as(usize, 512))) "1" else "0")
+        else if (count >= 32)
+            "1"
+        else
+            "0";
         const fill_enabled = std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_FILL_CACHE") orelse fill_default, "1");
         if (cache_suspended) {
             try g.sync();
@@ -7564,6 +7578,10 @@ const CudaGraph = struct {
             const tfc = if (prof_on) nowNs() else 0;
             try e.fillCache(a, prompt.len, g.rawStream());
             if (tfc != 0) cg_fillcache_ns += nowNs() - tfc;
+        } else if (e.cache) |*ecache| {
+            // 跳过填槽时仍结束校准态，让解码期的懒换入/自适应换槽生效。
+            ecache.calibrate = false;
+            if (count < 8) ecache.promote_at = std.math.maxInt(u16);
         }
         if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROFILE_SAVE")) |path| try e.saveProfile(path);
         resetAdaptiveCounts(e);
@@ -8408,10 +8426,10 @@ const CudaGraph = struct {
 test "短批优先上传高频专家并遵守波次槽容量" {
     var counts = [_]usize{ 1, 2, 3, 4, 0 };
     var histogram: [5]usize = undefined;
-    CudaGraph.Session.balanceShortExperts(&counts, 4, 2, &histogram);
+    CudaGraph.Session.balanceShortExperts(&counts, 4, 2, &histogram, 4.0);
     try std.testing.expectEqualSlices(usize, &.{ 0, 0, 3, 4, 0 }, &counts);
     counts = .{ 1, 2, 3, 4, 0 };
-    CudaGraph.Session.balanceShortExperts(&counts, 4, 1, &histogram);
+    CudaGraph.Session.balanceShortExperts(&counts, 4, 1, &histogram, 4.0);
     try std.testing.expectEqualSlices(usize, &.{ 0, 0, 0, 4, 0 }, &counts);
 }
 
