@@ -25,12 +25,138 @@ fn nowNs(io: Io) i96 {
 
 // ==== 终端层 ====
 
+// Windows 控制台：输出开启 VT 序列处理，输入用 ReadConsoleInputW 读取按键记录
+// （不依赖 POSIX termios/poll；ANSI 渲染与按键解析逻辑与 POSIX 共享）。
+const win_std_input_handle: u32 = 0xFFFF_FFF6; // STD_INPUT_HANDLE (-10)
+const win_std_output_handle: u32 = 0xFFFF_FFF5; // STD_OUTPUT_HANDLE (-11)
+const win_enable_processed_input: u32 = 0x0001;
+const win_enable_line_input: u32 = 0x0002;
+const win_enable_echo_input: u32 = 0x0004;
+const win_enable_window_input: u32 = 0x0008;
+const win_enable_mouse_input: u32 = 0x0010;
+const win_enable_quick_edit: u32 = 0x0040;
+const win_enable_extended_flags: u32 = 0x0080;
+const win_enable_processed_output: u32 = 0x0001;
+const win_enable_wrap_eol: u32 = 0x0002;
+const win_enable_vt_processing: u32 = 0x0004;
+const win_disable_newline_auto_return: u32 = 0x0008;
+const win_key_event: u16 = 1;
+const win_mouse_event: u16 = 2;
+const win_window_buffer_size_event: u16 = 4;
+const win_mouse_wheeled: u32 = 0x0004;
+const win_left_ctrl: u32 = 0x0008;
+const win_right_ctrl: u32 = 0x0004;
+const win_left_alt: u32 = 0x0002;
+const win_right_alt: u32 = 0x0001;
+const win_shift: u32 = 0x0010;
+const win_vk_back: u16 = 0x08;
+const win_vk_tab: u16 = 0x09;
+const win_vk_return: u16 = 0x0D;
+const win_vk_escape: u16 = 0x1B;
+const win_vk_prior: u16 = 0x21;
+const win_vk_next: u16 = 0x22;
+const win_vk_end: u16 = 0x23;
+const win_vk_home: u16 = 0x24;
+const win_vk_left: u16 = 0x25;
+const win_vk_up: u16 = 0x26;
+const win_vk_right: u16 = 0x27;
+const win_vk_down: u16 = 0x28;
+const win_vk_delete: u16 = 0x2E;
+const win_vk_f1: u16 = 0x70;
+
+const WinCoord = extern struct { x: i16, y: i16 };
+const WinSmallRect = extern struct { left: i16, top: i16, right: i16, bottom: i16 };
+const WinConsoleScreenBufferInfo = extern struct {
+    size: WinCoord,
+    cursor_position: WinCoord,
+    attributes: u16,
+    window: WinSmallRect,
+    max_window_size: WinCoord,
+};
+const WinKeyEventRecord = extern struct {
+    key_down: c_int,
+    repeat_count: u16,
+    virtual_key_code: u16,
+    virtual_scan_code: u16,
+    unicode_char: u16,
+    control_key_state: u32,
+};
+const WinMouseEventRecord = extern struct {
+    mouse_position: WinCoord,
+    button_state: u32,
+    control_key_state: u32,
+    event_flags: u32,
+};
+const WinWindowBufferSizeRecord = extern struct { size: WinCoord };
+const WinInputEvent = extern union {
+    key: WinKeyEventRecord,
+    mouse: WinMouseEventRecord,
+    window_size: WinWindowBufferSizeRecord,
+    raw: [16]u8,
+};
+const WinInputRecord = extern struct {
+    event_type: u16,
+    padding: u16,
+    event: WinInputEvent,
+};
+
+extern "kernel32" fn GetStdHandle(nStdHandle: u32) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GetConsoleMode(hConsoleHandle: *anyopaque, lpMode: *u32) callconv(.winapi) c_int;
+extern "kernel32" fn SetConsoleMode(hConsoleHandle: *anyopaque, dwMode: u32) callconv(.winapi) c_int;
+extern "kernel32" fn GetConsoleScreenBufferInfo(hConsoleOutput: *anyopaque, lpConsoleScreenBufferInfo: *WinConsoleScreenBufferInfo) callconv(.winapi) c_int;
+extern "kernel32" fn GetNumberOfConsoleInputEvents(hConsoleInput: *anyopaque, lpcNumberOfEvents: *u32) callconv(.winapi) c_int;
+extern "kernel32" fn ReadConsoleInputW(hConsoleInput: *anyopaque, lpBuffer: [*]WinInputRecord, nLength: u32, lpNumberOfEventsRead: *u32) callconv(.winapi) c_int;
+extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) u32;
+extern "kernel32" fn SetConsoleOutputCP(wCodePageID: u32) callconv(.winapi) c_int;
+extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
+
+comptime {
+    if (@sizeOf(WinInputEvent) != 16 or @sizeOf(WinInputRecord) != 20)
+        @compileError("Windows INPUT_RECORD layout mismatch");
+}
+
 const Terminal = struct {
-    saved: std.posix.termios,
+    saved: if (builtin.os.tag == .windows) u8 else std.posix.termios = undefined,
+    win_in: ?*anyopaque = null,
+    win_out: ?*anyopaque = null,
+    win_saved_in_mode: u32 = 0,
+    win_saved_out_mode: u32 = 0,
+    win_saved_cp: u32 = 0,
+    win_cp_changed: bool = false,
     entered: bool = false,
 
     fn enter(io: Io) !Terminal {
-        if (comptime builtin.os.tag == .windows) return error.UnsupportedPlatform;
+        if (comptime builtin.os.tag == .windows) {
+            const hin = GetStdHandle(win_std_input_handle) orelse return error.NotATerminal;
+            const hout = GetStdHandle(win_std_output_handle) orelse return error.NotATerminal;
+            var in_mode: u32 = 0;
+            var out_mode: u32 = 0;
+            if (GetConsoleMode(hin, &in_mode) == 0) return error.NotATerminal;
+            if (GetConsoleMode(hout, &out_mode) == 0) return error.NotATerminal;
+            var term = Terminal{ .win_in = hin, .win_out = hout, .win_saved_in_mode = in_mode, .win_saved_out_mode = out_mode };
+            const new_in = (in_mode & ~(win_enable_line_input | win_enable_echo_input | win_enable_processed_input | win_enable_quick_edit)) |
+                win_enable_window_input | win_enable_extended_flags | win_enable_mouse_input;
+            if (SetConsoleMode(hin, new_in) == 0) return error.NotATerminal;
+            var vt_mode = (out_mode & ~win_enable_wrap_eol) | win_enable_processed_output | win_enable_vt_processing | win_disable_newline_auto_return;
+            if (SetConsoleMode(hout, vt_mode) == 0) {
+                vt_mode = (out_mode & ~win_enable_wrap_eol) | win_enable_processed_output | win_enable_vt_processing;
+                if (SetConsoleMode(hout, vt_mode) == 0) {
+                    _ = SetConsoleMode(hin, in_mode);
+                    return error.UnsupportedPlatform;
+                }
+            }
+            const cp = GetConsoleOutputCP();
+            if (cp != 0 and cp != 65001) {
+                if (SetConsoleOutputCP(65001) != 0) {
+                    term.win_saved_cp = cp;
+                    term.win_cp_changed = true;
+                }
+            }
+            term.entered = true;
+            // 备选屏幕、隐藏光标、关闭自动换行（宽字符贴边不会把画面顶上去）、开启括号粘贴与滚轮上报。
+            try writeOut(io, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H");
+            return term;
+        }
         const saved = std.posix.tcgetattr(0) catch return error.NotATerminal;
         _ = std.posix.tcgetattr(1) catch return error.NotATerminal;
         var raw = saved;
@@ -55,6 +181,16 @@ const Terminal = struct {
     fn leave(self: *Terminal, io: Io) void {
         if (!self.entered) return;
         self.entered = false;
+        if (comptime builtin.os.tag == .windows) {
+            writeOut(io, "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l") catch {};
+            if (self.win_cp_changed) {
+                _ = SetConsoleOutputCP(self.win_saved_cp);
+                self.win_cp_changed = false;
+            }
+            if (self.win_out) |h| _ = SetConsoleMode(h, self.win_saved_out_mode);
+            if (self.win_in) |h| _ = SetConsoleMode(h, self.win_saved_in_mode);
+            return;
+        }
         writeOut(io, "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l") catch {};
         std.posix.tcsetattr(0, .FLUSH, self.saved) catch {};
     }
@@ -67,7 +203,21 @@ fn writeOut(io: Io, bytes: []const u8) !void {
 const Size = struct { w: usize, h: usize };
 
 fn terminalSize() Size {
-    if (comptime builtin.os.tag == .windows) return .{ .w = 100, .h = 30 };
+    if (comptime builtin.os.tag == .windows) {
+        if (GetStdHandle(win_std_output_handle)) |hout| {
+            var info: WinConsoleScreenBufferInfo = undefined;
+            if (GetConsoleScreenBufferInfo(hout, &info) != 0) {
+                const cw = @as(i32, info.window.right) - info.window.left + 1;
+                const ch = @as(i32, info.window.bottom) - info.window.top + 1;
+                if (cw > 0 and ch > 0) {
+                    return .{
+                        .w = @max(@as(usize, 20), @as(usize, @intCast(cw))),
+                        .h = @max(@as(usize, 8), @as(usize, @intCast(ch))),
+                    };
+                }
+            }
+        }
+    }
     if (comptime builtin.os.tag == .linux) {
         var ws: std.posix.winsize = undefined;
         const rc = std.posix.system.ioctl(0, std.posix.T.IOCGWINSZ, @intFromPtr(&ws));
@@ -463,6 +613,7 @@ const App = struct {
 
     editor: input.LineEditor,
     key_parser: input.KeyParser,
+    win_high_surrogate: u16 = 0,
     scroll_state: render.ScrollState = .{},
     show_help: bool = false,
     theme: render.Theme = .dark,
@@ -1232,7 +1383,185 @@ fn drawFrame(app: *App) !void {
     try writeOut(app.io, cursor_seq);
 }
 
+fn windowsReadRecords(buf: []WinInputRecord, timeout_ms: i32) usize {
+    if (buf.len == 0) return 0;
+    const hin = GetStdHandle(win_std_input_handle) orelse return 0;
+    var waited: u32 = 0;
+    const total: u32 = if (timeout_ms > 0) @intCast(timeout_ms) else 0;
+    while (true) {
+        var count: u32 = 0;
+        if (GetNumberOfConsoleInputEvents(hin, &count) == 0) return 0;
+        if (count != 0) break;
+        if (waited >= total) return 0;
+        const step = @min(@as(u32, 5), total - waited);
+        Sleep(step);
+        waited += step;
+    }
+    var nread: u32 = 0;
+    if (ReadConsoleInputW(hin, buf.ptr, @intCast(buf.len), &nread) == 0) return 0;
+    return @intCast(nread);
+}
+
+fn windowsHandleMouse(app: *App, rec: *const WinMouseEventRecord) !void {
+    if (rec.event_flags != win_mouse_wheeled) return;
+    const delta: i16 = @bitCast(@as(u16, @truncate(rec.button_state >> 16)));
+    if (delta == 0) return;
+    const mag: u32 = @intCast(if (delta < 0) -@as(i32, delta) else @as(i32, delta));
+    const steps: usize = @min(@as(usize, 10), @max(@as(usize, 1), (mag + 119) / 120));
+    const key: input.Key = if (delta > 0) .scroll_up else .scroll_down;
+    for (0..steps) |_| try app.handleKey(key);
+}
+
+fn windowsHandleKey(app: *App, rec: *const WinKeyEventRecord) !void {
+    if (rec.key_down == 0) return;
+    const vk = rec.virtual_key_code;
+    const mods = rec.control_key_state;
+    const ctrl = (mods & (win_left_ctrl | win_right_ctrl)) != 0;
+    const alt = (mods & (win_left_alt | win_right_alt)) != 0;
+    const shift = (mods & win_shift) != 0;
+    var repeat: usize = @max(@as(usize, 1), rec.repeat_count);
+    if (repeat > 64) repeat = 64;
+
+    if (ctrl and !alt and vk >= 'A' and vk <= 'Z') {
+        const key: input.Key = switch (vk) {
+            'A' => .ctrl_a,
+            'C' => .ctrl_c,
+            'D' => .ctrl_d,
+            'E' => .ctrl_e,
+            'L' => .ctrl_l,
+            'T' => .ctrl_t,
+            'U' => .ctrl_u,
+            'W' => .ctrl_w,
+            else => return,
+        };
+        try app.handleKey(key);
+        return;
+    }
+    switch (vk) {
+        win_vk_return => {
+            for (0..repeat) |_| try app.handleKey(.enter);
+            return;
+        },
+        win_vk_back => {
+            for (0..repeat) |_| try app.handleKey(.backspace);
+            return;
+        },
+        win_vk_tab => {
+            for (0..repeat) |_| try app.handleKey(.tab);
+            return;
+        },
+        win_vk_escape => {
+            try app.handleKey(.escape);
+            return;
+        },
+        win_vk_left => {
+            for (0..repeat) |_| try app.handleKey(.left);
+            return;
+        },
+        win_vk_right => {
+            for (0..repeat) |_| try app.handleKey(.right);
+            return;
+        },
+        win_vk_up => {
+            const key: input.Key = if (shift) .scroll_up else .up;
+            for (0..repeat) |_| try app.handleKey(key);
+            return;
+        },
+        win_vk_down => {
+            const key: input.Key = if (shift) .scroll_down else .down;
+            for (0..repeat) |_| try app.handleKey(key);
+            return;
+        },
+        win_vk_home => {
+            for (0..repeat) |_| try app.handleKey(.home);
+            return;
+        },
+        win_vk_end => {
+            for (0..repeat) |_| try app.handleKey(.end);
+            return;
+        },
+        win_vk_prior => {
+            for (0..repeat) |_| try app.handleKey(.page_up);
+            return;
+        },
+        win_vk_next => {
+            for (0..repeat) |_| try app.handleKey(.page_down);
+            return;
+        },
+        win_vk_delete => {
+            for (0..repeat) |_| try app.handleKey(.delete);
+            return;
+        },
+        win_vk_f1 => {
+            try app.handleKey(.f1);
+            return;
+        },
+        else => {},
+    }
+
+    const ch = rec.unicode_char;
+    if (ch == 0) return;
+    if (ch < 0x20 or ch == 0x7F) {
+        const key: ?input.Key = switch (ch) {
+            0x03 => .ctrl_c,
+            0x04 => .ctrl_d,
+            0x08 => .backspace,
+            0x09 => .tab,
+            0x0A, 0x0D => .enter,
+            0x0C => .ctrl_l,
+            0x14 => .ctrl_t,
+            0x15 => .ctrl_u,
+            0x17 => .ctrl_w,
+            0x01 => .ctrl_a,
+            0x05 => .ctrl_e,
+            0x1B => .escape,
+            else => null,
+        };
+        if (key) |k| try app.handleKey(k);
+        return;
+    }
+    var cp: u21 = undefined;
+    if (ch >= 0xD800 and ch <= 0xDBFF) {
+        app.win_high_surrogate = ch;
+        return;
+    }
+    if (ch >= 0xDC00 and ch <= 0xDFFF) {
+        if (app.win_high_surrogate == 0) return;
+        const high: u32 = app.win_high_surrogate;
+        app.win_high_surrogate = 0;
+        cp = @intCast(0x10000 + ((high - 0xD800) << 10) + (@as(u32, ch) - 0xDC00));
+    } else {
+        app.win_high_surrogate = 0;
+        cp = @intCast(ch);
+    }
+    for (0..repeat) |_| try app.handleKey(.{ .char = cp });
+}
+
+fn readKeysWindows(app: *App, timeout_ms: i32) !void {
+    var recs: [128]WinInputRecord = undefined;
+    var total: usize = 0;
+    while (total < recs.len) {
+        const n = windowsReadRecords(recs[total..], if (total == 0) timeout_ms else 0);
+        if (n == 0) break;
+        total += n;
+    }
+    if (total == 0) return;
+    for (recs[0..total]) |*rec| {
+        switch (rec.event_type) {
+            win_key_event => try windowsHandleKey(app, &rec.event.key),
+            win_mouse_event => try windowsHandleMouse(app, &rec.event.mouse),
+            win_window_buffer_size_event => app.dirty = true,
+            else => {},
+        }
+        if (app.quit) return;
+    }
+}
+
 fn readKeys(app: *App, timeout_ms: i32) !void {
+    if (comptime builtin.os.tag == .windows) {
+        try readKeysWindows(app, timeout_ms);
+        return;
+    }
     var pfd = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
     const ready = std.posix.poll(&pfd, timeout_ms) catch 0;
     if (ready > 0 and (pfd[0].revents & std.posix.POLL.IN) != 0) {
@@ -1261,11 +1590,6 @@ fn printTerminalError(err_out: *Io.Writer) !void {
 
 pub fn run(arena: std.mem.Allocator, io: Io, opts: inference.Options, out: *Io.Writer, err_out: *Io.Writer) !void {
     _ = out;
-    if (comptime builtin.os.tag == .windows) {
-        try err_out.writeAll("error: `wukong tui` currently supports Linux and macOS POSIX terminals\n");
-        try err_out.flush();
-        return error.UnsupportedPlatform;
-    }
     const arch = switch (wk.engine.probeArch(arena, io, opts.path) catch |err| {
         try err_out.print("error: failed to probe '{s}': {s}\n", .{ opts.path, @errorName(err) });
         try err_out.flush();
@@ -1297,6 +1621,11 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: inference.Options, out: *Io.W
     var term = Terminal.enter(io) catch |err| {
         if (err == error.NotATerminal) {
             try printTerminalError(err_out);
+            return err;
+        }
+        if (err == error.UnsupportedPlatform) {
+            try err_out.writeAll("error: `wukong tui` requires a Windows console with VT sequence support (Windows Terminal / Windows 10+)\n");
+            try err_out.flush();
             return err;
         }
         return err;
@@ -1336,19 +1665,34 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: inference.Options, out: *Io.W
             break;
         }
         if (app.state == .loading) {
-            // 轮询按键，但加载阶段只接受退出。
-            var pfd = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
-            const ready = std.posix.poll(&pfd, 60) catch 0;
-            if (ready > 0 and (pfd[0].revents & std.posix.POLL.IN) != 0) {
-                var buf: [64]u8 = undefined;
-                const n = std.posix.read(0, &buf) catch 0;
-                if (n > 0) {
-                    try app.key_parser.push(buf[0..n]);
-                    while (app.key_parser.next()) |key| {
-                        if (key == .ctrl_c or key == .ctrl_d) {
-                            // 加载线程无法安全中断；恢复终端后直接退出进程，跳过可能竞争中的资源释放。
-                            term.leave(io);
-                            std.process.exit(130);
+            if (comptime builtin.os.tag == .windows) {
+                var recs: [64]WinInputRecord = undefined;
+                const n = windowsReadRecords(recs[0..], 60);
+                for (recs[0..n]) |*rec| {
+                    if (rec.event_type != win_key_event or rec.event.key.key_down == 0) continue;
+                    const mods = rec.event.key.control_key_state;
+                    const ctrl = (mods & (win_left_ctrl | win_right_ctrl)) != 0;
+                    if (ctrl and (rec.event.key.virtual_key_code == 'C' or rec.event.key.virtual_key_code == 'D')) {
+                        // 加载线程无法安全中断；恢复终端后直接退出进程，跳过可能竞争中的资源释放。
+                        term.leave(io);
+                        std.process.exit(130);
+                    }
+                }
+            } else {
+                // 轮询按键，但加载阶段只接受退出。
+                var pfd = [_]std.posix.pollfd{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
+                const ready = std.posix.poll(&pfd, 60) catch 0;
+                if (ready > 0 and (pfd[0].revents & std.posix.POLL.IN) != 0) {
+                    var buf: [64]u8 = undefined;
+                    const n = std.posix.read(0, &buf) catch 0;
+                    if (n > 0) {
+                        try app.key_parser.push(buf[0..n]);
+                        while (app.key_parser.next()) |key| {
+                            if (key == .ctrl_c or key == .ctrl_d) {
+                                // 加载线程无法安全中断；恢复终端后直接退出进程，跳过可能竞争中的资源释放。
+                                term.leave(io);
+                                std.process.exit(130);
+                            }
                         }
                     }
                 }

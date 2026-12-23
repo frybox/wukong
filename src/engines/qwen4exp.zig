@@ -7703,7 +7703,11 @@ const CudaGraph = struct {
                 s.e.adapt_left = s.e.adapt_swaps;
             }
             const host_sampling = e.sampler.temperature > 0 and !Session.plainTemperature(e);
-            const spec_drafts = if (host_sampling) 1 else active_drafts;
+            // 草稿行也会写入 KV/池化缓存；不能超过剩余输出预算对应的上下文容量，
+            // 否则 verify 会写到 cap 之外导致后续层出现 NaN 路由。
+            const remaining = count - produced;
+            var spec_drafts = if (host_sampling) 1 else active_drafts;
+            if (spec_drafts > remaining) spec_drafts = remaining;
             const verify_rows = spec_drafts + 1;
             const td0 = if (prof_on) nowNs() else 0;
             var proposals: [4]u32 = undefined;
