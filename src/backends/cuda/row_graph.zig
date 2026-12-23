@@ -73,6 +73,7 @@ extern fn cudaGraphLaunch(P, P) c_int;
 const vram = @import("vram.zig");
 extern fn cudaFree(P) c_int;
 extern fn cudaMemcpyAsync(P, ?*const anyopaque, usize, c_int, P) c_int;
+extern fn cudaMemcpy(P, ?*const anyopaque, usize, c_int) c_int;
 extern fn cudaMemsetAsync(P, c_int, usize, P) c_int;
 extern fn cudaGetErrorString(c_int) [*:0]const u8;
 const Q8Projection = extern struct { weights: [*]const u8, input: F, output: F, rows: c_int };
@@ -345,10 +346,21 @@ pub const Graph = struct {
         try g.q8_packed.put(g.a, key, key);
     }
     /// 把上一轮 generate 原地重排过的稠密 q8_0 权重恢复为 GGUF 原始布局。
+    /// 恢复原始权重时从 GGUF 主机映射拷贝。若该段主机页与已注册的专家权重
+    /// 共享页，Windows 下直接作为页源会返回 invalid argument，改经普通堆缓冲中转。
+    fn copyMappedToDevice(raw: [*]u8, bytes: []const u8) c_int {
+        const rc = cudaMemcpy(@ptrCast(raw), @ptrCast(bytes.ptr), bytes.len, 1);
+        if (rc == 0) return 0;
+        const stage = std.heap.page_allocator.alloc(u8, bytes.len) catch return rc;
+        defer std.heap.page_allocator.free(stage);
+        @memcpy(stage, bytes);
+        return cudaMemcpy(@ptrCast(raw), @ptrCast(stage.ptr), bytes.len, 1);
+    }
     pub fn restoreRawQ8(g: *Graph, m: b.Matrix) !void {
+        _ = g;
         if (m.kind != .q8_0 or m.planes != 1 or m.cols < 256 or m.cols % 256 != 0 or m.rows == 0) return;
         const raw = m.device orelse return;
-        try check(cudaMemcpyAsync(@ptrCast(raw), @ptrCast(m.bytes.ptr), m.bytes.len, 1, g.stream));
+        try check(copyMappedToDevice(raw, m.bytes));
     }
     /// Q6_K 稠密权重（cols=2048）原地重排成行内 SoA，供对齐 32-bit 解码。
     pub fn packQ6KSoA(g: *Graph, m: b.Matrix) !void {
@@ -360,9 +372,10 @@ pub const Graph = struct {
         try g.q6_soa.put(g.a, key, {});
     }
     pub fn restoreRawQ6K(g: *Graph, m: b.Matrix) !void {
+        _ = g;
         if (m.kind != .q6_k or m.planes != 1 or m.cols != 2048 or m.rows == 0) return;
         const raw = m.device orelse return;
-        try check(cudaMemcpyAsync(@ptrCast(raw), @ptrCast(m.bytes.ptr), m.bytes.len, 1, g.stream));
+        try check(copyMappedToDevice(raw, m.bytes));
     }
     fn flushQ8Packs(g: *Graph) !void {
         if (!g.q8_pack_pending) return;

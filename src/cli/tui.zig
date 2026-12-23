@@ -17,6 +17,7 @@ const tui = wk.tui;
 const render = tui.render;
 const grid_mod = tui.grid;
 const input = tui.input;
+const gpu_info = tui.gpu_info;
 const width = tui.width;
 
 fn nowNs(io: Io) i96 {
@@ -63,6 +64,8 @@ const win_vk_right: u16 = 0x27;
 const win_vk_down: u16 = 0x28;
 const win_vk_delete: u16 = 0x2E;
 const win_vk_f1: u16 = 0x70;
+const win_vk_f2: u16 = 0x71;
+const win_mouse_left_button: u32 = 0x0001;
 
 const WinCoord = extern struct { x: i16, y: i16 };
 const WinSmallRect = extern struct { left: i16, top: i16, right: i16, bottom: i16 };
@@ -109,6 +112,45 @@ extern "kernel32" fn ReadConsoleInputW(hConsoleInput: *anyopaque, lpBuffer: [*]W
 extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) u32;
 extern "kernel32" fn SetConsoleOutputCP(wCodePageID: u32) callconv(.winapi) c_int;
 extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
+
+const WinMemoryStatusEx = extern struct {
+    length: u32,
+    memory_load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page_file: u64,
+    avail_page_file: u64,
+    total_virtual: u64,
+    avail_virtual: u64,
+    avail_extended_virtual: u64,
+};
+const WinFileTime = extern struct { low: u32, high: u32 };
+const WinSystemTime = extern struct {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+};
+extern "kernel32" fn GlobalMemoryStatusEx(lpBuffer: *WinMemoryStatusEx) callconv(.winapi) c_int;
+extern "kernel32" fn GetSystemTimes(lpIdleTime: ?*WinFileTime, lpKernelTime: ?*WinFileTime, lpUserTime: ?*WinFileTime) callconv(.winapi) c_int;
+extern "kernel32" fn GetLocalTime(lpSystemTime: *WinSystemTime) callconv(.winapi) void;
+
+const CTm = extern struct {
+    sec: c_int,
+    min: c_int,
+    hour: c_int,
+    mday: c_int,
+    mon: c_int,
+    year: c_int,
+    wday: c_int,
+    yday: c_int,
+    isdst: c_int,
+};
+extern "c" fn localtime_r(timep: *const c_long, result: *CTm) ?*CTm;
 
 comptime {
     if (@sizeOf(WinInputEvent) != 16 or @sizeOf(WinInputRecord) != 20)
@@ -242,20 +284,22 @@ fn terminalSize() Size {
 
 fn detectGlyphs() render.Glyphs {
     if (wk.process_env.get("WUKONG_TUI_ASCII") != null) return .{ .unicode = false };
-    if (wk.process_env.get("TERM")) |t| {
-        if (std.mem.eql(u8, t, "dumb")) return .{ .unicode = false };
-    }
-    const keys = [_][]const u8{ "LC_ALL", "LC_CTYPE", "LANG" };
-    for (keys) |k| {
-        if (wk.process_env.get(k)) |loc| {
-            var lower_buf: [128]u8 = undefined;
-            const n = @min(loc.len, lower_buf.len);
-            for (0..n) |i| lower_buf[i] = std.ascii.toLower(loc[i]);
-            const lower = lower_buf[0..n];
-            if (std.mem.indexOf(u8, lower, "utf-8") != null or std.mem.indexOf(u8, lower, "utf8") != null or std.mem.indexOf(u8, lower, "utf") != null) {
-                return .{ .unicode = true };
+    if (comptime builtin.os.tag != .windows) {
+        if (wk.process_env.get("TERM")) |t| {
+            if (std.mem.eql(u8, t, "dumb")) return .{ .unicode = false };
+        }
+        const keys = [_][]const u8{ "LC_ALL", "LC_CTYPE", "LANG" };
+        for (keys) |k| {
+            if (wk.process_env.get(k)) |loc| {
+                var lower_buf: [128]u8 = undefined;
+                const n = @min(loc.len, lower_buf.len);
+                for (0..n) |i| lower_buf[i] = std.ascii.toLower(loc[i]);
+                const lower = lower_buf[0..n];
+                if (std.mem.indexOf(u8, lower, "utf-8") != null or std.mem.indexOf(u8, lower, "utf8") != null or std.mem.indexOf(u8, lower, "utf") != null) {
+                    return .{ .unicode = true };
+                }
+                return .{ .unicode = false };
             }
-            return .{ .unicode = false };
         }
     }
     return .{ .unicode = true };
@@ -263,8 +307,10 @@ fn detectGlyphs() render.Glyphs {
 
 fn colorEnabled() bool {
     if (wk.process_env.get("NO_COLOR") != null) return false;
-    if (wk.process_env.get("TERM")) |t| {
-        if (std.mem.eql(u8, t, "dumb")) return false;
+    if (comptime builtin.os.tag != .windows) {
+        if (wk.process_env.get("TERM")) |t| {
+            if (std.mem.eql(u8, t, "dumb")) return false;
+        }
     }
     return true;
 }
@@ -621,6 +667,26 @@ const App = struct {
     color: bool = true,
     tick: usize = 0,
 
+    view: render.View = .monitor,
+    lang: render.Lang = .zh,
+    hits: std.ArrayList(render.HitRegion) = .empty,
+    last_prompt: ?[]const u8 = null,
+    live_reasoning_open: bool = false,
+    live_tools_open: bool = false,
+    win_mouse_prev: u32 = 0,
+
+    logs: std.ArrayList(render.LogEntry) = .empty,
+    session_origin_ns: i96 = 0,
+    resources: render.Resources = .{},
+    nvml: ?gpu_info.Nvml = null,
+    nvml_tried: bool = false,
+    next_sample_ns: i96 = 0,
+    cpu_prev_valid: bool = false,
+    cpu_prev_idle: u64 = 0,
+    cpu_prev_kernel: u64 = 0,
+    cpu_prev_user: u64 = 0,
+    cpu_prev_total: u64 = 0,
+
     state: render.State = .loading,
     quit: bool = false,
     dirty: bool = true,
@@ -657,6 +723,7 @@ const App = struct {
             .color = colorEnabled(),
         };
         app.shared.io = io;
+        app.session_origin_ns = nowNs(io);
         app.sampling = .{
             .temperature = opts.load.sampling.temperature,
             .top_k = opts.load.sampling.top_k,
@@ -689,10 +756,89 @@ const App = struct {
             self.engine_valid = false;
         }
         self.tok_valid = false;
+        for (self.logs.items) |entry| {
+            if (entry.text.len > 0) std.heap.page_allocator.free(entry.text);
+        }
+        self.logs.deinit(self.allocator);
+        if (self.nvml) |*n| n.deinit();
+        self.hits.deinit(self.allocator);
+        if (self.last_prompt) |lp| self.allocator.free(lp);
         self.frame_arena.deinit();
         self.editor.deinit();
         self.key_parser.deinit();
         self.shared.deinit();
+    }
+
+    fn tr(self: *const App, zh: []const u8, en: []const u8) []const u8 {
+        return render.tr(self.lang, zh, en);
+    }
+
+    fn writeClock(buf: *[8]u8, hour: u32, minute: u32, second: u32) void {
+        const vals = [_]u32{ hour, minute, second };
+        var p: usize = 0;
+        for (vals, 0..) |v, i| {
+            buf[p] = '0' + @as(u8, @intCast((v / 10) % 10));
+            buf[p + 1] = '0' + @as(u8, @intCast(v % 10));
+            p += 2;
+            if (i < 2) {
+                buf[p] = ':';
+                p += 1;
+            }
+        }
+    }
+
+    fn localClock(self: *App) [8]u8 {
+        var stamp: [8]u8 = "00:00:00".*;
+        if (comptime builtin.os.tag == .windows) {
+            var st: WinSystemTime = undefined;
+            GetLocalTime(&st);
+            writeClock(&stamp, st.hour, st.minute, st.second);
+        } else if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+            const secs: c_long = @intCast(@divTrunc(nowNs(self.io), std.time.ns_per_s));
+            var tm: CTm = undefined;
+            if (localtime_r(&secs, &tm) != null) {
+                writeClock(&stamp, @intCast(@max(tm.hour, 0)), @intCast(@max(tm.min, 0)), @intCast(@max(tm.sec, 0)));
+            }
+        }
+        return stamp;
+    }
+
+    fn pushLog(self: *App, kind: render.LogKind, text: []const u8) void {
+        const now = nowNs(self.io);
+        const at_raw = @as(f64, @floatFromInt(now - self.session_origin_ns)) / 1e9;
+        const copy = std.heap.page_allocator.dupe(u8, text) catch return;
+        if (self.logs.items.len >= 80) {
+            const old = self.logs.orderedRemove(0);
+            if (old.text.len > 0) std.heap.page_allocator.free(old.text);
+        }
+        self.logs.append(self.allocator, .{
+            .text = copy,
+            .kind = kind,
+            .at_s = if (at_raw > 0) at_raw else 0,
+            .stamp = self.localClock(),
+        }) catch {
+            std.heap.page_allocator.free(copy);
+            return;
+        };
+        self.dirty = true;
+    }
+
+    fn logFmt(self: *App, kind: render.LogKind, comptime fmt: []const u8, args: anytype) void {
+        var buf: [200]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+        self.pushLog(kind, s);
+    }
+
+    fn logBi(self: *App, kind: render.LogKind, comptime zh_fmt: []const u8, comptime en_fmt: []const u8, args: anytype) void {
+        if (self.lang == .zh) self.logFmt(kind, zh_fmt, args) else self.logFmt(kind, en_fmt, args);
+    }
+
+    fn statusBi(self: *App, is_error: bool, comptime zh_fmt: []const u8, comptime en_fmt: []const u8, args: anytype) void {
+        if (self.lang == .zh) {
+            self.setStatusFmt(is_error, zh_fmt, args);
+        } else {
+            self.setStatusFmt(is_error, en_fmt, args);
+        }
     }
 
     fn setStatus(self: *App, is_error: bool, text: []const u8) void {
@@ -754,6 +900,7 @@ const App = struct {
         self.stats.turn_tokens = 0;
         self.scroll_state = .{};
         self.dirty = true;
+        self.pushLog(.info, self.tr("对话已清空", "conversation cleared"));
     }
 
     fn addEntry(self: *App, entry: render.Entry) !void {
@@ -774,7 +921,7 @@ const App = struct {
         self.shared.lock();
         self.shared.halt = true;
         self.shared.unlock();
-        self.setStatus(false, "stopping...");
+        self.setStatus(false, self.tr("正在停止…", "stopping..."));
     }
 
     fn refreshStateFromShared(self: *App) void {
@@ -782,7 +929,10 @@ const App = struct {
         self.shared.lock();
         const phase = self.shared.phase;
         self.shared.unlock();
-        if (phase == .generating and self.state == .prefilling) self.state = .generating;
+        if (phase == .generating and self.state == .prefilling) {
+            self.state = .generating;
+            self.logBi(.ok, "预填充完成：{d} tokens，开始解码", "prefill done: {d} tokens, decoding", .{self.turn_prompt_len});
+        }
     }
 
     fn pollTurn(self: *App) !void {
@@ -843,10 +993,18 @@ const App = struct {
         const prompt_len = job.prompt.len;
 
         if (job.gen_error) |err| {
-            try self.addNotice(.err, try std.fmt.allocPrint(a, "Generation failed: {s}", .{@errorName(err)}));
+            const msg = if (self.lang == .zh)
+                try std.fmt.allocPrint(a, "生成失败：{s}", .{@errorName(err)})
+            else
+                try std.fmt.allocPrint(a, "Generation failed: {s}", .{@errorName(err)});
+            try self.addNotice(.err, msg);
         }
         if (job.parser_error) |err| {
-            try self.addNotice(.err, try std.fmt.allocPrint(a, "Output parser: {s}", .{@errorName(err)}));
+            const msg = if (self.lang == .zh)
+                try std.fmt.allocPrint(a, "输出解析错误：{s}", .{@errorName(err)})
+            else
+                try std.fmt.allocPrint(a, "Output parser: {s}", .{@errorName(err)});
+            try self.addNotice(.err, msg);
         }
 
         var meta_buf: []const u8 = "";
@@ -874,18 +1032,33 @@ const App = struct {
             var meta_alloc: std.Io.Writer.Allocating = .init(a);
             defer meta_alloc.deinit();
             const mw = &meta_alloc.writer;
-            try mw.print("{d} tokens  {s}  {d:.1} tok/s  {s}  prefill {d:.1} tok/s  {s}  {d} ctx", .{
-                generated,
-                self.glyphs.dot(),
-                dec_tps,
-                self.glyphs.dot(),
-                pre_tps,
-                self.glyphs.dot(),
-                prompt_len + generated,
-            });
-            if (res.spec_rounds > 0) try mw.print("  {s}  MTP {d}/{d}", .{ self.glyphs.dot(), res.spec_accepted, res.spec_proposed });
-            if (job.cancelled) try mw.print("  {s}  stopped", .{self.glyphs.dot()});
-            if (res.hit_context_limit) try mw.print("  {s}  context limit", .{self.glyphs.dot()});
+            if (self.lang == .zh) {
+                try mw.print("{d} tokens  {s}  {d:.1} tok/s  {s}  预填充 {d:.1} tok/s  {s}  上下文 {d}", .{
+                    generated,
+                    self.glyphs.dot(),
+                    dec_tps,
+                    self.glyphs.dot(),
+                    pre_tps,
+                    self.glyphs.dot(),
+                    prompt_len + generated,
+                });
+                if (res.spec_rounds > 0) try mw.print("  {s}  MTP {d}/{d}", .{ self.glyphs.dot(), res.spec_accepted, res.spec_proposed });
+                if (job.cancelled) try mw.print("  {s}  已停止", .{self.glyphs.dot()});
+                if (res.hit_context_limit) try mw.print("  {s}  上下文上限", .{self.glyphs.dot()});
+            } else {
+                try mw.print("{d} tokens  {s}  {d:.1} tok/s  {s}  prefill {d:.1} tok/s  {s}  {d} ctx", .{
+                    generated,
+                    self.glyphs.dot(),
+                    dec_tps,
+                    self.glyphs.dot(),
+                    pre_tps,
+                    self.glyphs.dot(),
+                    prompt_len + generated,
+                });
+                if (res.spec_rounds > 0) try mw.print("  {s}  MTP {d}/{d}", .{ self.glyphs.dot(), res.spec_accepted, res.spec_proposed });
+                if (job.cancelled) try mw.print("  {s}  stopped", .{self.glyphs.dot()});
+                if (res.hit_context_limit) try mw.print("  {s}  context limit", .{self.glyphs.dot()});
+            }
             meta_buf = try a.dupe(u8, meta_alloc.written());
         } else {
             self.stats.current_tok_s = null;
@@ -894,10 +1067,14 @@ const App = struct {
                 self.stats.total_generated += generated;
                 self.stats.context_used = prompt_len + generated;
             }
-            if (job.cancelled) meta_buf = try a.dupe(u8, "stopped");
+            if (job.cancelled) meta_buf = try a.dupe(u8, self.tr("已停止", "stopped"));
         }
         self.stats.turns += 1;
         self.stats.max_tokens = self.max_new_tokens;
+        if (job.gen_error) |err| self.logBi(.err, "生成失败：{s}", "generation failed: {s}", .{@errorName(err)});
+        if (job.parser_error) |err| self.logBi(.warn, "输出解析错误：{s}", "output parser: {s}", .{@errorName(err)});
+        self.live_reasoning_open = false;
+        self.live_tools_open = false;
 
         if (content_owned.len > 0 or reasoning_owned.len > 0 or tool_lines.items.len > 0) {
             try self.addEntry(.{
@@ -914,20 +1091,45 @@ const App = struct {
             // 取消/失败且没有产出：撤回本轮用户消息，下一轮不会出现连续 user 消息。
             _ = self.messages.pop();
         }
+        {
+            const turn_s = @as(f64, @floatFromInt(now - self.turn_start_ns)) / 1e9;
+            if (job.result) |res| {
+                if (job.cancelled) {
+                    self.logBi(.warn, "第 {d} 轮已停止：{d} tokens，{d:.1}s", "turn {d} stopped: {d} tokens, {d:.1}s", .{ self.stats.turns, generated, turn_s });
+                } else if (res.hit_context_limit) {
+                    self.logBi(.warn, "第 {d} 轮：达到上下文上限（{d} tokens），{d:.1}s", "turn {d}: context limit at {d} tokens, {d:.1}s", .{ self.stats.turns, generated, turn_s });
+                } else if (!res.hit_eos) {
+                    self.logBi(.warn, "第 {d} 轮：达到最大 token 数（{d}），{d:.1}s", "turn {d}: max tokens ({d}) reached, {d:.1}s", .{ self.stats.turns, generated, turn_s });
+                } else {
+                    self.logBi(.ok, "第 {d} 轮：{d} tokens，{d:.1} tok/s，预填充 {d:.1} tok/s，{d:.1}s", "turn {d}: {d} tokens, {d:.1} tok/s, prefill {d:.1} tok/s, {d:.1}s", .{
+                        self.stats.turns,
+                        generated,
+                        self.stats.decode_tok_s orelse 0,
+                        self.stats.prefill_tok_s orelse 0,
+                        turn_s,
+                    });
+                }
+                if (res.spec_rounds > 0) {
+                    self.logBi(.info, "MTP：{d} 轮次，接受 {d}/{d}", "MTP: {d} rounds, accepted {d}/{d}", .{ res.spec_rounds, res.spec_accepted, res.spec_proposed });
+                }
+            } else {
+                self.logBi(.warn, "第 {d} 轮无结果：{d} tokens，{d:.1}s", "turn {d} ended without result: {d} tokens, {d:.1}s", .{ self.stats.turns, generated, turn_s });
+            }
+        }
         if (job.gen_error == null) {
             if (job.cancelled) {
-                self.setStatus(false, "stopped");
+                self.setStatus(false, self.tr("已停止", "stopped"));
             } else if (job.result) |res| {
                 if (res.hit_context_limit) {
-                    self.setStatus(false, "reached context limit");
+                    self.setStatus(false, self.tr("达到上下文上限", "reached context limit"));
                 } else if (!res.hit_eos) {
-                    self.setStatus(false, "max tokens reached");
+                    self.setStatus(false, self.tr("达到最大 token 数", "max tokens reached"));
                 } else {
                     self.clearStatus();
                 }
             }
         } else {
-            self.setStatus(true, "generation failed");
+            self.setStatus(true, self.tr("生成失败", "generation failed"));
         }
     }
 
@@ -1047,94 +1249,107 @@ const App = struct {
         }
         if (std.mem.eql(u8, cmd, "/clear")) {
             self.clearConversation();
-            self.setStatus(false, "new conversation");
+            self.setStatus(false, self.tr("新对话", "new conversation"));
             return true;
         }
         if (std.mem.eql(u8, cmd, "/system")) {
             if (rest.len == 0) {
                 self.system_prompt = null;
-                self.setStatus(false, "system prompt cleared");
+                self.setStatus(false, self.tr("已清除系统提示词", "system prompt cleared"));
             } else {
                 self.system_prompt = try self.allocator.dupe(u8, rest);
-                self.setStatus(false, "system prompt updated");
+                self.setStatus(false, self.tr("已更新系统提示词", "system prompt updated"));
             }
             return true;
         }
         if (std.mem.eql(u8, cmd, "/temp")) {
             const v = std.fmt.parseFloat(f32, rest) catch {
-                self.setStatus(true, "usage: /temp F  (0 = greedy)");
+                self.setStatus(true, self.tr("用法：/temp F（0 表示贪心）", "usage: /temp F  (0 = greedy)"));
                 return true;
             };
             if (!std.math.isFinite(v) or v < 0) {
-                self.setStatus(true, "temperature must be >= 0");
+                self.setStatus(true, self.tr("温度必须 >= 0", "temperature must be >= 0"));
                 return true;
             }
             self.sampling.temperature = v;
             self.applySampling();
-            self.setStatusFmt(false, "temperature = {d:.2}", .{v});
+            self.statusBi(false, "温度 = {d:.2}", "temperature = {d:.2}", .{v});
+            self.logBi(.info, "温度 = {d:.2}", "temperature = {d:.2}", .{v});
             return true;
         }
         if (std.mem.eql(u8, cmd, "/topk")) {
             const v = std.fmt.parseInt(usize, rest, 10) catch {
-                self.setStatus(true, "usage: /topk N  (0 = off)");
+                self.setStatus(true, self.tr("用法：/topk N（0 表示关闭）", "usage: /topk N  (0 = off)"));
                 return true;
             };
             self.sampling.top_k = v;
             self.applySampling();
-            self.setStatusFmt(false, "top-k = {d}", .{v});
+            self.statusBi(false, "top-k = {d}", "top-k = {d}", .{v});
+            self.logBi(.info, "top-k = {d}", "top-k = {d}", .{v});
             return true;
         }
         if (std.mem.eql(u8, cmd, "/topp")) {
             const v = std.fmt.parseFloat(f32, rest) catch {
-                self.setStatus(true, "usage: /topp F  (0..1)");
+                self.setStatus(true, self.tr("用法：/topp F（0..1）", "usage: /topp F  (0..1)"));
                 return true;
             };
             if (!std.math.isFinite(v)) {
-                self.setStatus(true, "top-p must be a finite number");
+                self.setStatus(true, self.tr("top-p 必须是有限数字", "top-p must be a finite number"));
                 return true;
             }
             self.sampling.top_p = v;
             self.applySampling();
-            self.setStatusFmt(false, "top-p = {d:.2}", .{v});
+            self.statusBi(false, "top-p = {d:.2}", "top-p = {d:.2}", .{v});
+            self.logBi(.info, "top-p = {d:.2}", "top-p = {d:.2}", .{v});
             return true;
         }
         if (std.mem.eql(u8, cmd, "/seed")) {
             const v = std.fmt.parseInt(u64, rest, 10) catch {
-                self.setStatus(true, "usage: /seed N");
+                self.setStatus(true, self.tr("用法：/seed N", "usage: /seed N"));
                 return true;
             };
             self.sampling.seed = v;
             self.applySampling();
-            self.setStatusFmt(false, "seed = {d}", .{v});
+            self.statusBi(false, "种子 = {d}", "seed = {d}", .{v});
+            self.logBi(.info, "种子 = {d}", "seed = {d}", .{v});
             return true;
         }
         if (std.mem.eql(u8, cmd, "/n")) {
             const v = std.fmt.parseInt(usize, rest, 10) catch {
-                self.setStatus(true, "usage: /n N");
+                self.setStatus(true, self.tr("用法：/n N", "usage: /n N"));
                 return true;
             };
             if (v == 0) {
-                self.setStatus(true, "/n must be >= 1");
+                self.setStatus(true, self.tr("/n 必须 >= 1", "/n must be >= 1"));
                 return true;
             }
             self.max_new_tokens = v;
             self.stats.max_tokens = v;
-            self.setStatusFmt(false, "max new tokens = {d}", .{v});
+            self.statusBi(false, "最大新 token 数 = {d}", "max new tokens = {d}", .{v});
+            self.logBi(.info, "最大新 token 数 = {d}", "max new tokens = {d}", .{v});
             return true;
         }
         if (std.mem.eql(u8, cmd, "/stats")) {
             var buf: [240]u8 = undefined;
-            const txt = std.fmt.bufPrint(&buf, "{d} {s}, {d} generated, ctx {d}/{d}", .{
-                self.stats.turns,
-                if (self.stats.turns == 1) "turn" else "turns",
-                self.stats.total_generated,
-                self.stats.context_used,
-                self.stats.context_max,
-            }) catch "";
+            const txt = if (self.lang == .zh)
+                std.fmt.bufPrint(&buf, "{d} 轮，生成 {d} tokens，上下文 {d}/{d}", .{
+                    self.stats.turns,
+                    self.stats.total_generated,
+                    self.stats.context_used,
+                    self.stats.context_max,
+                }) catch ""
+            else
+                std.fmt.bufPrint(&buf, "{d} {s}, {d} generated, ctx {d}/{d}", .{
+                    self.stats.turns,
+                    if (self.stats.turns == 1) "turn" else "turns",
+                    self.stats.total_generated,
+                    self.stats.context_used,
+                    self.stats.context_max,
+                }) catch "";
             self.setStatus(false, txt);
             return true;
         }
-        self.setStatusFmt(true, "unknown command {s} (try /help)", .{cmd});
+        self.statusBi(true, "未知命令 {s}（输入 /help 查看）", "unknown command {s} (try /help)", .{cmd});
         return true;
     }
 
@@ -1174,9 +1389,12 @@ const App = struct {
         while (true) {
             prompt = self.buildPrompt(job_arena) catch |err| {
                 _ = self.messages.pop();
-                const msg = try std.fmt.allocPrint(self.allocator, "Prompt template failed: {s}", .{@errorName(err)});
+                const msg = if (self.lang == .zh)
+                    try std.fmt.allocPrint(self.allocator, "提示词模板失败：{s}", .{@errorName(err)})
+                else
+                    try std.fmt.allocPrint(self.allocator, "Prompt template failed: {s}", .{@errorName(err)});
                 try self.addNotice(.err, msg);
-                self.setStatus(true, "prompt construction failed");
+                self.setStatus(true, self.tr("提示词构造失败", "prompt construction failed"));
                 job.arena.deinit();
                 std.heap.page_allocator.destroy(job);
                 return;
@@ -1187,20 +1405,32 @@ const App = struct {
                 continue;
             }
             _ = self.messages.pop();
-            const msg = try std.fmt.allocPrint(self.allocator, "Prompt is {d} tokens, context holds {d}", .{ prompt.ids.len, self.max_context });
+            const msg = if (self.lang == .zh)
+                try std.fmt.allocPrint(self.allocator, "提示词为 {d} tokens，上下文只能容纳 {d}", .{ prompt.ids.len, self.max_context })
+            else
+                try std.fmt.allocPrint(self.allocator, "Prompt is {d} tokens, context holds {d}", .{ prompt.ids.len, self.max_context });
             try self.addNotice(.err, msg);
-            self.setStatus(true, "prompt exceeds model context");
+            self.setStatus(true, self.tr("提示词超过模型上下文", "prompt exceeds model context"));
             job.arena.deinit();
             std.heap.page_allocator.destroy(job);
             return;
         }
         if (trimmed_any) {
-            try self.addNotice(.system, try std.fmt.allocPrint(self.allocator, "Trimmed earlier turns to fit {d} tokens.", .{self.max_context}));
+            const msg = if (self.lang == .zh)
+                try std.fmt.allocPrint(self.allocator, "已裁剪较早轮次以适配 {d} tokens。", .{self.max_context})
+            else
+                try std.fmt.allocPrint(self.allocator, "Trimmed earlier turns to fit {d} tokens.", .{self.max_context});
+            try self.addNotice(.system, msg);
         }
         try self.addUserEntry(user_text);
+        if (self.last_prompt) |lp| self.allocator.free(lp);
+        self.last_prompt = try self.allocator.dupe(u8, user_text);
         self.clearStatus();
         self.scroll_state = .{};
         self.show_help = false;
+        self.live_reasoning_open = false;
+        self.live_tools_open = false;
+        self.logBi(.info, "第 {d} 轮：提示词 {d} tokens，最大 {d}", "turn {d}: prompt {d} tokens, max {d}", .{ self.stats.turns + 1, prompt.ids.len, self.max_new_tokens });
 
         job.prompt = prompt.ids;
         job.thinking_open = prompt.thinking_open;
@@ -1231,6 +1461,88 @@ const App = struct {
         self.turn_thread = try std.Thread.spawn(.{}, turnThread, .{job});
     }
 
+    fn setView(self: *App, v: render.View) void {
+        if (self.view == v) return;
+        self.view = v;
+        self.scroll_state = .{};
+        self.dirty = true;
+    }
+
+    fn setLang(self: *App, lang: render.Lang) void {
+        if (self.lang == lang) return;
+        self.lang = lang;
+        self.dirty = true;
+    }
+
+    fn handleClick(self: *App, x: usize, y: usize) void {
+        if (self.show_help) {
+            self.show_help = false;
+            return;
+        }
+        var i = self.hits.items.len;
+        while (i > 0) {
+            i -= 1;
+            const h = self.hits.items[i];
+            if (x >= h.x and x < h.x + h.w and y >= h.y and y < h.y + h.h) {
+                switch (h.action) {
+                    .tab_monitor => self.setView(.monitor),
+                    .tab_agent => self.setView(.agent),
+                    .toggle_reasoning => self.toggleReasoning(h.index),
+                    .toggle_tools => self.toggleTools(h.index),
+                    .lang_zh => self.setLang(.zh),
+                    .lang_en => self.setLang(.en),
+                }
+                return;
+            }
+        }
+    }
+
+    fn toggleReasoning(self: *App, index: usize) void {
+        if (index == render.live_hit_index) {
+            self.live_reasoning_open = !self.live_reasoning_open;
+        } else if (index < self.entries.items.len) {
+            self.entries.items[index].reasoning_open = !self.entries.items[index].reasoning_open;
+        }
+        self.dirty = true;
+    }
+
+    fn toggleTools(self: *App, index: usize) void {
+        if (index == render.live_hit_index) {
+            self.live_tools_open = !self.live_tools_open;
+        } else if (index < self.entries.items.len) {
+            self.entries.items[index].tools_open = !self.entries.items[index].tools_open;
+        }
+        self.dirty = true;
+    }
+
+    fn toggleAllReasoning(self: *App) void {
+        var any_open = self.live_reasoning_open;
+        for (self.entries.items) |e| {
+            if (e.reasoning_open) {
+                any_open = true;
+                break;
+            }
+        }
+        const open = !any_open;
+        self.live_reasoning_open = open;
+        for (self.entries.items) |*e| e.reasoning_open = open;
+        self.dirty = true;
+    }
+
+    fn toggleAllTools(self: *App) void {
+        var any_open = self.live_tools_open;
+        for (self.entries.items) |e| {
+            if (e.tools_open) {
+                any_open = true;
+                break;
+            }
+        }
+        const open = !any_open;
+        self.live_tools_open = open;
+        for (self.entries.items) |*e| e.tools_open = open;
+        self.dirty = true;
+    }
+
     fn handleKey(self: *App, key: input.Key) !void {
         self.dirty = true;
         if (self.show_help) {
@@ -1239,6 +1551,55 @@ const App = struct {
             return;
         }
         const busy = self.state == .prefilling or self.state == .generating;
+        switch (key) {
+            .click => |c| {
+                self.handleClick(c.x, c.y);
+                return;
+            },
+            .f2 => {
+                self.setView(if (self.view == .monitor) .agent else .monitor);
+                return;
+            },
+            .f1 => {
+                self.show_help = true;
+                return;
+            },
+            .ctrl_t => {
+                self.theme = if (self.theme == .dark) .light else .dark;
+                return;
+            },
+            .ctrl_o => {
+                self.toggleAllReasoning();
+                return;
+            },
+            .ctrl_r => {
+                self.toggleAllTools();
+                return;
+            },
+            else => {},
+        }
+        if (self.view == .monitor) {
+            // 监控视图里不接收文本输入；只保留滚动、停止与退出。
+            switch (key) {
+                .page_up => self.scroll_state.scroll +|= scrollPageStep(),
+                .page_down => self.scroll_state.scroll -|= scrollPageStep(),
+                .scroll_up => self.scroll_state.scroll +|= 3,
+                .scroll_down => self.scroll_state.scroll -|= 3,
+                .escape => if (busy) self.requestHalt(),
+                .ctrl_c => {
+                    if (busy) {
+                        self.requestHalt();
+                    } else {
+                        self.quit = true;
+                    }
+                },
+                .ctrl_d => {
+                    if (!busy) self.quit = true;
+                },
+                else => {},
+            }
+            return;
+        }
         switch (key) {
             .char => |cp| try self.editor.insertCodepoint(cp),
             .enter => try self.submit(),
@@ -1259,13 +1620,9 @@ const App = struct {
             .ctrl_l => {
                 if (!busy) {
                     self.clearConversation();
-                    self.setStatus(false, "new conversation");
+                    self.setStatus(false, self.tr("新对话", "new conversation"));
                 }
             },
-            .ctrl_t => {
-                self.theme = if (self.theme == .dark) .light else .dark;
-            },
-            .f1 => self.show_help = true,
             .escape => {
                 if (busy) self.requestHalt() else self.editor.clear();
             },
@@ -1291,6 +1648,7 @@ const App = struct {
             },
             .tab => try self.editor.insertCodepoint(' '),
             .paste_begin, .paste_end => {},
+            else => {},
         }
     }
 
@@ -1347,6 +1705,15 @@ const App = struct {
             .glyphs = self.glyphs,
             .color = self.color,
             .tick = self.tick,
+            .view = self.view,
+            .lang = self.lang,
+            .hit_sink = &self.hits,
+            .hit_allocator = self.allocator,
+            .live_reasoning_open = self.live_reasoning_open,
+            .live_tools_open = self.live_tools_open,
+            .last_prompt = self.last_prompt,
+            .resources = self.resources,
+            .logs = self.logs.items,
         };
     }
 };
@@ -1364,6 +1731,7 @@ fn drawFrame(app: *App) !void {
     const sz = terminalSize();
     var g = try grid_mod.Grid.init(fa, sz.w, sz.h);
     defer g.deinit();
+    app.hits.clearRetainingCapacity();
     const scene = try app.buildScene(fa);
     try render.render(fa, &g, scene);
     const ansi = try g.ansiAlloc(fa, app.color);
@@ -1381,6 +1749,127 @@ fn drawFrame(app: *App) !void {
     else
         "\x1b[?25l";
     try writeOut(app.io, cursor_seq);
+}
+
+fn parseFirstU64(text: []const u8) ?u64 {
+    var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    const tok = it.next() orelse return null;
+    return std.fmt.parseInt(u64, tok, 10) catch null;
+}
+
+fn fileTimeU64(ft: WinFileTime) u64 {
+    return (@as(u64, ft.high) << 32) | @as(u64, ft.low);
+}
+
+fn sampleResources(app: *App) void {
+    const old = app.resources;
+    var res: render.Resources = .{};
+    if (comptime builtin.os.tag == .windows) {
+        var ms: WinMemoryStatusEx = undefined;
+        ms.length = @sizeOf(WinMemoryStatusEx);
+        if (GlobalMemoryStatusEx(&ms) != 0 and ms.total_phys > 0) {
+            res.ram_total_mb = ms.total_phys >> 20;
+            res.ram_used_mb = (ms.total_phys - @min(ms.avail_phys, ms.total_phys)) >> 20;
+        }
+        var idle_t: WinFileTime = undefined;
+        var kernel_t: WinFileTime = undefined;
+        var user_t: WinFileTime = undefined;
+        if (GetSystemTimes(&idle_t, &kernel_t, &user_t) != 0) {
+            const idle = fileTimeU64(idle_t);
+            const kern = fileTimeU64(kernel_t);
+            const user = fileTimeU64(user_t);
+            const total = kern + user;
+            if (app.cpu_prev_valid and total > app.cpu_prev_kernel + app.cpu_prev_user and idle >= app.cpu_prev_idle) {
+                const dt = total - (app.cpu_prev_kernel + app.cpu_prev_user);
+                const di = idle - app.cpu_prev_idle;
+                if (dt > 0) {
+                    const busy: f64 = if (di < dt) @as(f64, @floatFromInt(dt - di)) / @as(f64, @floatFromInt(dt)) else 0;
+                    res.cpu_pct = std.math.clamp(busy * 100.0, 0.0, 100.0);
+                }
+            }
+            app.cpu_prev_idle = idle;
+            app.cpu_prev_kernel = kern;
+            app.cpu_prev_user = user;
+            app.cpu_prev_valid = true;
+        }
+    } else if (comptime builtin.os.tag == .linux) {
+        const pa = std.heap.page_allocator;
+        if (std.Io.Dir.cwd().readFileAlloc(app.io, "/proc/meminfo", pa, .limited(64 * 1024))) |data| {
+            defer pa.free(data);
+            var total_kb: ?u64 = null;
+            var avail_kb: ?u64 = null;
+            var it = std.mem.splitScalar(u8, data, '\n');
+            while (it.next()) |line| {
+                if (std.mem.startsWith(u8, line, "MemTotal:")) total_kb = parseFirstU64(line["MemTotal:".len..]);
+                if (std.mem.startsWith(u8, line, "MemAvailable:")) avail_kb = parseFirstU64(line["MemAvailable:".len..]);
+            }
+            if (total_kb) |total| {
+                res.ram_total_mb = total / 1024;
+                if (avail_kb) |avail| res.ram_used_mb = if (total > avail) (total - avail) / 1024 else 0;
+            }
+        } else |_| {}
+        if (std.Io.Dir.cwd().readFileAlloc(app.io, "/proc/stat", pa, .limited(64 * 1024))) |data| {
+            defer pa.free(data);
+            if (std.mem.indexOfScalar(u8, data, '\n')) |nl| {
+                const line = data[0..nl];
+                if (std.mem.startsWith(u8, line, "cpu ")) {
+                    var nums: [8]u64 = undefined;
+                    @memset(&nums, 0);
+                    var count: usize = 0;
+                    var it = std.mem.tokenizeAny(u8, line[4..], " \t");
+                    while (it.next()) |tok| {
+                        if (count >= nums.len) break;
+                        nums[count] = std.fmt.parseInt(u64, tok, 10) catch 0;
+                        count += 1;
+                    }
+                    if (count >= 4) {
+                        var total: u64 = 0;
+                        for (nums[0..count]) |v| total += v;
+                        const idle_all = nums[3] + (if (count > 4) nums[4] else 0);
+                        if (app.cpu_prev_valid and total > app.cpu_prev_total and idle_all >= app.cpu_prev_idle) {
+                            const dt = total - app.cpu_prev_total;
+                            const di = idle_all - app.cpu_prev_idle;
+                            if (dt > 0) {
+                                const busy: f64 = if (di < dt) @as(f64, @floatFromInt(dt - di)) / @as(f64, @floatFromInt(dt)) else 0;
+                                res.cpu_pct = std.math.clamp(busy * 100.0, 0.0, 100.0);
+                            }
+                        }
+                        app.cpu_prev_total = total;
+                        app.cpu_prev_idle = idle_all;
+                        app.cpu_prev_valid = true;
+                    }
+                }
+            }
+        } else |_| {}
+    }
+    if (comptime wk.backend.cuda_built) {
+        const S = struct {
+            extern fn cudaMemGetInfo(free: *usize, total: *usize) c_int;
+        };
+        var free_mem: usize = 0;
+        var total_mem: usize = 0;
+        if (S.cudaMemGetInfo(&free_mem, &total_mem) == 0 and total_mem > 0 and free_mem <= total_mem) {
+            res.gpu_total_mb = total_mem >> 20;
+            res.gpu_used_mb = (total_mem - free_mem) >> 20;
+        }
+    }
+    if (!app.nvml_tried) {
+        app.nvml_tried = true;
+        app.nvml = gpu_info.Nvml.init() catch null;
+    }
+    if (app.nvml) |*n| {
+        const rd = n.read();
+        if (rd.temp_c) |t| res.gpu_temp_c = t;
+        if (rd.power_w) |w| res.gpu_power_w = w;
+        if (rd.power_limit_w) |w| res.gpu_power_limit_w = w;
+        if (rd.util_pct) |u| res.gpu_util_pct = u;
+        if (rd.mem_total_mb) |total| {
+            res.gpu_total_mb = total;
+            if (rd.mem_used_mb) |used| res.gpu_used_mb = used;
+        }
+    }
+    app.resources = res;
+    if (!std.meta.eql(old, res)) app.dirty = true;
 }
 
 fn windowsReadRecords(buf: []WinInputRecord, timeout_ms: i32) usize {
@@ -1403,13 +1892,28 @@ fn windowsReadRecords(buf: []WinInputRecord, timeout_ms: i32) usize {
 }
 
 fn windowsHandleMouse(app: *App, rec: *const WinMouseEventRecord) !void {
-    if (rec.event_flags != win_mouse_wheeled) return;
-    const delta: i16 = @bitCast(@as(u16, @truncate(rec.button_state >> 16)));
-    if (delta == 0) return;
-    const mag: u32 = @intCast(if (delta < 0) -@as(i32, delta) else @as(i32, delta));
-    const steps: usize = @min(@as(usize, 10), @max(@as(usize, 1), (mag + 119) / 120));
-    const key: input.Key = if (delta > 0) .scroll_up else .scroll_down;
-    for (0..steps) |_| try app.handleKey(key);
+    if (rec.event_flags == win_mouse_wheeled) {
+        const delta: i16 = @bitCast(@as(u16, @truncate(rec.button_state >> 16)));
+        if (delta == 0) return;
+        const mag: u32 = @intCast(if (delta < 0) -@as(i32, delta) else @as(i32, delta));
+        const steps: usize = @min(@as(usize, 10), @max(@as(usize, 1), (mag + 119) / 120));
+        const key: input.Key = if (delta > 0) .scroll_up else .scroll_down;
+        for (0..steps) |_| try app.handleKey(key);
+        return;
+    }
+    if (rec.event_flags != 0) return;
+    // 只在左键按下沿触发点击；鼠标坐标是屏幕缓冲区坐标，需减去窗口原点。
+    const left_down = (rec.button_state & win_mouse_left_button) != 0;
+    const prev_down = (app.win_mouse_prev & win_mouse_left_button) != 0;
+    app.win_mouse_prev = rec.button_state;
+    if (!left_down or prev_down) return;
+    const hout = GetStdHandle(win_std_output_handle) orelse return;
+    var info: WinConsoleScreenBufferInfo = undefined;
+    if (GetConsoleScreenBufferInfo(hout, &info) == 0) return;
+    const px = @as(i32, rec.mouse_position.x) - @as(i32, info.window.left);
+    const py = @as(i32, rec.mouse_position.y) - @as(i32, info.window.top);
+    if (px < 0 or py < 0) return;
+    try app.handleKey(.{ .click = .{ .x = @intCast(px), .y = @intCast(py) } });
 }
 
 fn windowsHandleKey(app: *App, rec: *const WinKeyEventRecord) !void {
@@ -1429,6 +1933,8 @@ fn windowsHandleKey(app: *App, rec: *const WinKeyEventRecord) !void {
             'D' => .ctrl_d,
             'E' => .ctrl_e,
             'L' => .ctrl_l,
+            'O' => .ctrl_o,
+            'R' => .ctrl_r,
             'T' => .ctrl_t,
             'U' => .ctrl_u,
             'W' => .ctrl_w,
@@ -1496,6 +2002,10 @@ fn windowsHandleKey(app: *App, rec: *const WinKeyEventRecord) !void {
             try app.handleKey(.f1);
             return;
         },
+        win_vk_f2 => {
+            try app.handleKey(.f2);
+            return;
+        },
         else => {},
     }
 
@@ -1509,6 +2019,8 @@ fn windowsHandleKey(app: *App, rec: *const WinKeyEventRecord) !void {
             0x09 => .tab,
             0x0A, 0x0D => .enter,
             0x0C => .ctrl_l,
+            0x0F => .ctrl_o,
+            0x12 => .ctrl_r,
             0x14 => .ctrl_t,
             0x15 => .ctrl_u,
             0x17 => .ctrl_w,
@@ -1705,6 +2217,10 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: inference.Options, out: *Io.W
     app.stats.context_max = app.max_context;
     app.stats.max_tokens = app.max_new_tokens;
     app.dirty = true;
+    app.logBi(.ok, "模型已加载：{s}（{s}，{s}，上下文 {d}）", "model loaded: {s} ({s}, {s}, ctx {d})", .{ app.model_name, app.arch_label, app.backend_label, app.max_context });
+    app.pushLog(.info, app.tr("监控面板就绪；按 F2 或点击「对话」开始聊天", "monitor ready; press F2 or click AGENT to chat"));
+    sampleResources(&app);
+    app.next_sample_ns = nowNs(io) + 500_000_000;
 
     // 主事件循环。
     while (!app.quit) {
@@ -1714,6 +2230,11 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: inference.Options, out: *Io.W
         if (app.quit) break;
         if (busy) {
             try app.pollTurn();
+        }
+        const now_loop = nowNs(io);
+        if (now_loop >= app.next_sample_ns) {
+            sampleResources(&app);
+            app.next_sample_ns = now_loop + 500_000_000;
         }
         if (app.state == .loading) {
             app.tick += 1;

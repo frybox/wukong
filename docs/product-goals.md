@@ -62,7 +62,7 @@ wukong（悟空，单一可执行文件）
 | `wukong run <file.gguf> <prompt> [选项]` | 单次文本/多模态生成；支持 `-n`、`-t`、`-k`、`-p`、`-s`、`--backend cpu\|cuda`、`--ctx-size`、`--adapter FILE\|active`、`--tuning-root` 等。 | 已实现 |
 | `wukong chat <file.gguf> <request.json> [选项]` | 按对话模板生成一轮结构化消息（`content`/`reasoning_content`/`tool_calls`），输出 JSON。 | 已实现 |
 | `wukong serve <file.gguf> [--model NAME] [--port N] [选项]` | 启动 HTTP 服务，提供 `/v1/chat/completions`、`/v1/responses`、`/v1/messages`，支持流式 SSE、工具调用与 Qwen3.5 图文输入。 | 已实现 |
-| `wukong tui <file.gguf> [选项]` | 交互式终端对话界面（流式输出、主题切换、会话与性能面板、代码高亮）。 | 已实现 |
+| `wukong tui <file.gguf> [选项]` | 默认显示监控面板（引擎、性能、资源与活动日志；资源含显存、GPU 温度/功耗/利用率、内存与 CPU），按 F2 或点击标签进入对话；默认中文，右上角可切换 EN；支持流式输出、Markdown 渲染、代码高亮、思考/工具折叠与固定显示最近一次用户输入。 | 已实现 |
 | `wukong caps [--json]` | 输出本构建的能力声明（版本、架构、量化、后端、调推能力），供女娲目录与选型核对。 | 已实现（调推能力字段待补全） |
 | `wukong adapter list\|promote\|rollback\|active [--root DIR]` | 管理 adapter 版本目录与活动指针 `active.json`。 | 已实现 |
 | `wukong detect [--json]` | 探测本机硬件指纹（系统、CPU、GPU、内存、磁盘）。 | 已实现（Linux 完整，macOS/Windows 待实机验证） |

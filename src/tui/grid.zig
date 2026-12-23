@@ -27,6 +27,9 @@ pub const Cell = struct {
     style: Style = .{},
     /// 宽字符的第二列：输出时跳过该单元。
     continuation: bool = false,
+    /// 字形簇中基础码点之后的附加字节（组合符、FE0F、ZWJ 序列），输出时紧跟基础码点。
+    tail_len: u8 = 0,
+    tail: [32]u8 = undefined,
 };
 
 pub const BoxGlyphs = struct {
@@ -97,24 +100,38 @@ pub const Grid = struct {
         return true;
     }
 
+    fn putCluster(self: *Grid, x: usize, y: usize, cp: u21, tail: []const u8, cols: u2, style: Style) bool {
+        if (x >= self.w or y >= self.h) return false;
+        if (cols == 2 and x + 1 >= self.w) return false;
+        var cell = Cell{ .cp = cp, .style = style };
+        const n = @min(tail.len, cell.tail.len);
+        if (n > 0) {
+            @memcpy(cell.tail[0..n], tail[0..n]);
+            cell.tail_len = @intCast(n);
+        }
+        self.cells[y * self.w + x] = cell;
+        if (cols == 2) self.cells[y * self.w + x + 1] = .{ .cp = ' ', .style = style, .continuation = true };
+        return true;
+    }
+
     /// 写入单行文本，最多占用 `max_cols` 列；遇到换行停止。返回实际占用的列数。
     pub fn putText(self: *Grid, x: usize, y: usize, max_cols: usize, text: []const u8, style: Style) usize {
         if (y >= self.h or x >= self.w) return 0;
         var cols: usize = 0;
         var i: usize = 0;
         while (i < text.len) {
-            const d = width.decodeNext(text, i);
-            if (d.len == 0) break;
-            if (d.cp == '\n' or d.cp == '\r') break;
-            const w = width.codepointWidth(d.cp);
-            if (w == 0) {
-                i += d.len;
+            const c = width.nextCluster(text, i);
+            if (c.len == 0) break;
+            if (c.cp == '\n' or c.cp == '\r') break;
+            if (c.cols == 0) {
+                i += c.len;
                 continue;
             }
-            if (cols + w > max_cols or cols + w > self.w - x) break;
-            if (!self.putChar(x + cols, y, d.cp, style)) break;
-            cols += w;
-            i += d.len;
+            if (cols + c.cols > max_cols or cols + c.cols > self.w - x) break;
+            const tail = text[i + c.first_len .. i + c.len];
+            if (!self.putCluster(x + cols, y, c.cp, tail, c.cols, style)) break;
+            cols += c.cols;
+            i += c.len;
         }
         return cols;
     }
@@ -188,6 +205,7 @@ pub const Grid = struct {
                 var buf: [4]u8 = undefined;
                 const n = std.unicode.utf8Encode(c.cp, &buf) catch 0;
                 if (n > 0) try out.appendSlice(allocator, buf[0..n]);
+                if (c.tail_len > 0) try out.appendSlice(allocator, c.tail[0..c.tail_len]);
             }
             if (y + 1 < self.h) try out.append(allocator, '\n');
         }
@@ -233,6 +251,7 @@ pub const Grid = struct {
                 var buf: [4]u8 = undefined;
                 const n = std.unicode.utf8Encode(c.cp, &buf) catch 0;
                 if (n > 0) try out.appendSlice(allocator, buf[0..n]);
+                if (c.tail_len > 0) try out.appendSlice(allocator, c.tail[0..c.tail_len]);
             }
             if (y + 1 < self.h) try out.appendSlice(allocator, "\r\n");
         }
@@ -254,6 +273,25 @@ test "grid 写入宽字符并保留第二列占位" {
     const plain = try g.plainAlloc(a);
     defer a.free(plain);
     try std.testing.expect(std.mem.startsWith(u8, plain, "你好ab"));
+}
+
+test "grid 按字形簇写入 emoji 并保留变体选择符" {
+    const a = std.testing.allocator;
+    var g = try Grid.init(a, 8, 2);
+    defer g.deinit();
+    g.clear(.{});
+    const used = g.putText(0, 0, 6, "⚙️|", .{});
+    try std.testing.expectEqual(@as(usize, 3), used);
+    try std.testing.expectEqual(@as(u21, 0x2699), g.cells[0].cp);
+    try std.testing.expectEqual(@as(u8, 3), g.cells[0].tail_len);
+    try std.testing.expect(g.cells[1].continuation);
+    try std.testing.expectEqual(@as(u21, '|'), g.cells[2].cp);
+    const plain = try g.plainAlloc(a);
+    defer a.free(plain);
+    try std.testing.expect(std.mem.startsWith(u8, plain, "⚙️|"));
+    const ansi = try g.ansiAlloc(a, false);
+    defer a.free(ansi);
+    try std.testing.expect(std.mem.indexOf(u8, ansi, "\xe2\x9a\x99\xef\xb8\x8f") != null);
 }
 
 test "grid 画圆角面板并带标题" {

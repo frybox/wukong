@@ -24,8 +24,13 @@ pub const Key = union(enum) {
     ctrl_w,
     ctrl_a,
     ctrl_e,
+    ctrl_o,
+    ctrl_r,
     tab,
     f1,
+    f2,
+    /// 左键单击，坐标为窗口内 0 起的列/行。
+    click: struct { x: usize, y: usize },
     escape,
     paste_begin,
     paste_end,
@@ -109,6 +114,7 @@ pub const KeyParser = struct {
         if (final == 'H') return .home;
         if (final == 'F') return .end;
         if (final == 'P') return .f1;
+        if (final == 'Q') return .f2;
         if (final == '~') {
             const code = leadingInt(params) orelse return null;
             return switch (code) {
@@ -118,6 +124,7 @@ pub const KeyParser = struct {
                 5 => .page_up,
                 6 => .page_down,
                 11 => .f1,
+                12 => .f2,
                 else => null,
             };
         }
@@ -125,16 +132,28 @@ pub const KeyParser = struct {
     }
 
     fn mapSgrMouse(params: []const u8, final: u8) ?Key {
-        if (final != 'M' or params.len < 2 or params[0] != '<') return null;
-        var end: usize = 1;
-        while (end < params.len and params[end] != ';') end += 1;
-        const b = std.fmt.parseInt(usize, params[1..end], 10) catch return null;
-        if ((b & 64) == 0) return null;
-        return switch (b & 3) {
-            0 => .scroll_up,
-            1 => .scroll_down,
-            else => null,
-        };
+        if ((final != 'M' and final != 'm') or params.len < 2 or params[0] != '<') return null;
+        var b_end: usize = 1;
+        while (b_end < params.len and params[b_end] != ';') b_end += 1;
+        const b = std.fmt.parseInt(usize, params[1..b_end], 10) catch return null;
+        if ((b & 64) != 0) {
+            if (final != 'M') return null;
+            return switch (b & 3) {
+                0 => .scroll_up,
+                1 => .scroll_down,
+                else => null,
+            };
+        }
+        if (final != 'M' or (b & 32) != 0 or (b & 3) != 0) return null;
+        // 左键按下：解析 x;y（SGR 为 1 起，转成 0 起）。
+        var x_end = b_end + 1;
+        while (x_end < params.len and params[x_end] != ';') x_end += 1;
+        if (x_end >= params.len) return null;
+        const y_end = std.mem.indexOfScalarPos(u8, params, x_end + 1, ';') orelse params.len;
+        const x = std.fmt.parseInt(usize, params[b_end + 1 .. x_end], 10) catch return null;
+        const y = std.fmt.parseInt(usize, params[x_end + 1 .. y_end], 10) catch return null;
+        if (x == 0 or y == 0) return null;
+        return .{ .click = .{ .x = x - 1, .y = y - 1 } };
     }
 
     pub fn next(self: *KeyParser) ?Key {
@@ -182,10 +201,14 @@ pub const KeyParser = struct {
                         if (rem.len >= 3 and rem[2] == 'M') {
                             if (rem.len < 6) return null;
                             const btn = rem[3] -% 32;
+                            const mx = @as(usize, rem[4]) -% 33;
+                            const my = @as(usize, rem[5]) -% 33;
                             self.consume(6);
                             if ((btn & 64) != 0) {
                                 if ((btn & 3) == 0) return .scroll_up;
                                 if ((btn & 3) == 1) return .scroll_down;
+                            } else if ((btn & 3) == 0 and (btn & 32) == 0) {
+                                return .{ .click = .{ .x = mx, .y = my } };
                             }
                             continue;
                         }
@@ -216,6 +239,7 @@ pub const KeyParser = struct {
                         self.consume(3);
                         switch (final) {
                             'P' => return .f1,
+                            'Q' => return .f2,
                             'H' => return .home,
                             'F' => return .end,
                             'A' => return .up,
@@ -280,6 +304,14 @@ pub const KeyParser = struct {
                 0x05 => {
                     self.consume(1);
                     return .ctrl_e;
+                },
+                0x0f => {
+                    self.consume(1);
+                    return .ctrl_o;
+                },
+                0x12 => {
+                    self.consume(1);
+                    return .ctrl_r;
                 },
                 0x00 => {
                     self.consume(1);
@@ -512,6 +544,21 @@ test "按键解析：滚轮、修饰方向键与带修饰的翻页键" {
     try std.testing.expectEqual(Key.page_up, p.next().?);
     try std.testing.expectEqual(Key.page_down, p.next().?);
     try std.testing.expectEqual(Key.scroll_up, p.next().?);
+    try std.testing.expect(p.next() == null);
+}
+
+test "解析 F2、Ctrl+O/R 与 SGR 左键点击" {
+    const a = std.testing.allocator;
+    var p = KeyParser.init(a);
+    defer p.deinit();
+    try p.push("\x1b[<0;5;7M\x1b[<0;5;7m\x1b[12~\x1bOQ\x0f\x12");
+    const k = p.next().?;
+    try std.testing.expectEqual(@as(usize, 4), k.click.x);
+    try std.testing.expectEqual(@as(usize, 6), k.click.y);
+    try std.testing.expectEqual(Key.f2, p.next().?);
+    try std.testing.expectEqual(Key.f2, p.next().?);
+    try std.testing.expectEqual(Key.ctrl_o, p.next().?);
+    try std.testing.expectEqual(Key.ctrl_r, p.next().?);
     try std.testing.expect(p.next() == null);
 }
 
