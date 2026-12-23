@@ -1513,7 +1513,7 @@ pub const Matrix = struct {
     pub fn load(o: *MatvecContext, g: *const gguf.File, t: *const gguf.Tensor, cols: usize, rows: usize, planes: usize, upload: bool) !Matrix {
         if (t.dims.len != (if (planes == 1) @as(usize, 2) else 3) or t.dims[0] != cols or t.dims[1] != rows or (planes > 1 and t.dims[2] != planes)) return error.InvalidMatrixShape;
         switch (t.ttype) {
-            .f32, .bf16, .f16, .q8_0, .nvfp4, .q4_0, .q5_0, .iq4_nl, .q4_k, .q5_k, .q6_k, .iq2_s, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .iq4_xs, .q2_k, .q3_k, .q2_0 => {},
+            .f32, .bf16, .f16, .q8_0, .nvfp4, .mxfp4, .q4_0, .q5_0, .iq4_nl, .q4_k, .q5_k, .q6_k, .iq2_s, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .iq4_xs, .q2_k, .q3_k, .q2_0 => {},
             else => return error.UnsupportedMatrixType,
         }
         if (cols % gguf.blockElems(t.ttype) != 0) return error.InvalidMatrixShape;

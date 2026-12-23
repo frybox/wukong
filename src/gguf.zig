@@ -14,6 +14,8 @@
 //!   * tensor `offset` is relative to the start of the data section.
 //!   * the identity `data_offset + sum(align_up(bytes)) == file_size` is
 //!     asserted after parsing; it catches almost every header bug at once.
+//!     最后一个张量的尾部 padding 可以缺失（Unsloth 的多分片 GGUF 就这样写），
+//!     此时允许 `data_offset + sum(align_up(bytes)) - last_pad == file_size`。
 
 const std = @import("std");
 const Io = std.Io;
@@ -527,10 +529,17 @@ pub const File = struct {
         try out.print("data_offset {d}\n", .{self.data_offset});
         {
             var sum: u64 = 0;
-            for (self.tensors) |t| sum += std.mem.alignForward(u64, t.nbytes, self.alignment);
+            var last_nbytes: u64 = 0;
+            for (self.tensors, 0..) |t, i| {
+                sum += std.mem.alignForward(u64, t.nbytes, self.alignment);
+                if (i + 1 == self.tensors.len) last_nbytes = t.nbytes;
+            }
+            const tail_pad = std.mem.alignForward(u64, last_nbytes, self.alignment) - last_nbytes;
             try out.print("sum_aligned_bytes {d}\n", .{sum});
+            const ok = self.data_offset + sum == file_size or
+                (sum >= tail_pad and self.data_offset + sum - tail_pad == file_size);
             try out.print("check data_offset+sum == file_size : {s}\n", .{
-                if (self.data_offset + sum == file_size) "OK" else "MISMATCH",
+                if (ok) "OK" else "MISMATCH",
             });
         }
 
@@ -742,13 +751,24 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) (GgufError || std.m
     else
         std.mem.alignForward(u64, tensor_info_end, alignment);
 
+    // 分片文件常省略最后一个张量末尾的 padding（例如 Unsloth 的多分片
+    // DeepSeek-V4.1 GGUF：Q6_K 大表的末尾没有补齐到 32 字节）。校验时同时
+    // 接受“尾部补齐”和“尾部未补齐”两种长度。
+    const last_nbytes: u64 = if (tensors.len > 0) tensors[tensors.len - 1].nbytes else 0;
+    const last_pad = std.mem.alignForward(u64, last_nbytes, alignment) - last_nbytes;
+    const matches = struct {
+        fn check(len: usize, offset: u64, sum: u64, pad: u64) bool {
+            return offset + sum == len or (sum >= pad and offset + sum - pad == len);
+        }
+    }.check;
     var sum_aligned: u64 = 0;
     for (tensors) |t| sum_aligned += std.mem.alignForward(u64, t.nbytes, alignment);
-    if (data_offset + sum_aligned != data.len) {
+    if (!matches(data.len, data_offset, sum_aligned, last_pad)) {
         // 尝试按 Unsloth MXFP8 布局重算类型 43 张量的字节数。
         var alt_sum: u64 = 0;
+        var alt_last_bytes: u64 = 0;
         if (mxfp8_possible) {
-            for (tensors) |t| {
+            for (tensors, 0..) |t, ti| {
                 var bytes = t.nbytes;
                 if (t.ttype == .f8_e4m3) {
                     var n_elems: u64 = 1;
@@ -756,9 +776,12 @@ pub fn parse(allocator: std.mem.Allocator, data: []const u8) (GgufError || std.m
                     bytes = (n_elems / 32) * 33;
                 }
                 alt_sum += std.mem.alignForward(u64, bytes, alignment);
+                if (ti + 1 == tensors.len) alt_last_bytes = bytes;
             }
         }
-        if (!mxfp8_possible or data_offset + alt_sum != data.len) return error.SizeMismatch;
+        const alt_pad = std.mem.alignForward(u64, alt_last_bytes, alignment) - alt_last_bytes;
+        if (!mxfp8_possible or !matches(data.len, data_offset, alt_sum, alt_pad))
+            return error.SizeMismatch;
         for (tensors) |*t| {
             if (t.ttype == .f8_e4m3) {
                 var n_elems: u64 = 1;
@@ -990,6 +1013,30 @@ test "reject a file whose tensors do not tile the data section" {
     while (b.buf.items.len % 32 != 0) try b.buf.append(a, 0);
     for (0..4) |_| try b.buf.append(a, 0); // ...but the file only holds 4
     try std.testing.expectError(error.SizeMismatch, parse(a, b.buf.items));
+}
+
+test "accept a final tensor whose trailing padding is omitted" {
+    const a = std.testing.allocator;
+    var b = Builder{};
+    defer b.buf.deinit(a);
+    try b.buf.appendSlice(a, "GGUF");
+    try b.u32le(3);
+    try b.u64le(1);
+    try b.u64le(0);
+    // Q6_K [256, 2] = 420 bytes; the writer stops right after the tensor.
+    try b.tensor("per_layer_token_embd.weight", &.{ 256, 2 }, 14, 0);
+    while (b.buf.items.len % 32 != 0) try b.buf.append(a, 0);
+    const data_off = b.buf.items.len;
+    for (0..420) |_| try b.buf.append(a, 0);
+    var g = try parse(a, b.buf.items);
+    defer g.deinit();
+    try std.testing.expectEqual(@as(u64, data_off), g.data_offset);
+    try std.testing.expectEqual(@as(u64, 420), g.tensors[0].nbytes);
+    // 补足到 32 字节对齐（多 28 字节）的尾部也必须仍然接受。
+    for (0..28) |_| try b.buf.append(a, 0);
+    var padded = try parse(a, b.buf.items);
+    defer padded.deinit();
+    try std.testing.expectEqual(@as(u64, 420), padded.tensors[0].nbytes);
 }
 
 test "reject invalid alignment" {
