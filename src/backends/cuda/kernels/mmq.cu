@@ -938,9 +938,8 @@ __host__ __device__ static constexpr int wk_k_direct_stage_tokens(int token_tile
     return token_tile < 64 ? token_tile : 64;
 }
 
-__host__ __device__ static constexpr int wk_k_direct_shmem(int warps, int stage_tokens,
-                                                           int block_bytes) {
-    return warps * 16 * block_bytes + stage_tokens * 272 + warps * 16 * 16 +
+__host__ __device__ static constexpr int wk_k_direct_shmem(int warps, int stage_tokens) {
+    return stage_tokens * 272 + warps * 16 * 16 +
            stage_tokens * 16 * 2 + stage_tokens * 4 + warps * 16 * 4 + warps * 16 * 4;
 }
 
@@ -964,8 +963,7 @@ wk_k_mmq_mma_k256_direct(const unsigned char *__restrict__ w,
 
     constexpr int SB_STRIDE = 256 + 16;
     extern __shared__ __align__(16) int8_t smem_dyn[];
-    int8_t *sW = smem_dyn;
-    int8_t *sB = sW + warps * 16 * block_bytes;
+    int8_t *sB = smem_dyn;
     signed char *sScv = reinterpret_cast<signed char *>(sB + stage_tokens * SB_STRIDE);
     short *sBsum = reinterpret_cast<short *>(sScv + warps * 16 * 16);
     float *sDy = reinterpret_cast<float *>(sBsum + stage_tokens * 16);
@@ -986,31 +984,16 @@ wk_k_mmq_mma_k256_direct(const unsigned char *__restrict__ w,
     const int safe_lo = (rlo_global < rows) ? rlo_global : 0;
     const int safe_hi = (rhi_global < rows) ? rhi_global : 0;
 
-#define WK_K_COPY_PACKED(BB) do { \
-    const int _chunks = block_bytes / 16; \
-    const int _total = warps * 16 * _chunks; \
-    for (int _idx = (int)threadIdx.x; _idx < _total; _idx += (int)blockDim.x) { \
-        const int _rr = _idx / _chunks, _cc = _idx - _rr * _chunks; \
-        const int _gr = block_r0 + _rr; \
-        if (_gr < rows) { \
-            const unsigned char *src = w + (size_t)_gr * row_stride + (size_t)(BB) * block_bytes + _cc * 16; \
-            int8_t *dst = sW + _rr * block_bytes + _cc * 16; \
-            __pipeline_memcpy_async(dst, src, 16); \
-        } \
-    } \
-    __pipeline_commit(); \
-} while (0)
-
-    if (nblk > 0) WK_K_COPY_PACKED(0);
     for (int b = 0; b < nblk; ++b) {
-        __pipeline_wait_prior(0);
-        __syncthreads();
+        // 上一超块的计算可能仍在读共享的 sB/sScv，先同步再覆盖。
+        if (b > 0) __syncthreads();
         // 分布式装入本 block 的每行 scale/min（每行8组，共 row*8 个任务）。
         for (int idx = (int)threadIdx.x; idx < warps * 16 * 8; idx += (int)blockDim.x) {
             const int row = idx >> 3, g = idx & 7;
             const int gr = block_r0 + row;
             if (gr < rows) {
-                const unsigned char *wb = (const unsigned char *)(sW + row * block_bytes);
+                const unsigned char *wb =
+                    w + (size_t)gr * row_stride + (size_t)b * block_bytes;
                 unsigned char sc, mn;
                 wk_get_scale_min_k4(g, wb + 4, &sc, &mn);
                 sScv[row * 16 + 2 * g] = (signed char)sc;
@@ -1027,10 +1010,10 @@ wk_k_mmq_mma_k256_direct(const unsigned char *__restrict__ w,
         }
         wk_k_mmq_stage_b<ttype, stage_tokens>(xq, nblk, b, tile_begin, tokens, sB, sDy, sBsum);
 
-        const int local_lo = (rlo_global < rows) ? (warp * 16 + row_lo) : 0;
-        const int local_hi = (rhi_global < rows) ? (warp * 16 + row_hi) : 0;
-        const unsigned char *wblo = (const unsigned char *)(sW + local_lo * block_bytes);
-        const unsigned char *wbhi = (const unsigned char *)(sW + local_hi * block_bytes);
+        const unsigned char *wblo =
+            w + (size_t)safe_lo * row_stride + (size_t)b * block_bytes;
+        const unsigned char *wbhi =
+            w + (size_t)safe_hi * row_stride + (size_t)b * block_bytes;
         constexpr int qoff = (ttype == WK_TT_Q5_K) ? 48 : 16;
         wk_tile<16, 8, int> Af8[8];
 #pragma unroll
@@ -1039,15 +1022,19 @@ wk_k_mmq_mma_k256_direct(const unsigned char *__restrict__ w,
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
                 const int ww = q + 4 * k;
-                const unsigned rlo_bits = wk_ld_u32(wblo + qoff + pair * 32 + ww * 4);
-                const unsigned rhi_bits = wk_ld_u32(wbhi + qoff + pair * 32 + ww * 4);
+                // Q4_K/Q5_K 块长与行跨距都是 16 字节的倍数，4 字节字段可
+                // 直接按 u32 读取，省掉泛用 wk_ld_u32 的两条 u16 加载。
+                const unsigned rlo_bits =
+                    *(const unsigned *)(wblo + qoff + pair * 32 + ww * 4);
+                const unsigned rhi_bits =
+                    *(const unsigned *)(wbhi + qoff + pair * 32 + ww * 4);
                 unsigned lo0 = rlo_bits & 0x0f0f0f0fu;
                 unsigned lo1 = (rlo_bits >> 4) & 0x0f0f0f0fu;
                 unsigned hi0 = rhi_bits & 0x0f0f0f0fu;
                 unsigned hi1 = (rhi_bits >> 4) & 0x0f0f0f0fu;
                 if constexpr (ttype == WK_TT_Q5_K) {
-                    const unsigned qhlo = wk_ld_u32(wblo + 16 + ww * 4);
-                    const unsigned qhhi = wk_ld_u32(wbhi + 16 + ww * 4);
+                    const unsigned qhlo = *(const unsigned *)(wblo + 16 + ww * 4);
+                    const unsigned qhhi = *(const unsigned *)(wbhi + 16 + ww * 4);
                     lo0 |= ((qhlo >> g0) & 0x01010101u) << 4;
                     lo1 |= ((qhlo >> g1) & 0x01010101u) << 4;
                     hi0 |= ((qhhi >> g0) & 0x01010101u) << 4;
@@ -1067,9 +1054,6 @@ wk_k_mmq_mma_k256_direct(const unsigned char *__restrict__ w,
             }
         }
         __syncthreads();
-        // 所有线程已完成对 sW 的解码，提前发起下一超块的 packed 权重搬运，
-        // 让它和后续 token tile 的计算重叠。
-        if (b + 1 < nblk) WK_K_COPY_PACKED(b + 1);
 
         int sc_lo[8], sc_hi[8];
 #pragma unroll
@@ -1090,65 +1074,78 @@ wk_k_mmq_mma_k256_direct(const unsigned char *__restrict__ w,
         const unsigned amin3 = wk_h2_from_i(m3, m3);
 
 #pragma unroll
+#pragma unroll
         for (int chunk = 0; chunk < token_tile / stage_tokens; ++chunk) {
             const int chunk_base = tile_begin + chunk * stage_tokens;
             if (chunk_base >= tokens) break;
             if (chunk > 0) {
+                // 上一个 chunk 仍在读 sB，先同步再重装本轮激活。
+                __syncthreads();
                 wk_k_mmq_stage_b<ttype, stage_tokens>(xq, nblk, b, chunk_base, tokens, sB, sDy, sBsum);
                 __syncthreads();
             }
+#define WK_K_PANEL_EPILOGUE(PANEL, ISUM, ACC) do { \
+                const int _tok0 = (PANEL) * 8 + np0; \
+                const int _tok1 = _tok0 + 1; \
+                const float _dy0 = sDy[_tok0], _dy1 = sDy[_tok1]; \
+                float _sms[4] = {0.0f, 0.0f, 0.0f, 0.0f}; \
+                const int _bt = lane & 3; \
+                const int _btok = (PANEL) * 8 + (lane >> 2); \
+                const short *_bs = sBsum + _btok * 16; \
+                const unsigned _bb0 = wk_h2_from_i((int)_bs[2 * _bt], (int)_bs[2 * _bt + 1]); \
+                const unsigned _bb1 = wk_h2_from_i((int)_bs[8 + 2 * _bt], (int)_bs[8 + 2 * _bt + 1]); \
+                wk_mma_f16_min(_sms[0], _sms[1], _sms[2], _sms[3], amin0, amin1, amin2, amin3, _bb0, _bb1); \
+                const int _tkn0 = chunk_base + (PANEL) * 8 + np0, _tkn1 = _tkn0 + 1; \
+                const bool _ok0 = _tkn0 < tokens, _ok1 = _tkn1 < tokens; \
+                const bool _ok_lo = r0 + row_lo < rows, _ok_hi = r0 + row_hi < rows; \
+                if (_ok0 && _ok_lo) { \
+                    const float d = __fmul_rn(_dy0, wd_lo), dmin = __fmul_rn(_dy0, wdmin_lo); \
+                    ACC[0] = __fadd_rn(ACC[0], __fmul_rn(d, (float)ISUM[0])); \
+                    ACC[0] = __fadd_rn(ACC[0], __fmul_rn(-dmin, _sms[0])); \
+                } \
+                if (_ok1 && _ok_lo) { \
+                    const float d = __fmul_rn(_dy1, wd_lo), dmin = __fmul_rn(_dy1, wdmin_lo); \
+                    ACC[1] = __fadd_rn(ACC[1], __fmul_rn(d, (float)ISUM[1])); \
+                    ACC[1] = __fadd_rn(ACC[1], __fmul_rn(-dmin, _sms[1])); \
+                } \
+                if (_ok0 && _ok_hi) { \
+                    const float d = __fmul_rn(_dy0, wd_hi), dmin = __fmul_rn(_dy0, wdmin_hi); \
+                    ACC[2] = __fadd_rn(ACC[2], __fmul_rn(d, (float)ISUM[2])); \
+                    ACC[2] = __fadd_rn(ACC[2], __fmul_rn(-dmin, _sms[2])); \
+                } \
+                if (_ok1 && _ok_hi) { \
+                    const float d = __fmul_rn(_dy1, wd_hi), dmin = __fmul_rn(_dy1, wdmin_hi); \
+                    ACC[3] = __fadd_rn(ACC[3], __fmul_rn(d, (float)ISUM[3])); \
+                    ACC[3] = __fadd_rn(ACC[3], __fmul_rn(-dmin, _sms[3])); \
+                } \
+} while (0)
 #pragma unroll
-            for (int panel = 0; panel < stage_tokens / 8; ++panel) {
-                const int t0 = chunk_base + 8 * panel;
-                if (t0 >= tokens) break;
-                float *acc = sums[chunk * (stage_tokens / 8) + panel];
-                int isum[4] = {0, 0, 0, 0};
+            for (int panel = 0; panel < stage_tokens / 8; panel += 2) {
+                if (chunk_base + panel * 8 >= tokens) break;
+                int isum0[4] = {0, 0, 0, 0};
+                int isum1[4] = {0, 0, 0, 0};
 #pragma unroll
                 for (int g = 0; g < 8; ++g) {
-                    wk_tile<16, 8, int> D;
-                    wk_tile<8, 8, int> Bf;
-                    wk_mma::load_ldmatrix(Bf, (const int *)(sB + panel * 8 * SB_STRIDE + g * 32), SB_STRIDE / 4);
-                    wk_mma::mma(D, Af8[g], Bf);
-                    isum[0] += sc_lo[g] * D.x[0];
-                    isum[1] += sc_lo[g] * D.x[1];
-                    isum[2] += sc_hi[g] * D.x[2];
-                    isum[3] += sc_hi[g] * D.x[3];
+                    wk_tile<8, 8, int> Bf0, Bf1;
+                    wk_load_ldmatrix_pair(Bf0, Bf1,
+                        (const int *)(sB + panel * 8 * SB_STRIDE + g * 32), SB_STRIDE / 4);
+                    wk_tile<16, 8, int> D0, D1;
+                    wk_mma::mma(D0, Af8[g], Bf0);
+                    wk_mma::mma(D1, Af8[g], Bf1);
+                    isum0[0] += sc_lo[g] * D0.x[0];
+                    isum0[1] += sc_lo[g] * D0.x[1];
+                    isum0[2] += sc_hi[g] * D0.x[2];
+                    isum0[3] += sc_hi[g] * D0.x[3];
+                    isum1[0] += sc_lo[g] * D1.x[0];
+                    isum1[1] += sc_lo[g] * D1.x[1];
+                    isum1[2] += sc_hi[g] * D1.x[2];
+                    isum1[3] += sc_hi[g] * D1.x[3];
                 }
-                const int tok0 = panel * 8 + np0;
-                const int tok1 = tok0 + 1;
-                const float dy0 = sDy[tok0], dy1 = sDy[tok1];
-                float sms[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                const int bt = lane & 3;
-                const int btok = panel * 8 + (lane >> 2);
-                const short *bs = sBsum + btok * 16;
-                const unsigned bb0 = wk_h2_from_i((int)bs[2 * bt], (int)bs[2 * bt + 1]);
-                const unsigned bb1 = wk_h2_from_i((int)bs[8 + 2 * bt], (int)bs[8 + 2 * bt + 1]);
-                wk_mma_f16_min(sms[0], sms[1], sms[2], sms[3], amin0, amin1, amin2, amin3, bb0, bb1);
-                const int tkn0 = t0 + np0, tkn1 = tkn0 + 1;
-                const bool ok0 = tkn0 < tokens, ok1 = tkn1 < tokens;
-                const bool ok_lo = r0 + row_lo < rows, ok_hi = r0 + row_hi < rows;
-                if (ok0 && ok_lo) {
-                    const float d = __fmul_rn(dy0, wd_lo), dmin = __fmul_rn(dy0, wdmin_lo);
-                    acc[0] = __fadd_rn(acc[0], __fmul_rn(d, (float)isum[0]));
-                    acc[0] = __fadd_rn(acc[0], __fmul_rn(-dmin, sms[0]));
-                }
-                if (ok1 && ok_lo) {
-                    const float d = __fmul_rn(dy1, wd_lo), dmin = __fmul_rn(dy1, wdmin_lo);
-                    acc[1] = __fadd_rn(acc[1], __fmul_rn(d, (float)isum[1]));
-                    acc[1] = __fadd_rn(acc[1], __fmul_rn(-dmin, sms[1]));
-                }
-                if (ok0 && ok_hi) {
-                    const float d = __fmul_rn(dy0, wd_hi), dmin = __fmul_rn(dy0, wdmin_hi);
-                    acc[2] = __fadd_rn(acc[2], __fmul_rn(d, (float)isum[2]));
-                    acc[2] = __fadd_rn(acc[2], __fmul_rn(-dmin, sms[2]));
-                }
-                if (ok1 && ok_hi) {
-                    const float d = __fmul_rn(dy1, wd_hi), dmin = __fmul_rn(dy1, wdmin_hi);
-                    acc[3] = __fadd_rn(acc[3], __fmul_rn(d, (float)isum[3]));
-                    acc[3] = __fadd_rn(acc[3], __fmul_rn(-dmin, sms[3]));
-                }
+                const int pidx = chunk * (stage_tokens / 8) + panel;
+                WK_K_PANEL_EPILOGUE(panel, isum0, sums[pidx]);
+                WK_K_PANEL_EPILOGUE(panel + 1, isum1, sums[pidx + 1]);
             }
-            __syncthreads();
+#undef WK_K_PANEL_EPILOGUE
         }
     }
 
@@ -1165,7 +1162,6 @@ wk_k_mmq_mma_k256_direct(const unsigned char *__restrict__ w,
         }
     }
 }
-#undef WK_K_COPY_PACKED
 
 static cudaError_t mmq_mma_launch(const unsigned char *d_w, const unsigned char *d_xq,
                                   float *d_out, int rows, int cols, int tokens, int ttype,
@@ -1200,8 +1196,7 @@ static cudaError_t wk_k_direct_launch_one(const unsigned char *d_w, const unsign
                                           float *d_out, int rows, int cols, int tokens,
                                           cudaStream_t stream) {
     constexpr int stage = wk_k_direct_stage_tokens(tile);
-    constexpr int block_bytes = (ttype == WK_TT_Q5_K) ? WK_BYTES_Q5_K : WK_BYTES_Q4_K;
-    constexpr int shmem = wk_k_direct_shmem(warps, stage, block_bytes);
+    constexpr int shmem = wk_k_direct_shmem(warps, stage);
     static bool attr_done = false;
     if (!attr_done) {
         attr_done = true;
@@ -1333,11 +1328,14 @@ static cudaError_t mmq_mma_k_launch(const unsigned char *d_w, const unsigned cha
 // Byte-identical to the dp4a path's __vsub4(iq3xxs_grid[..] ^ s, s).
 __device__ __forceinline__ void wk_iq3xxs_group32(const unsigned char *q3,
                                                    unsigned int aux7, int out[8], const uint32_t *grid) {
+    // q3 的块起点与 +2 偏移都至少 2 字节对齐，成对字节用一条 ld.u16 取回，
+    // 把每个超块的 8 次 u8 全局加载压到 4 次。
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
         const unsigned int sgn = wk_iq_signs8((aux7 >> (7 * l)) & 127u);
-        const int g1 = (int)grid[q3[2 * l + 0]];
-        const int g2 = (int)grid[q3[2 * l + 1]];
+        const unsigned int pair = wk_ld_u16(q3 + 2 * l);
+        const int g1 = (int)grid[pair & 0xFFu];
+        const int g2 = (int)grid[pair >> 8];
         const int s0 = __vcmpne4(sgn & 0x08040201u, 0u);
         const int s1 = __vcmpne4(sgn & 0x80402010u, 0u);
         out[2 * l + 0] = __vsub4(g1 ^ s0, s0);
@@ -1608,11 +1606,18 @@ __device__ void WKIq3S::group(const unsigned char *wb, int g, int p[8], int ls[2
     const unsigned char *qs = wb + 2 + 8 * g;
     const unsigned int qh = wb[66 + g];
     const unsigned char *signs = wb + 74 + 4 * g;
+    // 每个字段至少 2 字节对齐：qs 8 字节用 4 条 u16、signs 4 字节用 2 条
+    // u16 取回，替代 12 条 LDG.E.U8。
+    const unsigned int qp0 = wk_ld_u16(qs + 0), qp1 = wk_ld_u16(qs + 2);
+    const unsigned int qp2 = wk_ld_u16(qs + 4), qp3 = wk_ld_u16(qs + 6);
+    const unsigned int sp0 = wk_ld_u16(signs + 0), sp1 = wk_ld_u16(signs + 2);
+    const unsigned int qp[4] = {qp0, qp1, qp2, qp3};
+    const unsigned int sp[4] = {sp0 & 0xFFu, sp0 >> 8, sp1 & 0xFFu, sp1 >> 8};
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        const unsigned int i1 = (unsigned int)qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 256u);
-        const unsigned int i2 = (unsigned int)qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 256u);
-        const unsigned int sgn = (unsigned int)signs[l] * 0x01010101u;
+        const unsigned int i1 = (qp[l] & 0xFFu) | ((qh << (8 - 2 * l)) & 256u);
+        const unsigned int i2 = (qp[l] >> 8) | ((qh << (7 - 2 * l)) & 256u);
+        const unsigned int sgn = sp[l] * 0x01010101u;
         const int s0 = __vcmpne4(sgn & 0x08040201u, 0u);
         const int s1 = __vcmpne4(sgn & 0x80402010u, 0u);
         p[2 * l + 0] = __vsub4((int)grid[i1] ^ s0, s0);
@@ -1635,12 +1640,16 @@ __device__ void WKIq2S::group(const unsigned char *wb, int g, int p[8], int ls[2
     const unsigned char *qs = wb + 2 + 4 * g;
     const unsigned int qh = wb[66 + g];
     const unsigned char *signs = wb + 34 + 4 * g;
+    const unsigned int qp0 = wk_ld_u16(qs + 0), qp1 = wk_ld_u16(qs + 2);
+    const unsigned int sp0 = wk_ld_u16(signs + 0), sp1 = wk_ld_u16(signs + 2);
+    const unsigned int qp[4] = {qp0 & 0xFFu, qp0 >> 8, qp1 & 0xFFu, qp1 >> 8};
+    const unsigned int sp[4] = {sp0 & 0xFFu, sp0 >> 8, sp1 & 0xFFu, sp1 >> 8};
     for (int l = 0; l < 4; ++l) {
-        const unsigned int idx = (unsigned int)qs[l] | ((qh << (8 - 2 * l)) & 0x300u);
+        const unsigned int idx = qp[l] | ((qh << (8 - 2 * l)) & 0x300u);
         const unsigned long long gv = iq2s_grid[idx];
         const int g1 = (int)(gv & 0xFFFFFFFFull);
         const int g2 = (int)(gv >> 32);
-        const unsigned int sgn = (unsigned int)signs[l] * 0x01010101u;
+        const unsigned int sgn = sp[l] * 0x01010101u;
         const int s0 = __vcmpne4(sgn & 0x08040201u, 0u);
         const int s1 = __vcmpne4(sgn & 0x80402010u, 0u);
         p[2 * l + 0] = __vsub4(g1 ^ s0, s0);
