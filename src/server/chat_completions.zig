@@ -153,7 +153,7 @@ pub const Input = struct {
         for (stops.items) |item| if (item.len == 0) return error.InvalidStopSequences;
         try obj.object.put(a, "add_generation_prompt", .{ .bool = true });
         try obj.object.put(a, "enable_thinking", .{ .bool = false });
-        return .{ .images = images.items, .stops = stops.items, .context = obj, .stream = stream, .include_usage = try flag(get(options, "include_usage")), .limit = if (new != .null) try positive(new) else if (old != .null) try positive(old) else wk.engines.common.default_context_limit, .temperature = try number(get(obj, "temperature"), 1, 2), .top_p = try number(get(obj, "top_p"), 1, 1), .seed = if (seed == .integer) @bitCast(seed.integer) else 0 };
+        return .{ .images = images.items, .stops = stops.items, .context = obj, .stream = stream, .include_usage = try flag(get(options, "include_usage")), .limit = if (new != .null) try positive(new) else if (old != .null) try positive(old) else 0, .temperature = try number(get(obj, "temperature"), 1, 2), .top_p = try number(get(obj, "top_p"), 1, 1), .seed = if (seed == .integer) @bitCast(seed.integer) else 0 };
     }
 };
 

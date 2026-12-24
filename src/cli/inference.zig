@@ -36,7 +36,7 @@ pub const Options = struct {
     mode: enum { run, chat, serve },
     path: []const u8,
     text: []const u8,
-    n_predict: usize = wk.engines.common.default_context_limit,
+    n_predict: usize = 0,
     load: wk.engine.Options = .{},
     speculate: bool = true,
     timings: bool = false,
@@ -91,7 +91,7 @@ pub fn projectorVramReserve(io: Io, projector_path: []const u8) usize {
 
 /// 从环境变量读取 Muse 并发槽位预算（默认 1）。
 pub fn applySlotBudget(load: *wk.engine.Options) void {
-    const raw = wk.process_env.get("WUKONG_MUSE_SLOTS") orelse return;
+    const raw = wk.process_env.get("WUKONG_SLOTS") orelse return;
     const n = std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return;
     if (n > 0) load.context_slots = n;
 }
@@ -278,7 +278,8 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
     }
     try out.flush();
     var stream = StreamCtx{ .out = out, .tok = &tok, .arena = arena };
-    const res = engine.generate(arena, prompt, opts.n_predict, StreamCtx.onToken, &stream, out) catch |err| {
+    const n_predict = if (opts.n_predict == 0) engine.maxContext() else opts.n_predict;
+    const res = engine.generate(arena, prompt, n_predict, StreamCtx.onToken, &stream, out) catch |err| {
         if (wk.process_env.get("WUKONG_DEBUG_ERR") != null) try err_out.print("generate error: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -418,8 +419,15 @@ fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *wk.toke
     var nonce: [16]u8 = undefined;
     io.random(&nonce);
     const prefix = try std.fmt.allocPrint(arena, "call_{x}", .{&nonce});
-    var stream = ChatStream{ .parser = wk.chat_output.Parser.init(arena, if (@TypeOf(e.*) == wk.engines.inkling2_loop.Engine) .inkling else .qwen35, tools, prefix, if (@TypeOf(e.*) == wk.engines.qwen4exp.Engine or @TypeOf(e.*) == wk.engines.deepseek41.Engine) tok.endsInThinking(prompt) else thinking == .bool and thinking.bool), .tokenizer = tok };
-    const result = try e.generate(arena, prompt, n_predict, ChatStream.consume, &stream);
+    const family: wk.chat_output.Family = if (@TypeOf(e.*) == wk.engines.inkling2_loop.Engine)
+        .inkling
+    else if (@TypeOf(e.*) == wk.engines.muse_glimmer.Engine)
+        .muse
+    else
+        .qwen35;
+    var stream = ChatStream{ .parser = wk.chat_output.Parser.init(arena, family, tools, prefix, if (@TypeOf(e.*) == wk.engines.qwen4exp.Engine or @TypeOf(e.*) == wk.engines.deepseek41.Engine) tok.endsInThinking(prompt) else thinking == .bool and thinking.bool), .tokenizer = tok };
+    const limit = if (n_predict == 0) @as(usize, @intCast(e.limit)) else n_predict;
+    const result = try e.generate(arena, prompt, limit, ChatStream.consume, &stream);
     if (timings) {
         try printTimings(err_out, prompt.len, result);
         try err_out.flush();

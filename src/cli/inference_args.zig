@@ -35,7 +35,7 @@ pub fn run(
         try err_out.print(
             "usage: {s} run <file.gguf> <prompt> [-n N] [-t TEMPERATURE] [-k K] [-p P] [-s SEED]\n" ++
                 "       {s} tui <file.gguf> [same sampling/backend options; interactive chat]\n" ++
-                "  -n  predict N new tokens (default: until the context fills)\n" ++
+                "  -n  predict N new tokens (default 0: until the context fills)\n" ++
                 "  -t  temperature; 0 (default) = greedy argmax\n" ++
                 "  -k  top-k cutoff (0 = off, default)\n" ++
                 "  -p  top-p / nucleus cutoff in (0,1); <=0 or >=1 = off (default)\n" ++

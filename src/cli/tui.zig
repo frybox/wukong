@@ -477,7 +477,8 @@ fn turnThread(job: *TurnJob) void {
         job.shared.phase = .prefill;
         job.shared.unlock();
     }
-    const res_opt = app.engine_ptr.generateWithHalt(a, job.prompt, job.n_predict, onTokenCb, &tr, &job.shared.halt);
+    const n_predict = if (job.n_predict == 0) app.engine_ptr.maxContext() else job.n_predict;
+    const res_opt = app.engine_ptr.generateWithHalt(a, job.prompt, n_predict, onTokenCb, &tr, &job.shared.halt);
     if (res_opt) |res| {
         job.result = res;
     } else |err| {
@@ -667,7 +668,8 @@ const App = struct {
     layers: ?u64 = null,
     hidden: ?u64 = null,
     max_context: usize = 4096,
-    max_new_tokens: usize = 4096,
+    /// 0 表示不设生成上限，直到上下文写满或模型停止。
+    max_new_tokens: usize = 0,
 
     messages: std.ArrayList(Msg) = .empty,
     entries: std.ArrayList(render.Entry) = .empty,
@@ -1332,17 +1334,18 @@ const App = struct {
         }
         if (std.mem.eql(u8, cmd, "/n")) {
             const v = std.fmt.parseInt(usize, rest, 10) catch {
-                self.setStatus(true, self.tr("用法：/n N", "usage: /n N"));
+                self.setStatus(true, self.tr("用法：/n N（0 表示不限制）", "usage: /n N (0 = no cap)"));
                 return true;
             };
-            if (v == 0) {
-                self.setStatus(true, self.tr("/n 必须 >= 1", "/n must be >= 1"));
-                return true;
-            }
             self.max_new_tokens = v;
             self.stats.max_tokens = v;
-            self.statusBi(false, "最大新 token 数 = {d}", "max new tokens = {d}", .{v});
-            self.logBi(.info, "最大新 token 数 = {d}", "max new tokens = {d}", .{v});
+            if (v == 0) {
+                self.statusBi(false, "最大新 token 数 = 自动", "max new tokens = auto", .{});
+                self.logBi(.info, "最大新 token 数 = 自动", "max new tokens = auto", .{});
+            } else {
+                self.statusBi(false, "最大新 token 数 = {d}", "max new tokens = {d}", .{v});
+                self.logBi(.info, "最大新 token 数 = {d}", "max new tokens = {d}", .{v});
+            }
             return true;
         }
         if (std.mem.eql(u8, cmd, "/stats")) {
@@ -1388,7 +1391,7 @@ const App = struct {
             .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
             .prompt = &.{},
             .n_predict = self.max_new_tokens,
-            .family = if (self.arch == .inkling2_loop) .inkling else .qwen35,
+            .family = if (self.arch == .inkling2_loop) .inkling else if (self.arch == .muse_glimmer) .muse else .qwen35,
             .thinking_open = false,
             .shared = &self.shared,
         };
@@ -1446,7 +1449,11 @@ const App = struct {
         self.show_help = false;
         self.live_reasoning_open = false;
         self.live_tools_open = false;
-        self.logBi(.info, "第 {d} 轮：提示词 {d} tokens，最大 {d}", "turn {d}: prompt {d} tokens, max {d}", .{ self.stats.turns + 1, prompt.ids.len, self.max_new_tokens });
+        if (self.max_new_tokens == 0) {
+            self.logBi(.info, "第 {d} 轮：提示词 {d} tokens，最大 自动", "turn {d}: prompt {d} tokens, max auto", .{ self.stats.turns + 1, prompt.ids.len });
+        } else {
+            self.logBi(.info, "第 {d} 轮：提示词 {d} tokens，最大 {d}", "turn {d}: prompt {d} tokens, max {d}", .{ self.stats.turns + 1, prompt.ids.len, self.max_new_tokens });
+        }
 
         job.prompt = prompt.ids;
         job.thinking_open = prompt.thinking_open;
@@ -1751,11 +1758,13 @@ fn drawFrame(app: *App) !void {
     const scene = try app.buildScene(fa);
     try render.render(fa, &g, scene);
     const ansi = try g.ansiAlloc(fa, app.color);
+    // 整帧重绘前先隐藏光标，避免写入过程中终端把可见光标扫过屏幕造成乱跳。
     if (app.last_w != sz.w or app.last_h != sz.h) {
-        try writeOut(app.io, "\x1b[2J");
+        try writeOut(app.io, "\x1b[?25l\x1b[2J");
         app.last_w = sz.w;
         app.last_h = sz.h;
     }
+    try writeOut(app.io, "\x1b[?25l");
     try writeOut(app.io, ansi);
     // 把终端硬件光标移到输入框插入点并显示：输入法（IME）会把候选栏/预编辑
     // 放在硬件光标附近；纯 loading 画面没有输入位置时隐藏光标。

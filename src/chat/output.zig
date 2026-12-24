@@ -7,7 +7,7 @@ const Buffer = std.ArrayList(u8);
 const eq = std.mem.eql;
 const whitespace = " \n\t\r";
 
-pub const Family = enum { qwen35, inkling };
+pub const Family = enum { qwen35, inkling, muse };
 pub const Call = struct {
     id: Bytes,
     type: Bytes = "function",
@@ -35,7 +35,7 @@ pub const Parser = struct {
     calls: std.ArrayList(Call) = .empty,
 
     pub fn init(arena: Allocator, family: Family, tools: Value, prefix: Bytes, thinking_open: bool) Parser {
-        return .{ .arena = arena, .family = family, .tools = tools, .id_prefix = prefix, .state = if (family == .inkling) .between else if (thinking_open) .thinking else .text };
+        return .{ .arena = arena, .family = family, .tools = tools, .id_prefix = prefix, .state = if (family == .inkling or family == .muse) .between else if (thinking_open) .thinking else .text };
     }
 
     pub fn feedToken(self: *Parser, tokenizer: *const @import("../tokenizer/tokenizer.zig").Tokenizer, token: u32) !void {
@@ -100,7 +100,42 @@ pub const Parser = struct {
                 }
                 return error.UnexpectedControlToken;
             },
+            .muse => {
+                // 生成从 `<|start|>assistant` 之后开始：` to=self<|message|>...
+                // <|eom|><|start|>assistant to=user<|message|>...<|eot|>`。
+                // 头部文本暂存在 payload，收到 `<|message|>` 时按收件人分流。
+                if (eq(u8, bytes, "<|message|>")) {
+                    self.state = if (museRecipient(self.payload.items) == .self) .thinking else .text;
+                    self.payload.clearRetainingCapacity();
+                    return;
+                }
+                if (eq(u8, bytes, "<|eom|>")) {
+                    self.payload.clearRetainingCapacity();
+                    self.state = .between;
+                    return;
+                }
+                if (eq(u8, bytes, "<|eot|>")) {
+                    self.state = .done;
+                    return;
+                }
+                if (eq(u8, bytes, "<|start|>")) {
+                    self.payload.clearRetainingCapacity();
+                    self.state = .between;
+                    return;
+                }
+                return error.UnexpectedControlToken;
+            },
         };
+        if (self.family == .muse) {
+            switch (self.state) {
+                .text => try self.content.appendSlice(self.arena, bytes),
+                .thinking => try self.reasoning.appendSlice(self.arena, bytes),
+                .between => try self.payload.appendSlice(self.arena, bytes),
+                .done => {},
+                else => return error.UnexpectedControlToken,
+            }
+            return;
+        }
         switch (self.state) {
             .text => try self.content.appendSlice(self.arena, bytes),
             .thinking => try self.reasoning.appendSlice(self.arena, bytes),
@@ -192,6 +227,19 @@ pub const Parser = struct {
         return .{ .content = try validText(self.content.items, length_limit), .reasoning_content = try validText(self.reasoning.items, length_limit), .tool_calls = self.calls.items };
     }
 };
+
+const MuseRecipient = enum { self, other };
+
+fn museRecipient(header: Bytes) MuseRecipient {
+    var it = std.mem.tokenizeAny(u8, header, whitespace);
+    while (it.next()) |part| {
+        if (std.mem.startsWith(u8, part, "to=")) {
+            const name = part["to=".len..];
+            return if (eq(u8, name, "self")) .self else .other;
+        }
+    }
+    return .other;
+}
 fn validText(s: Bytes, limited: bool) !Bytes {
     if (std.unicode.utf8ValidateSlice(s)) return s;
     if (limited) {
@@ -265,6 +313,28 @@ test "从两份真实模板回读并行调用，保留嵌套参数和思考" {
         try std.testing.expectEqualStrings("杭州", field(m.tool_calls[1].function.arguments, "city").string);
         try std.testing.expect(!eq(u8, m.tool_calls[0].id, m.tool_calls[1].id));
     }
+}
+
+test "Muse ATEM 输出：to=self 思考与 to=user 正文分流，eom 后可继续下一段" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = Parser.init(a, .muse, .null, "call_test", false);
+    try replay(&p, " to=self<|message|>先想一下<|eom|><|start|>assistant to=user<|message|>答案是 42<|eot|>", &.{ "<|message|>", "<|eom|>", "<|start|>", "<|eot|>" });
+    const m = try p.finish(false);
+    try std.testing.expectEqualStrings("先想一下", m.reasoning_content);
+    try std.testing.expectEqualStrings("答案是 42", m.content);
+}
+
+test "Muse ATEM 输出：没有思考段时正文直接输出" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = Parser.init(a, .muse, .null, "call_test", false);
+    try replay(&p, " to=user<|message|>直接回答<|eot|>", &.{ "<|message|>", "<|eot|>" });
+    const m = try p.finish(false);
+    try std.testing.expectEqualStrings("", m.reasoning_content);
+    try std.testing.expectEqualStrings("直接回答", m.content);
 }
 
 test "字符串形数字、普通标记文字和未提交的半个调用" {

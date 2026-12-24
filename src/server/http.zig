@@ -161,6 +161,7 @@ const Service = struct {
         };
         const ids = try s.tok.encodeParts(a, parts);
         const context_limit: usize = if (@TypeOf(e.*) == Engine) Engine.max_seq else e.limit;
+        if (input.limit == 0) input.limit = context_limit;
         const prepared = vision.prepare(a, s.encoder, ids, input.images, s.tok, context_limit) catch |err| return problem(req, a, .bad_request, @errorName(err), anthropic);
         const prompt = prepared.ids;
         if (prompt.len == 0 or prompt.len >= context_limit) return problem(req, a, .bad_request, "prompt exceeds model context", anthropic);
@@ -169,7 +170,13 @@ const Service = struct {
         const id = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "msg_") else if (is_response) @as(Bytes, "resp_") else @as(Bytes, "chatcmpl-"), &nonce });
         e.sampler = wk.engine.Sampler.init(.{ .temperature = input.temperature, .top_p = input.top_p, .seed = if (get(input.context, "seed") == .null) std.mem.readInt(u64, nonce[0..8], .little) else input.seed, .top_k = if (anthropic) anth.top_k else 0 });
         const prefix = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "toolu_") else @as(Bytes, "call_"), &nonce });
-        var run: Run = .{ .stops = input.stops, .arena = a, .id = id, .model = s.model, .created = Io.Timestamp.now(s.io, .real).toSeconds(), .tok = s.tok, .parser = wk.chat_output.Parser.init(a, if (@TypeOf(e.*) == wk.engines.inkling2_loop.Engine) .inkling else .qwen35, get(input.context, "tools"), prefix, (@TypeOf(e.*) == wk.engines.qwen4exp.Engine or @TypeOf(e.*) == wk.engines.deepseek41.Engine) and s.tok.endsInThinking(prompt)) };
+        const family: wk.chat_output.Family = if (@TypeOf(e.*) == wk.engines.inkling2_loop.Engine)
+            .inkling
+        else if (@TypeOf(e.*) == wk.engines.muse_glimmer.Engine)
+            .muse
+        else
+            .qwen35;
+        var run: Run = .{ .stops = input.stops, .arena = a, .id = id, .model = s.model, .created = Io.Timestamp.now(s.io, .real).toSeconds(), .tok = s.tok, .parser = wk.chat_output.Parser.init(a, family, get(input.context, "tools"), prefix, (@TypeOf(e.*) == wk.engines.qwen4exp.Engine or @TypeOf(e.*) == wk.engines.deepseek41.Engine) and s.tok.endsInThinking(prompt)) };
         if (is_response) {
             session.id = id;
             session.created = run.created;

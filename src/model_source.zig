@@ -382,6 +382,14 @@ pub const ModelSource = union(ContainerFormat) {
             };
         }
 
+        /// 会话回合结束 token（GGUF `tokenizer.ggml.eot_token_id`）。
+        pub fn eotTokenId(self: *const Loaded) ?u32 {
+            return switch (self.source) {
+                .gguf => |*g| if (g.file.getUint("tokenizer.ggml.eot_token_id")) |v| @intCast(v) else null,
+                .safetensors_dir => null,
+            };
+        }
+
         fn logicalKey(self: *const Loaded, buf: []u8, key: []const u8) ?[]const u8 {
             return std.fmt.bufPrint(buf, "{s}.{s}", .{ self.architecture, key }) catch null;
         }

@@ -51,6 +51,8 @@ pub const Driver = struct {
         /// How many slots the KV cache holds.
         max_seq: *const fn (ctx: *anyopaque) u32,
         eos_id: u32,
+        /// 可选的第二个停止 token（如 Muse 的 `<|eot|>`）。
+        eot_id: ?u32 = null,
     };
 
     pub fn reset(self: Driver) void {
@@ -168,7 +170,7 @@ pub fn generateUntil(
             hit_context_limit = true;
             break;
         }
-        if (next == drv.ops.eos_id) {
+        if (next == drv.ops.eos_id or (drv.ops.eot_id != null and next == drv.ops.eot_id.?)) {
             hit_eos = true;
             break;
         }

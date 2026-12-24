@@ -126,7 +126,9 @@
 // one B-tile load then feeds TWO mma against the same hoisted A fragment.
 // TILE_TOKENS=32 does not fit: sB would need 32 x 272 B on top of a 34 KB sA.
 #ifndef WK_MMQ_MAX_TILES
-#define WK_MMQ_MAX_TILES 8
+// 5 个 tile（80 token）在 128 寄存器上限下几乎无 spill，同时仍能把一个
+// 148-token 提示切成两个均衡的 token 块，权重读取次数与 8-tile 相同。
+#define WK_MMQ_MAX_TILES 5
 #endif
 // Tokens covered by one tile.  mma.sync is m16n8k32, so one instruction always
 // covers 8 tokens; TILE_TOKENS > 8 means TILE_TOKENS/8 mma per (group, tile)
@@ -521,8 +523,88 @@ static __device__ __forceinline__ void wk_mma_f16_min(float &d0, float &d1, floa
 #endif
 }
 
-template<int ttype>
-__global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
+// 装入一段 64-token 的 q8_K 激活及分组和；K 系内核的 128-token tile
+// 分两半装入同一份 sB，避免把共享内存翻倍。
+template <int ttype, int STAGE_TOKENS>
+__device__ __forceinline__ void wk_k_mmq_stage_b(
+    const unsigned char *__restrict__ xq, int nblk, int b, int base, int tokens,
+    int8_t *sB, float *sDy, short *sBsum) {
+    constexpr int stage_tokens = STAGE_TOKENS;
+    constexpr int SB_STRIDE = 256 + 16;
+    constexpr bool need_bsum = (ttype == WK_TT_Q2_K || ttype == WK_TT_Q4_K || ttype == WK_TT_Q5_K);
+    for (int t = (int)threadIdx.x; t < stage_tokens; t += (int)blockDim.x) {
+        if (base + t < tokens) {
+            const unsigned char *yb = xq + ((size_t)(base + t) * nblk + b) * 292;
+            sDy[t] = wk_q8k_d(yb);
+            if constexpr (need_bsum) {
+#pragma unroll
+                for (int j = 0; j < 16; ++j)
+                    sBsum[t * 16 + j] = (short)wk_ld_u16(yb + 260 + 2 * j);
+            }
+        } else {
+            sDy[t] = 0.0f;
+            if constexpr (need_bsum) {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) sBsum[t * 16 + j] = 0;
+            }
+        }
+    }
+    for (int word = (int)threadIdx.x; word < stage_tokens * 64; word += (int)blockDim.x) {
+        const int t = word / 64, col = word % 64;
+        int *dst = (int *)(sB + t * SB_STRIDE);
+        if (base + t < tokens) {
+            const unsigned char *yb = xq + ((size_t)(base + t) * nblk + b) * 292;
+            dst[col] = ((const int *)(yb + 4))[col];
+        } else dst[col] = 0;
+    }
+}
+
+// 权重下一超块的 L1 预取：权重流每 b 一次串行依赖，长期占 long_scoreboard
+// 等待；提前一个超块发预取，让算当前超块时把下一块拉进 cache。
+__device__ __forceinline__ void wk_prefetch_l1(const void *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("prefetch.global.L1 [%0];" :: "l"(p));
+#else
+    (void)p;
+#endif
+}
+
+__device__ __forceinline__ void wk_prefetch_l2(const void *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+#else
+    (void)p;
+#endif
+}
+
+// 一次 ldmatrix.x4 同时装两个相邻 8-token 组的 B fragment（t0 = tokens0..7，
+// t1 = tokens8..15），把两条 x2 合并成一条 x4。
+static __device__ __forceinline__ void wk_load_ldmatrix_pair(
+        wk_tile<8, 8, int> & t0, wk_tile<8, 8, int> & t1,
+        const int * __restrict__ xs0, const int stride) {
+    int * x0 = (int *)t0.x;
+    int * x1 = (int *)t1.x;
+    const int lane = threadIdx.x & 31;
+    const int row = (lane & 7) + ((lane & 16) ? 8 : 0);
+    const int col = (lane & 8) ? (8 / 2) : 0;
+    const int * xs = xs0 + row * stride + col;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];"
+        : "=r"(x0[0]), "=r"(x0[1]), "=r"(x1[0]), "=r"(x1[1])
+        : "l"(xs) : "memory");
+}
+
+__host__ __device__ static constexpr int wk_k_stage_tokens(int token_tile, int warps) {
+    return token_tile < 64 ? token_tile : (warps == 8 ? 32 : 64);
+}
+
+__host__ __device__ static constexpr int wk_k_mma_k256_shmem(int warps, int stage_tokens) {
+    return warps * 16 * 272 + stage_tokens * 272 + warps * 16 * 16 + warps * 16 * 16 +
+           stage_tokens * 16 * 2 + stage_tokens * 4 + warps * 16 * 4 + warps * 16 * 4;
+}
+
+template<int ttype, int token_tile, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, 2)
+wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
                                    const unsigned char *__restrict__ xq,
                                    float *__restrict__ out,
                                    int rows, int cols, int tokens) {
@@ -531,25 +613,24 @@ __global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
     const int nblk = cols / 256;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    constexpr int warps = 4, token_tile = 64;
+    constexpr int warps = WARPS;
+    constexpr int stage_tokens = wk_k_stage_tokens(token_tile, WARPS);
     const int r0 = blockIdx.x * (warps * 16) + warp * 16;
     const int tile_begin = blockIdx.y * token_tile;
-    const bool need_bsum = (ttype == WK_TT_Q2_K || ttype == WK_TT_Q4_K || ttype == WK_TT_Q5_K);
 
     constexpr int SA_STRIDE = 256 + 16;
-    __shared__ int8_t sA[warps * 16 * SA_STRIDE];
     constexpr int SB_STRIDE = 256 + 16;
-    __shared__ int8_t sB[token_tile * SB_STRIDE];
-    __shared__ int sScv[warps * 16 * 16];
-    // 按超块一次写入共享，避免每个输出元素重复从全局读激活 d/bsum 与权重
-    // d/min（旧实现对每个输出×每个超块都做这些全局读）。
-    __shared__ float sDy[token_tile];
-    __shared__ short sBsum[token_tile][16];
-    __shared__ float sWd[warps * 16];
-    __shared__ float sWdmin[warps * 16];
-    __shared__ unsigned char sQ2Min[warps * 16 * 16];
+    extern __shared__ __align__(16) int8_t smem_dyn[];
+    int8_t *sA = smem_dyn;
+    int8_t *sB = sA + warps * 16 * SA_STRIDE;
+    signed char *sScv = reinterpret_cast<signed char *>(sB + stage_tokens * SB_STRIDE);
+    unsigned char *sQ2Min = reinterpret_cast<unsigned char *>(sScv + warps * 16 * 16);
+    short *sBsum = reinterpret_cast<short *>(sQ2Min + warps * 16 * 16);
+    float *sDy = reinterpret_cast<float *>(sBsum + stage_tokens * 16);
+    float *sWd = sDy + stage_tokens;
+    float *sWdmin = sWd + warps * 16;
     int8_t *sAw = sA + warp * 16 * SA_STRIDE;
-    int *scv_w = sScv + warp * 16 * 16;
+    signed char *scv_w = sScv + warp * 16 * 16;
     float *sWd_w = sWd + warp * 16;
     float *sWdmin_w = sWdmin + warp * 16;
     unsigned char *sQ2Min_w = sQ2Min + warp * 16 * 16;
@@ -573,24 +654,28 @@ __global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
             if constexpr (ttype == WK_TT_Q4_K || ttype == WK_TT_Q5_K) {
                 unsigned char sc, mn;
                 wk_get_scale_min_k4(group, wb + 4, &sc, &mn);
-                scv_w[row * 16 + group * 2] = sc;
-                scv_w[row * 16 + group * 2 + 1] = mn;
+                scv_w[row * 16 + group * 2] = (signed char)sc;
+                scv_w[row * 16 + group * 2 + 1] = (signed char)mn;
                 if (group == 0) {
                     sWd_w[row] = wk_f16_at(wb, 0);
                     sWdmin_w[row] = wk_f16_at(wb, 2);
                 }
+                unsigned vals[8];
 #pragma unroll
                 for (int w = 0; w < 8; ++w) {
                     constexpr int off = ttype == WK_TT_Q5_K ? 48 : 16;
                     unsigned value = (wk_ld_u32(wb + off + (group / 2) * 32 + w * 4) >> (4 * (group % 2))) & 0x0f0f0f0f;
                     if constexpr (ttype == WK_TT_Q5_K)
                         value |= ((wk_ld_u32(wb + 16 + w * 4) >> group) & 0x01010101) << 4;
-                    dst[w] = value;
+                    vals[w] = value;
                 }
+                uint4 *dst4 = reinterpret_cast<uint4 *>(dst);
+                dst4[0] = make_uint4(vals[0], vals[1], vals[2], vals[3]);
+                dst4[1] = make_uint4(vals[4], vals[5], vals[6], vals[7]);
             } else {
                 for (int half = 0; half < 2; ++half) {
                     const int gi = group * 2 + half;
-                    scv_w[row * 16 + gi] = wk_k_scale16<ttype>(wb, gi);
+                    scv_w[row * 16 + gi] = (signed char)wk_k_scale16<ttype>(wb, gi);
                     if constexpr (ttype == WK_TT_Q2_K)
                         sQ2Min_w[row * 16 + gi] = (unsigned char)(wb[gi] >> 4);
                 }
@@ -604,35 +689,15 @@ __global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
                         sWd_w[row] = wk_f16_at(wb, 208);
                     }
                 }
+                unsigned vals[8];
 #pragma unroll
-                for (int w = 0; w < 8; ++w) dst[w] = wk_k_word<ttype>(wb, group, w * 4);
+                for (int w = 0; w < 8; ++w) vals[w] = (unsigned)wk_k_word<ttype>(wb, group, w * 4);
+                uint4 *dst4 = reinterpret_cast<uint4 *>(dst);
+                dst4[0] = make_uint4(vals[0], vals[1], vals[2], vals[3]);
+                dst4[1] = make_uint4(vals[4], vals[5], vals[6], vals[7]);
             }
         }
-        for (int t = (int)threadIdx.x; t < token_tile; t += (int)blockDim.x) {
-            if (tile_begin + t < tokens) {
-                const unsigned char *yb = xq + ((size_t)(tile_begin + t) * nblk + b) * 292;
-                sDy[t] = wk_q8k_d(yb);
-                if (need_bsum) {
-#pragma unroll
-                    for (int j = 0; j < 16; ++j)
-                        sBsum[t][j] = (short)wk_ld_u16(yb + 260 + 2 * j);
-                }
-            } else {
-                sDy[t] = 0.0f;
-                if (need_bsum) {
-#pragma unroll
-                    for (int j = 0; j < 16; ++j) sBsum[t][j] = 0;
-                }
-            }
-        }
-        for (int word = (int)threadIdx.x; word < token_tile * 64; word += (int)blockDim.x) {
-            const int t = word / 64, col = word % 64;
-            int *dst = (int *)(sB + t * SB_STRIDE);
-            if (tile_begin + t < tokens) {
-                const unsigned char *yb = xq + ((size_t)(tile_begin + t) * nblk + b) * 292;
-                dst[col] = ((const int *)(yb + 4))[col];
-            } else dst[col] = 0;
-        }
+        wk_k_mmq_stage_b<ttype, stage_tokens>(xq, nblk, b, tile_begin, tokens, sB, sDy, sBsum);
         __syncthreads();
 
         // 每 lane 只用到 row_lo / row_hi 两行的比例与 min；按超块装进寄存器，
@@ -640,18 +705,23 @@ __global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
         constexpr bool has_min = (ttype == WK_TT_Q2_K || ttype == WK_TT_Q4_K ||
                                   ttype == WK_TT_Q5_K);
         constexpr int ng = (ttype == WK_TT_Q4_K || ttype == WK_TT_Q5_K) ? 8 : 16;
-        int sc_lo[ng], sc_hi[ng];
-        if constexpr (ttype == WK_TT_Q4_K || ttype == WK_TT_Q5_K) {
+        // 128-token tile 的累加器占 64 个寄存器；比例因子改从共享内存按组读，
+        // 避免越 128 寄存器上限造成大量 local spill。
+        constexpr bool cache_sc = (token_tile <= 64);
+        int sc_lo[cache_sc ? ng : 1], sc_hi[cache_sc ? ng : 1];
+        if constexpr (cache_sc) {
+            if constexpr (ttype == WK_TT_Q4_K || ttype == WK_TT_Q5_K) {
 #pragma unroll
-            for (int g = 0; g < 8; ++g) {
-                sc_lo[g] = scv_w[row_lo * 16 + 2 * g];
-                sc_hi[g] = scv_w[row_hi * 16 + 2 * g];
-            }
-        } else {
+                for (int g = 0; g < 8; ++g) {
+                    sc_lo[g] = scv_w[row_lo * 16 + 2 * g];
+                    sc_hi[g] = scv_w[row_hi * 16 + 2 * g];
+                }
+            } else {
 #pragma unroll
-            for (int g = 0; g < 16; ++g) {
-                sc_lo[g] = scv_w[row_lo * 16 + g];
-                sc_hi[g] = scv_w[row_hi * 16 + g];
+                for (int g = 0; g < 16; ++g) {
+                    sc_lo[g] = scv_w[row_lo * 16 + g];
+                    sc_hi[g] = scv_w[row_hi * 16 + g];
+                }
             }
         }
         const float wd_lo = sWd_w[row_lo], wd_hi = sWd_w[row_hi];
@@ -698,9 +768,18 @@ __global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
         }
 
 #pragma unroll
-        for (int panel = 0; panel < token_tile / 8; ++panel) {
-            const int t0 = tile_begin + 8 * panel;
-            float *acc = sums[panel];
+        for (int half = 0; half < token_tile / stage_tokens; ++half) {
+            const int half_base = tile_begin + half * stage_tokens;
+            if (half_base >= tokens) break;
+            if (half > 0) {
+                wk_k_mmq_stage_b<ttype, stage_tokens>(xq, nblk, b, half_base, tokens, sB, sDy, sBsum);
+                __syncthreads();
+            }
+#pragma unroll
+        for (int panel = 0; panel < stage_tokens / 8; ++panel) {
+            const int t0 = half_base + 8 * panel;
+            if (t0 >= tokens) break;
+            float *acc = sums[half * (stage_tokens / 8) + panel];
             int isum[4] = {0, 0, 0, 0};
             if constexpr (ttype == WK_TT_Q4_K || ttype == WK_TT_Q5_K) {
 #pragma unroll
@@ -709,10 +788,12 @@ __global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
                     wk_tile<8, 8, int> B;
                     wk_mma::load_ldmatrix(B, (const int *)(sB + panel * 8 * SB_STRIDE + g * 32), SB_STRIDE / 4);
                     wk_mma::mma(D, Af8[g], B);
-                    isum[0] += sc_lo[g] * D.x[0];
-                    isum[1] += sc_lo[g] * D.x[1];
-                    isum[2] += sc_hi[g] * D.x[2];
-                    isum[3] += sc_hi[g] * D.x[3];
+                    const int slo = cache_sc ? sc_lo[g] : (int)scv_w[row_lo * 16 + 2 * g];
+                    const int shi = cache_sc ? sc_hi[g] : (int)scv_w[row_hi * 16 + 2 * g];
+                    isum[0] += slo * D.x[0];
+                    isum[1] += slo * D.x[1];
+                    isum[2] += shi * D.x[2];
+                    isum[3] += shi * D.x[3];
                 }
             } else {
                 for (int g = 0; g < 16; ++g) {
@@ -720,10 +801,12 @@ __global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
                     wk_tile<16, 8, int> D;
                     wk_mma::load_generic(B_frag, (const int *)(sB + panel * 8 * SB_STRIDE + g * 16), SB_STRIDE / 4);
                     wk_mma::mma(D, Af16[g], B_frag);
-                    isum[0] += sc_lo[g] * D.x[0];
-                    isum[1] += sc_lo[g] * D.x[1];
-                    isum[2] += sc_hi[g] * D.x[2];
-                    isum[3] += sc_hi[g] * D.x[3];
+                    const int slo = cache_sc ? sc_lo[g] : (int)scv_w[row_lo * 16 + g];
+                    const int shi = cache_sc ? sc_hi[g] : (int)scv_w[row_hi * 16 + g];
+                    isum[0] += slo * D.x[0];
+                    isum[1] += slo * D.x[1];
+                    isum[2] += shi * D.x[2];
+                    isum[3] += shi * D.x[3];
                 }
             }
 
@@ -739,8 +822,8 @@ __global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
                 if constexpr (ttype == WK_TT_Q4_K || ttype == WK_TT_Q5_K) {
 #pragma unroll
                     for (int g = 0; g < 8; ++g) {
-                        const int bs0 = (int)sBsum[tok0][2 * g] + (int)sBsum[tok0][2 * g + 1];
-                        const int bs1 = (int)sBsum[tok1][2 * g] + (int)sBsum[tok1][2 * g + 1];
+                        const int bs0 = (int)sBsum[tok0 * 16 + 2 * g] + (int)sBsum[tok0 * 16 + 2 * g + 1];
+                        const int bs1 = (int)sBsum[tok1 * 16 + 2 * g] + (int)sBsum[tok1 * 16 + 2 * g + 1];
                         const int mlo = (int)scv_w[row_lo * 16 + 2 * g + 1];
                         const int mhi = (int)scv_w[row_hi * 16 + 2 * g + 1];
                         sum[0] += mlo * bs0;
@@ -751,7 +834,7 @@ __global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
                 } else {
 #pragma unroll
                     for (int j = 0; j < 16; ++j) {
-                        const int bs0 = (int)sBsum[tok0][j], bs1 = (int)sBsum[tok1][j];
+                        const int bs0 = (int)sBsum[tok0 * 16 + j], bs1 = (int)sBsum[tok1 * 16 + j];
                         const int mlo = (int)sQ2Min_w[row_lo * 16 + j];
                         const int mhi = (int)sQ2Min_w[row_hi * 16 + j];
                         sum[0] += mlo * bs0;
@@ -769,7 +852,7 @@ __global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
                 // panel 内 8 个 token，lane 需取 token (lane>>2) 的四个 bsum。
                 const int bt = lane & 3;
                 const int btok = panel * 8 + (lane >> 2);
-                const short *bs = sBsum[btok];
+                const short *bs = sBsum + btok * 16;
                 const unsigned b0 = wk_h2_from_i((int)bs[2 * bt], (int)bs[2 * bt + 1]);
                 const unsigned b1 = wk_h2_from_i((int)bs[8 + 2 * bt], (int)bs[8 + 2 * bt + 1]);
                 wk_mma_f16_min(sms[0], sms[1], sms[2], sms[3],
@@ -828,7 +911,8 @@ __global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
                 }
             }
         }
-        __syncthreads();
+            __syncthreads();
+        }
     }
 
 #pragma unroll
@@ -845,6 +929,244 @@ __global__ void wk_k_mmq_mma_k256(const unsigned char *__restrict__ w,
     }
 }
 
+// Q4_K / Q5_K 直读 fragment 内核：不再把解包后的 16x256 权重写进 shared 再
+// ldmatrix 取回，而是按 mma A fragment 的 (row, chunk) 归属直接把 nibble 解成
+// 寄存器 Af8[g].x[0..3]。共享内存只剩 activation 与少量 scale，block 数/
+// occupancy 不再被 34 KiB 的 sA 卡住，同时省掉一半的权重读取指令与全部 sA
+// 读写。Q4/Q5 同组高低 nibble 共用同一批原始字节，一次 load 生成两个 group。
+__host__ __device__ static constexpr int wk_k_direct_stage_tokens(int token_tile) {
+    return token_tile < 64 ? token_tile : 64;
+}
+
+__host__ __device__ static constexpr int wk_k_direct_shmem(int warps, int stage_tokens,
+                                                           int block_bytes) {
+    return warps * 16 * block_bytes + stage_tokens * 272 + warps * 16 * 16 +
+           stage_tokens * 16 * 2 + stage_tokens * 4 + warps * 16 * 4 + warps * 16 * 4;
+}
+
+template<int ttype, int token_tile, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32, 16 / WARPS)
+wk_k_mmq_mma_k256_direct(const unsigned char *__restrict__ w,
+                         const unsigned char *__restrict__ xq,
+                         float *__restrict__ out,
+                         int rows, int cols, int tokens) {
+    static_assert(ttype == WK_TT_Q4_K || ttype == WK_TT_Q5_K, "direct K kernel is Q4_K/Q5_K");
+    const WKQuantInfo info = wk_quant_info(ttype);
+    const int block_bytes = info.block_bytes;
+    const int nblk = cols / 256;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    constexpr int warps = WARPS;
+    constexpr int stage_tokens = wk_k_direct_stage_tokens(token_tile);
+    const int block_r0 = blockIdx.x * (warps * 16);
+    const int r0 = block_r0 + warp * 16;
+    const int tile_begin = blockIdx.y * token_tile;
+
+    constexpr int SB_STRIDE = 256 + 16;
+    extern __shared__ __align__(16) int8_t smem_dyn[];
+    int8_t *sW = smem_dyn;
+    int8_t *sB = sW + warps * 16 * block_bytes;
+    signed char *sScv = reinterpret_cast<signed char *>(sB + stage_tokens * SB_STRIDE);
+    short *sBsum = reinterpret_cast<short *>(sScv + warps * 16 * 16);
+    float *sDy = reinterpret_cast<float *>(sBsum + stage_tokens * 16);
+    float *sWd = sDy + stage_tokens;
+    float *sWdmin = sWd + warps * 16;
+    signed char *scv_w = sScv + warp * 16 * 16;
+    float *sWd_w = sWd + warp * 16;
+    float *sWdmin_w = sWdmin + warp * 16;
+
+    float sums[token_tile / 8][4] = {};
+    const int row_lo = lane >> 2;
+    const int row_hi = row_lo + 8;
+    const int np0 = (lane & 3) * 2;
+    const int q = lane & 3;
+    const int rlo_global = r0 + row_lo;
+    const int rhi_global = r0 + row_hi;
+    const size_t row_stride = (size_t)nblk * (size_t)block_bytes;
+    const int safe_lo = (rlo_global < rows) ? rlo_global : 0;
+    const int safe_hi = (rhi_global < rows) ? rhi_global : 0;
+
+#define WK_K_COPY_PACKED(BB) do { \
+    const int _chunks = block_bytes / 16; \
+    const int _total = warps * 16 * _chunks; \
+    for (int _idx = (int)threadIdx.x; _idx < _total; _idx += (int)blockDim.x) { \
+        const int _rr = _idx / _chunks, _cc = _idx - _rr * _chunks; \
+        const int _gr = block_r0 + _rr; \
+        if (_gr < rows) { \
+            const unsigned char *src = w + (size_t)_gr * row_stride + (size_t)(BB) * block_bytes + _cc * 16; \
+            int8_t *dst = sW + _rr * block_bytes + _cc * 16; \
+            __pipeline_memcpy_async(dst, src, 16); \
+        } \
+    } \
+    __pipeline_commit(); \
+} while (0)
+
+    if (nblk > 0) WK_K_COPY_PACKED(0);
+    for (int b = 0; b < nblk; ++b) {
+        __pipeline_wait_prior(0);
+        __syncthreads();
+        // 分布式装入本 block 的每行 scale/min（每行8组，共 row*8 个任务）。
+        for (int idx = (int)threadIdx.x; idx < warps * 16 * 8; idx += (int)blockDim.x) {
+            const int row = idx >> 3, g = idx & 7;
+            const int gr = block_r0 + row;
+            if (gr < rows) {
+                const unsigned char *wb = (const unsigned char *)(sW + row * block_bytes);
+                unsigned char sc, mn;
+                wk_get_scale_min_k4(g, wb + 4, &sc, &mn);
+                sScv[row * 16 + 2 * g] = (signed char)sc;
+                sScv[row * 16 + 2 * g + 1] = (signed char)mn;
+                if (g == 0) {
+                    sWd[row] = wk_f16_at(wb, 0);
+                    sWdmin[row] = wk_f16_at(wb, 2);
+                }
+            } else {
+                sScv[row * 16 + 2 * g] = 0;
+                sScv[row * 16 + 2 * g + 1] = 0;
+                if (g == 0) { sWd[row] = 0.0f; sWdmin[row] = 0.0f; }
+            }
+        }
+        wk_k_mmq_stage_b<ttype, stage_tokens>(xq, nblk, b, tile_begin, tokens, sB, sDy, sBsum);
+
+        const int local_lo = (rlo_global < rows) ? (warp * 16 + row_lo) : 0;
+        const int local_hi = (rhi_global < rows) ? (warp * 16 + row_hi) : 0;
+        const unsigned char *wblo = (const unsigned char *)(sW + local_lo * block_bytes);
+        const unsigned char *wbhi = (const unsigned char *)(sW + local_hi * block_bytes);
+        constexpr int qoff = (ttype == WK_TT_Q5_K) ? 48 : 16;
+        wk_tile<16, 8, int> Af8[8];
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const int g0 = 2 * pair, g1 = g0 + 1;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int ww = q + 4 * k;
+                const unsigned rlo_bits = wk_ld_u32(wblo + qoff + pair * 32 + ww * 4);
+                const unsigned rhi_bits = wk_ld_u32(wbhi + qoff + pair * 32 + ww * 4);
+                unsigned lo0 = rlo_bits & 0x0f0f0f0fu;
+                unsigned lo1 = (rlo_bits >> 4) & 0x0f0f0f0fu;
+                unsigned hi0 = rhi_bits & 0x0f0f0f0fu;
+                unsigned hi1 = (rhi_bits >> 4) & 0x0f0f0f0fu;
+                if constexpr (ttype == WK_TT_Q5_K) {
+                    const unsigned qhlo = wk_ld_u32(wblo + 16 + ww * 4);
+                    const unsigned qhhi = wk_ld_u32(wbhi + 16 + ww * 4);
+                    lo0 |= ((qhlo >> g0) & 0x01010101u) << 4;
+                    lo1 |= ((qhlo >> g1) & 0x01010101u) << 4;
+                    hi0 |= ((qhhi >> g0) & 0x01010101u) << 4;
+                    hi1 |= ((qhhi >> g1) & 0x01010101u) << 4;
+                }
+                if (k == 0) {
+                    Af8[g0].x[0] = (int)lo0;
+                    Af8[g0].x[1] = (int)hi0;
+                    Af8[g1].x[0] = (int)lo1;
+                    Af8[g1].x[1] = (int)hi1;
+                } else {
+                    Af8[g0].x[2] = (int)lo0;
+                    Af8[g0].x[3] = (int)hi0;
+                    Af8[g1].x[2] = (int)lo1;
+                    Af8[g1].x[3] = (int)hi1;
+                }
+            }
+        }
+        __syncthreads();
+        // 所有线程已完成对 sW 的解码，提前发起下一超块的 packed 权重搬运，
+        // 让它和后续 token tile 的计算重叠。
+        if (b + 1 < nblk) WK_K_COPY_PACKED(b + 1);
+
+        int sc_lo[8], sc_hi[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            sc_lo[g] = scv_w[row_lo * 16 + 2 * g];
+            sc_hi[g] = scv_w[row_hi * 16 + 2 * g];
+        }
+        const float wd_lo = sWd_w[row_lo], wd_hi = sWd_w[row_hi];
+        const float wdmin_lo = sWdmin_w[row_lo], wdmin_hi = sWdmin_w[row_hi];
+        const int t = lane & 3;
+        const int m0 = (int)scv_w[row_lo * 16 + 2 * t + 1];
+        const int m1 = (int)scv_w[row_hi * 16 + 2 * t + 1];
+        const int m2 = (int)scv_w[row_lo * 16 + 2 * (4 + t) + 1];
+        const int m3 = (int)scv_w[row_hi * 16 + 2 * (4 + t) + 1];
+        const unsigned amin0 = wk_h2_from_i(m0, m0);
+        const unsigned amin1 = wk_h2_from_i(m1, m1);
+        const unsigned amin2 = wk_h2_from_i(m2, m2);
+        const unsigned amin3 = wk_h2_from_i(m3, m3);
+
+#pragma unroll
+        for (int chunk = 0; chunk < token_tile / stage_tokens; ++chunk) {
+            const int chunk_base = tile_begin + chunk * stage_tokens;
+            if (chunk_base >= tokens) break;
+            if (chunk > 0) {
+                wk_k_mmq_stage_b<ttype, stage_tokens>(xq, nblk, b, chunk_base, tokens, sB, sDy, sBsum);
+                __syncthreads();
+            }
+#pragma unroll
+            for (int panel = 0; panel < stage_tokens / 8; ++panel) {
+                const int t0 = chunk_base + 8 * panel;
+                if (t0 >= tokens) break;
+                float *acc = sums[chunk * (stage_tokens / 8) + panel];
+                int isum[4] = {0, 0, 0, 0};
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    wk_tile<16, 8, int> D;
+                    wk_tile<8, 8, int> Bf;
+                    wk_mma::load_ldmatrix(Bf, (const int *)(sB + panel * 8 * SB_STRIDE + g * 32), SB_STRIDE / 4);
+                    wk_mma::mma(D, Af8[g], Bf);
+                    isum[0] += sc_lo[g] * D.x[0];
+                    isum[1] += sc_lo[g] * D.x[1];
+                    isum[2] += sc_hi[g] * D.x[2];
+                    isum[3] += sc_hi[g] * D.x[3];
+                }
+                const int tok0 = panel * 8 + np0;
+                const int tok1 = tok0 + 1;
+                const float dy0 = sDy[tok0], dy1 = sDy[tok1];
+                float sms[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                const int bt = lane & 3;
+                const int btok = panel * 8 + (lane >> 2);
+                const short *bs = sBsum + btok * 16;
+                const unsigned bb0 = wk_h2_from_i((int)bs[2 * bt], (int)bs[2 * bt + 1]);
+                const unsigned bb1 = wk_h2_from_i((int)bs[8 + 2 * bt], (int)bs[8 + 2 * bt + 1]);
+                wk_mma_f16_min(sms[0], sms[1], sms[2], sms[3], amin0, amin1, amin2, amin3, bb0, bb1);
+                const int tkn0 = t0 + np0, tkn1 = tkn0 + 1;
+                const bool ok0 = tkn0 < tokens, ok1 = tkn1 < tokens;
+                const bool ok_lo = r0 + row_lo < rows, ok_hi = r0 + row_hi < rows;
+                if (ok0 && ok_lo) {
+                    const float d = __fmul_rn(dy0, wd_lo), dmin = __fmul_rn(dy0, wdmin_lo);
+                    acc[0] = __fadd_rn(acc[0], __fmul_rn(d, (float)isum[0]));
+                    acc[0] = __fadd_rn(acc[0], __fmul_rn(-dmin, sms[0]));
+                }
+                if (ok1 && ok_lo) {
+                    const float d = __fmul_rn(dy1, wd_lo), dmin = __fmul_rn(dy1, wdmin_lo);
+                    acc[1] = __fadd_rn(acc[1], __fmul_rn(d, (float)isum[1]));
+                    acc[1] = __fadd_rn(acc[1], __fmul_rn(-dmin, sms[1]));
+                }
+                if (ok0 && ok_hi) {
+                    const float d = __fmul_rn(dy0, wd_hi), dmin = __fmul_rn(dy0, wdmin_hi);
+                    acc[2] = __fadd_rn(acc[2], __fmul_rn(d, (float)isum[2]));
+                    acc[2] = __fadd_rn(acc[2], __fmul_rn(-dmin, sms[2]));
+                }
+                if (ok1 && ok_hi) {
+                    const float d = __fmul_rn(dy1, wd_hi), dmin = __fmul_rn(dy1, wdmin_hi);
+                    acc[3] = __fadd_rn(acc[3], __fmul_rn(d, (float)isum[3]));
+                    acc[3] = __fadd_rn(acc[3], __fmul_rn(-dmin, sms[3]));
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int panel = 0; panel < token_tile / 8; ++panel) {
+        const int t0 = tile_begin + 8 * panel;
+        const float *acc = sums[panel];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int mp = wk_tile<16, 8, int>::get_i(l);
+            const int np = wk_tile<16, 8, int>::get_j(l);
+            if (t0 + np < tokens && r0 + mp < rows)
+                out[(size_t)(t0 + np) * (size_t)rows + (size_t)(r0 + mp)] = acc[l];
+        }
+    }
+}
+#undef WK_K_COPY_PACKED
+
 static cudaError_t mmq_mma_launch(const unsigned char *d_w, const unsigned char *d_xq,
                                   float *d_out, int rows, int cols, int tokens, int ttype,
                                   cudaStream_t stream) {
@@ -853,21 +1175,116 @@ static cudaError_t mmq_mma_launch(const unsigned char *d_w, const unsigned char 
     return cudaGetLastError();
 }
 
+template <int ttype, int tile, int warps>
+static cudaError_t wk_k_mma_launch_one(const unsigned char *d_w, const unsigned char *d_xq,
+                                       float *d_out, int rows, int cols, int tokens,
+                                       cudaStream_t stream) {
+    constexpr int stage = wk_k_stage_tokens(tile, warps);
+    constexpr int shmem = wk_k_mma_k256_shmem(warps, stage);
+    static bool attr_done = false;
+    if (!attr_done) {
+        attr_done = true;
+        const cudaError_t rc = cudaFuncSetAttribute(wk_k_mmq_mma_k256<ttype, tile, warps>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, shmem);
+        if (rc != cudaSuccess) return rc;
+    }
+    const dim3 grid((unsigned)((rows + warps * 16 - 1) / (warps * 16)),
+                    (unsigned)((tokens + tile - 1) / tile));
+    wk_k_mmq_mma_k256<ttype, tile, warps><<<grid, warps * 32, shmem, stream>>>(
+        d_w, d_xq, d_out, rows, cols, tokens);
+    return cudaGetLastError();
+}
+
+template <int ttype, int tile, int warps>
+static cudaError_t wk_k_direct_launch_one(const unsigned char *d_w, const unsigned char *d_xq,
+                                          float *d_out, int rows, int cols, int tokens,
+                                          cudaStream_t stream) {
+    constexpr int stage = wk_k_direct_stage_tokens(tile);
+    constexpr int block_bytes = (ttype == WK_TT_Q5_K) ? WK_BYTES_Q5_K : WK_BYTES_Q4_K;
+    constexpr int shmem = wk_k_direct_shmem(warps, stage, block_bytes);
+    static bool attr_done = false;
+    if (!attr_done) {
+        attr_done = true;
+        const cudaError_t rc = cudaFuncSetAttribute(wk_k_mmq_mma_k256_direct<ttype, tile, warps>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, shmem);
+        if (rc != cudaSuccess) return rc;
+    }
+    const dim3 grid((unsigned)((rows + warps * 16 - 1) / (warps * 16)),
+                    (unsigned)((tokens + tile - 1) / tile));
+    wk_k_mmq_mma_k256_direct<ttype, tile, warps><<<grid, warps * 32, shmem, stream>>>(
+        d_w, d_xq, d_out, rows, cols, tokens);
+    return cudaGetLastError();
+}
+
 static cudaError_t mmq_mma_k_launch(const unsigned char *d_w, const unsigned char *d_xq,
                                     float *d_out, int rows, int cols, int tokens, int ttype,
                                     cudaStream_t stream) {
-    const dim3 grid((rows + 63) / 64, (tokens + 63) / 64);
-    #define LAUNCH_K(type) case type: wk_k_mmq_mma_k256<type><<<grid, 128, 0, stream>>>(d_w, d_xq, d_out, rows, cols, tokens); break
+    // 大矩阵用 8-warp/128 行 block：同样的共享内存预算下把 occupancy 从
+    // 8 warps/SM 提到 16 warps/SM（两个 256 线程 block），与 IQ 内核一致。
+    // 小行数矩阵仍用 4-warp/64 行，并在 token 少时收窄 token_tile 以换并行块数。
+    const bool use_w8 = rows >= 2048 && tokens > 8;
+    const int tile = (tokens <= 16 || (rows <= 512 && tokens > 16)) ? 16 : 64;
+    if (use_w8) {
+        int sms = wk_gpu_sm_count();
+        if (sms <= 0) sms = 1;
+        const int rb = (rows + 127) / 128;
+        const int tb128 = (tokens + 127) / 128;
+        const bool use_128 = tokens > 64 && rb * tb128 >= 2 * sms;
+        #define LAUNCH_W8(type, TILE) \
+            case type: return wk_k_mma_launch_one<type, TILE, 8>(d_w, d_xq, d_out, rows, cols, tokens, stream)
+        #define LAUNCH_W8_DIRECT(type, TILE) \
+            case type: return wk_k_direct_launch_one<type, TILE, 8>(d_w, d_xq, d_out, rows, cols, tokens, stream)
+        if (use_128) {
+            switch (ttype) {
+                LAUNCH_W8(WK_TT_Q2_K, 128);
+                LAUNCH_W8(WK_TT_Q3_K, 128);
+                LAUNCH_W8_DIRECT(WK_TT_Q4_K, 128);
+                LAUNCH_W8_DIRECT(WK_TT_Q5_K, 128);
+                LAUNCH_W8(WK_TT_Q6_K, 128);
+                default: return cudaErrorInvalidValue;
+            }
+        }
+        switch (ttype) {
+            LAUNCH_W8(WK_TT_Q2_K, 64);
+            LAUNCH_W8(WK_TT_Q3_K, 64);
+            LAUNCH_W8_DIRECT(WK_TT_Q4_K, 64);
+            LAUNCH_W8_DIRECT(WK_TT_Q5_K, 64);
+            LAUNCH_W8(WK_TT_Q6_K, 64);
+            default: return cudaErrorInvalidValue;
+        }
+        #undef LAUNCH_W8
+        #undef LAUNCH_W8_DIRECT
+    }
+    #define LAUNCH_W4(type) \
+        case type: return wk_k_mma_launch_one<type, 16, 4>(d_w, d_xq, d_out, rows, cols, tokens, stream)
+    #define LAUNCH_W4_DIRECT(type) \
+        case type: return wk_k_direct_launch_one<type, 16, 4>(d_w, d_xq, d_out, rows, cols, tokens, stream)
+    #define LAUNCH_W4_64(type) \
+        case type: return wk_k_mma_launch_one<type, 64, 4>(d_w, d_xq, d_out, rows, cols, tokens, stream)
+    #define LAUNCH_W4_DIRECT_64(type) \
+        case type: return wk_k_direct_launch_one<type, 64, 4>(d_w, d_xq, d_out, rows, cols, tokens, stream)
+    if (tile == 16) {
+        switch (ttype) {
+            LAUNCH_W4(WK_TT_Q2_K);
+            LAUNCH_W4(WK_TT_Q3_K);
+            LAUNCH_W4_DIRECT(WK_TT_Q4_K);
+            LAUNCH_W4_DIRECT(WK_TT_Q5_K);
+            LAUNCH_W4(WK_TT_Q6_K);
+            default: return cudaErrorInvalidValue;
+        }
+    }
     switch (ttype) {
-        LAUNCH_K(WK_TT_Q2_K);
-        LAUNCH_K(WK_TT_Q3_K);
-        LAUNCH_K(WK_TT_Q4_K);
-        LAUNCH_K(WK_TT_Q5_K);
-        LAUNCH_K(WK_TT_Q6_K);
+        LAUNCH_W4_64(WK_TT_Q2_K);
+        LAUNCH_W4_64(WK_TT_Q3_K);
+        LAUNCH_W4_DIRECT_64(WK_TT_Q4_K);
+        LAUNCH_W4_DIRECT_64(WK_TT_Q5_K);
+        LAUNCH_W4_64(WK_TT_Q6_K);
         default: return cudaErrorInvalidValue;
     }
-    #undef LAUNCH_K
-    return cudaGetLastError();
+    #undef LAUNCH_W4
+    #undef LAUNCH_W4_DIRECT
+    #undef LAUNCH_W4_64
+    #undef LAUNCH_W4_DIRECT_64
 }
 
 // ---------------------------------------------------------------------------
@@ -944,6 +1361,16 @@ struct WKIq3Xxs {
     static constexpr int out_scale_q = 1;
     static constexpr int out_scale_den = 4;   // 0.25f
     __device__ static void group(const unsigned char *wb, int g, int p[8], int ls[2], const uint32_t *grid = iq3xxs_grid);
+    __device__ static void chunk(const unsigned char *wb, int g, int k, int &word, int &ls, const uint32_t *grid) {
+        const unsigned aux32 = wk_ld_u32(wb + 66 + 4 * g);
+        const int l = k >> 1, odd = k & 1;
+        const unsigned sgn = wk_iq_signs8((aux32 >> (7 * l)) & 127u);
+        const int idx = wb[2 + 8 * g + 2 * l + odd];
+        const unsigned gv = grid ? grid[idx] : iq3xxs_grid[idx];
+        const int s = __vcmpne4(sgn & (odd ? 0x80402010u : 0x08040201u), 0u);
+        word = (int)__vsub4((int)gv ^ s, s);
+        ls = 2 * (int)(aux32 >> 28) + 1;
+    }
     /// The super-block's f16 `d`; overridden only by IQ1_M.
     __device__ static float d_of(const unsigned char *wb) { return wk_f16_at(wb, 0); }
 };
@@ -953,6 +1380,21 @@ struct WKIq3S {
     static constexpr int out_scale_q = 1;
     static constexpr int out_scale_den = 1;   // 1.0f
     __device__ static void group(const unsigned char *wb, int g, int p[8], int ls[2], const uint32_t *grid = iq3s_grid);
+    __device__ static void chunk(const unsigned char *wb, int g, int k, int &word, int &ls, const uint32_t *grid) {
+        const unsigned char *qs = wb + 2 + 8 * g;
+        const unsigned int qh = wb[66 + g];
+        const unsigned char *signs = wb + 74 + 4 * g;
+        const int l = k >> 1, odd = k & 1;
+        const unsigned idx = (unsigned)qs[2 * l + odd] |
+                             ((qh << ((odd ? 7 : 8) - 2 * l)) & 256u);
+        const unsigned sgn = (unsigned)signs[l] * 0x01010101u;
+        const int s = __vcmpne4(sgn & (odd ? 0x80402010u : 0x08040201u), 0u);
+        const unsigned gv = grid ? grid[idx] : iq3s_grid[idx];
+        word = (int)__vsub4((int)gv ^ s, s);
+        const unsigned char sc = wb[106 + (g >> 1)];
+        const unsigned nib = (g & 1) ? (unsigned)(sc >> 4) : (unsigned)(sc & 0xF);
+        ls = 2 * (int)nib + 1;
+    }
     /// The super-block's f16 `d`; overridden only by IQ1_M.
     __device__ static float d_of(const unsigned char *wb) { return wk_f16_at(wb, 0); }
 };
@@ -981,6 +1423,18 @@ struct WKIq4Xs {
     static constexpr int out_scale_q = 1;
     static constexpr int out_scale_den = 1;   // 1.0f
     __device__ static void group(const unsigned char *wb, int g, int p[8], int ls[2]);
+    __device__ static void chunk(const unsigned char *wb, int g, int k, int &word, int &ls, const uint32_t *grid) {
+        (void)grid;
+        const unsigned short h = wk_ld_u16(wb + 2);
+        const unsigned char *sc_l = wb + 4;
+        const unsigned char *qs = wb + 8 + 16 * g;
+        const unsigned char sc = sc_l[g >> 1];
+        const unsigned nib = (g & 1) ? (unsigned)(sc >> 4) : (unsigned)(sc & 0xF);
+        const int idx = (int)nib | (int)(((unsigned)h >> (2 * g)) & 3u) << 4;
+        ls = idx - 32;
+        const int2 decoded = wk_iq4nl_lut16(wk_ld_u32(qs + 4 * (k & 3)), kvalues_iq4nl);
+        word = (k < 4) ? decoded.x : decoded.y;
+    }
     /// The super-block's f16 `d`; overridden only by IQ1_M.
     __device__ static float d_of(const unsigned char *wb) { return wk_f16_at(wb, 0); }
 };
@@ -1004,9 +1458,30 @@ struct WKIq2Xxs {
     // every row, mismatched=163839).
     static constexpr int out_scale_den = 8;   // 0.125f
     __device__ static void group(const unsigned char *wb, int g, int p[8], int ls[2]);
+    __device__ static void chunk(const unsigned char *wb, int g, int k, int &word, int &ls, const uint32_t *grid) {
+        (void)grid;
+        const int l = k >> 1, odd = k & 1;
+        const unsigned aux1 = wk_ld_u32(wb + 2 + 8 * g + 4);
+        const unsigned sgn = wk_iq_signs8((aux1 >> (7 * l)) & 127u);
+        const unsigned long long gv = iq2xxs_grid[wb[2 + 8 * g + l]];
+        const unsigned part = odd ? (unsigned)(gv >> 32) : (unsigned)(gv & 0xFFFFFFFFull);
+        const int s = __vcmpne4(sgn & (odd ? 0x80402010u : 0x08040201u), 0u);
+        word = (int)__vsub4((int)part ^ s, s);
+        ls = 2 * (int)(aux1 >> 28) + 1;
+    }
     /// The super-block's f16 `d`; overridden only by IQ1_M.
     __device__ static float d_of(const unsigned char *wb) { return wk_f16_at(wb, 0); }
 };
+template <class T>
+__host__ __device__ constexpr bool wk_iq_direct_ok() { return false; }
+template <> __host__ __device__ constexpr bool wk_iq_direct_ok<WKIq3Xxs>() { return true; }
+template <> __host__ __device__ constexpr bool wk_iq_direct_ok<WKIq3S>() { return true; }
+template <> __host__ __device__ constexpr bool wk_iq_direct_ok<WKIq4Xs>() { return true; }
+template <> __host__ __device__ constexpr bool wk_iq_direct_ok<WKIq2Xxs>() { return true; }
+static inline bool wk_iq_type_direct(int ttype) {
+    return ttype == WK_TT_IQ3_XXS || ttype == WK_TT_IQ3_S ||
+           ttype == WK_TT_IQ4_XS || ttype == WK_TT_IQ2_XXS;
+}
 // IQ2_XS: 74 B = d@0 (f16) | qs[32] @2, read as 16 uint16 | scales[8] @66.
 // The uint16 at qs[2*ib32+l] is NOT two nibbles: bits 0..8 index iq2xs_grid
 // (512 entries, u64 of 8 uint8 magnitudes), bits 9..15 are the 7-bit sign code.
@@ -2646,18 +3121,14 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
     // 32 only every 8 rows, so at most 2 rows share a bank instead of 16.
     // (llama.cpp solves the same problem with its `sram_stride` "+4" padding,
     // mmq.cuh:131 -- `static_assert(stride % 8 == 4)` in every layout.)
+    constexpr int LS_STRIDE = T::scale16 ? 16 : 8;         // int8 per row: 8 groups (or 8x2 halves)
     constexpr int SA_STRIDE = 256 + 16;       // int8 per row, padded
-    // 18, not 20: with 16 token rows in sB the 48 KiB static budget (0xc000)
-    // leaves only 0xd00 for sLs at NWARPS=8, and 20 int/row would need 10240 B.
-    // 18 still rotates consecutive rows 2 ints (8 B) apart, which is what
-    // breaks the all-rows-on-one-bank alias.
-    constexpr int LS_STRIDE = 16 + 2;         // int per row, padded
     // DYNAMIC, not static: the 48 KiB static cap (0xc000) is what pins
     // WK_MMQ_TILE_TOKENS at 16 and forces a re-staging of sB every 16 tokens
     // -- 16 barriers per super-block against llama.cpp's 4 (see the barrier
     // ledger in the launch function).  sm_89 allows ~100 KB per SM of dynamic
     // shared, so sizing these three at launch is what lets TT grow.
-    extern __shared__ int8_t smem_dyn[];
+    extern __shared__ __align__(16) int8_t smem_dyn[];
     int8_t *sA = smem_dyn;
     // sB holds STAGE_TILES*TILE_TOKENS token rows now that staging is batched;
     // before, at NWARPS=8, the 48 KiB static budget (0xc000) was exactly full
@@ -2675,8 +3146,8 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
     int8_t *sAw = sA + warp * 16 * SA_STRIDE;
     // ls 值域只到 ±32（IQ4_XS 的 -32 bias 是下限），用 short 存：每块省 4.6 KiB
     // 共享内存，为两 block/SM 留出空间。
-    short *sLs = (short *)(sB + SB_BYTES);
-    short *ls_w = sLs + warp * 16 * LS_STRIDE;
+    signed char *sLs = reinterpret_cast<signed char *>(sB + SB_BYTES);
+    signed char *ls_w = sLs + warp * 16 * LS_STRIDE;
     using GridCache = WKIqGridCache<T>;
     uint32_t *sGrid = (uint32_t *)(sLs + NWARPS * 16 * LS_STRIDE);
     if constexpr (GridCache::enabled) {
@@ -2715,6 +3186,19 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
     // t_lo+ti.
 
     for (int b = b_lo; b < b_hi; ++b) {
+        if (b + 1 < b_hi && (lane & 3) == 0) {
+            const size_t nxt = (size_t)(b + 1) * block_bytes;
+            const size_t row_stride = (size_t)nblk * (size_t)block_bytes;
+#pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int row = (lane >> 2) + 8 * pass;
+                if (full_panel || (row_live && r0 + row < rows)) {
+                    const unsigned char *p = w + (size_t)(r0 + row) * row_stride + nxt;
+                    wk_prefetch_l2(p);
+                    wk_prefetch_l2(p + block_bytes - 1);
+                }
+            }
+        }
         const unsigned char *wb0 =
             w + (size_t)r0 * (size_t)nblk * block_bytes + (size_t)b * block_bytes;
 
@@ -2758,15 +3242,28 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
                     int ls[2];
                     if constexpr (GridCache::enabled) T::group(wb, g, p, ls, sGrid);
                     else T::group(wb, g, p, ls);
-                    ls_w[row * LS_STRIDE + g * 2 + 0] = ls[0];
-                    ls_w[row * LS_STRIDE + g * 2 + 1] = ls[1];
-                    for (int i = 0; i < 8; ++i) dst[g * 8 + i] = p[i];
+                    if constexpr (!T::scale16) {
+                        // 8 个 group 的 scale 各占 1 字节，连续装在每行前 8 字节，
+                        // 计算前用 2 条 32-bit load 整行取回寄存器。
+                        ls_w[row * LS_STRIDE + g] = (signed char)ls[0];
+                    } else {
+                        ls_w[row * LS_STRIDE + g * 2 + 0] = (signed char)ls[0];
+                        ls_w[row * LS_STRIDE + g * 2 + 1] = (signed char)ls[1];
+                    }
+                    // 16 字节对齐的两条 int4 写，替代 8 条标量 shared store。
+                    int4 *dst4 = reinterpret_cast<int4 *>(dst + g * 8);
+                    dst4[0] = make_int4(p[0], p[1], p[2], p[3]);
+                    dst4[1] = make_int4(p[4], p[5], p[6], p[7]);
                 }
             } else {
                 for (int k = 0; k < 2; ++k) {
                     const int g = 2 * gp + k;
-                    ls_w[row * LS_STRIDE + g * 2 + 0] = 1;
-                    ls_w[row * LS_STRIDE + g * 2 + 1] = 1;
+                    if constexpr (!T::scale16) {
+                        ls_w[row * LS_STRIDE + g] = 1;
+                    } else {
+                        ls_w[row * LS_STRIDE + g * 2 + 0] = 1;
+                        ls_w[row * LS_STRIDE + g * 2 + 1] = 1;
+                    }
                 }
             }
         }
@@ -2792,6 +3289,19 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
 #pragma unroll
             for (int h = 0; h < 16; ++h)
                 wk_mma::load_ldmatrix(Af16[h], (const int *)sAw + h * 4, SA_STRIDE / 4);
+        }
+        const int drow_lo = lane >> 2;
+        const int drow_hi = drow_lo + 8;
+        const float dx_lo = *(const float *)(sAw + drow_lo * SA_STRIDE + 256);
+        const float dx_hi = *(const float *)(sAw + drow_hi * SA_STRIDE + 256);
+        uint32_t lsp_lo0 = 0, lsp_lo1 = 0, lsp_hi0 = 0, lsp_hi1 = 0;
+        if constexpr (!T::scale16) {
+            // 每行 8 个 scale 压成 2 个 32-bit 寄存器，内层按 g 移位取用，
+            // 把每 tile 的 16 次 shared load 降为 0。
+            lsp_lo0 = *(const uint32_t *)(ls_w + drow_lo * LS_STRIDE);
+            lsp_lo1 = *(const uint32_t *)(ls_w + drow_lo * LS_STRIDE + 4);
+            lsp_hi0 = *(const uint32_t *)(ls_w + drow_hi * LS_STRIDE);
+            lsp_hi1 = *(const uint32_t *)(ls_w + drow_hi * LS_STRIDE + 4);
         }
 
         // Token tiles: sAw/ls_w are staged above and hoisted over this loop;
@@ -2879,6 +3389,9 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
                         dst[3] = src[3];
                     } else {
                         dst[0] = dst[1] = dst[2] = dst[3] = 0;
+                        // 无效 token 的 dy 也要清零：计算路径按完整 tile 运行，只靠
+                        // 最终写回时屏蔽无效 token。
+                        if (tcol == 0) *(float *)(sB + trow * SBT_STRIDE + 256) = 0.0f;
                     }
                 }
             }
@@ -2898,29 +3411,40 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
                 if constexpr (!T::scale16) {
     #pragma unroll
                     for (int g = 0; g < 8; ++g) {
-    #pragma unroll
-                        for (int n = 0; n < NT; ++n) {
-                            wk_tile<8, 8, int> B_frag;
+                        const unsigned lo_pack = (g < 4) ? lsp_lo0 : lsp_lo1;
+                        const unsigned hi_pack = (g < 4) ? lsp_hi0 : lsp_hi1;
+                        const unsigned sh = 8u * (unsigned)(g & 3);
+                        const int lsg_lo = (int)(signed char)((lo_pack >> sh) & 0xffu);
+                        const int lsg_hi = (int)(signed char)((hi_pack >> sh) & 0xffu);
+                        static_assert(NT == 2, "paired B ldmatrix expects two 8-token halves");
+                        wk_tile<8, 8, int> Bf0, Bf1;
+                        wk_load_ldmatrix_pair(Bf0, Bf1,
+                            (const int *)(sBs) + g * 8, SBT_STRIDE / 4);
+                        {
                             wk_tile<16, 8, int> D;
-                            // 1 ldmatrix instead of 8 scalar LDS: SASS showed the
-                            // generic loader emitting 8 x `LDS Rx, [Ry.X4]` per B
-                            // fragment, i.e. 35 LDS against 8 IMMA in the hot loop.
-                            // The 8x8 int overload exists and SBT_STRIDE (272) is
-                            // 16B aligned, so it is legal here.
-                            wk_mma::load_ldmatrix(B_frag,
-                                (const int *)(sBs + ((size_t)n * 8) * SBT_STRIDE) + g * 8,
-                                SBT_STRIDE / 4);
-                            wk_mma::mma(D, Af[g], B_frag);
-    #pragma unroll
-                            for (int l = 0; l < 4; ++l) {
-                                const int mp = wk_tile<16, 8, int>::get_i(l);
-                                isum[n * 4 + l] += ls_w[mp * LS_STRIDE + g * 2] * D.x[l];
-                            }
+                            wk_mma::mma(D, Af[g], Bf0);
+                            isum[0] += lsg_lo * D.x[0];
+                            isum[1] += lsg_lo * D.x[1];
+                            isum[2] += lsg_hi * D.x[2];
+                            isum[3] += lsg_hi * D.x[3];
+                        }
+                        {
+                            wk_tile<16, 8, int> D;
+                            wk_mma::mma(D, Af[g], Bf1);
+                            isum[4] += lsg_lo * D.x[0];
+                            isum[5] += lsg_lo * D.x[1];
+                            isum[6] += lsg_hi * D.x[2];
+                            isum[7] += lsg_hi * D.x[3];
                         }
                     }
                 } else {
     #pragma unroll
                     for (int h = 0; h < 16; ++h) {
+                        const int g = h >> 1;               // 32-element group
+                        const int half = h & 1;
+                        const signed char *lsw = ls_w + drow_lo * LS_STRIDE + g * 2 + half;
+                        const int lsg_lo = lsw[0];
+                        const int lsg_hi = lsw[8 * LS_STRIDE];
     #pragma unroll
                         for (int n = 0; n < NT; ++n) {
                             wk_tile<8, 4, int> B_frag;
@@ -2931,36 +3455,37 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
                                 (const int *)(sBs + ((size_t)n * 8) * SBT_STRIDE) + h * 4,
                                 SBT_STRIDE / 4);
                             wk_mma::mma(D, Af16[h], B_frag);
-                            const int g = h >> 1;               // 32-element group
-                            const int half = h & 1;
-    #pragma unroll
-                            for (int l = 0; l < 4; ++l) {
-                                const int mp = wk_tile<16, 8, int>::get_i(l);
-                                // ls2 holds the second half's scale when the type has 16-element
-                                // granularity; for 32-element types both entries are equal.
-                                isum[n * 4 + l] += (half ? ls_w[mp * LS_STRIDE + g * 2 + 1]
-                                                         : ls_w[mp * LS_STRIDE + g * 2]) * D.x[l];
-                            }
+                            isum[n * 4 + 0] += lsg_lo * D.x[0];
+                            isum[n * 4 + 1] += lsg_lo * D.x[1];
+                            isum[n * 4 + 2] += lsg_hi * D.x[2];
+                            isum[n * 4 + 3] += lsg_hi * D.x[3];
                         }
                     }
                 }
     #pragma unroll
-                for (int n = 0; n < NT; ++n)
-    #pragma unroll
-                    for (int l = 0; l < 4; ++l) {
-                        const int mp = wk_tile<16, 8, int>::get_i(l);
-                        const int np = wk_tile<16, 8, int>::get_j(l);
-                        const int tkn = n * 8 + np;
-                        if (!full_panel && (tb + tkn >= tokens || r0 + mp >= rows)) continue;
-                        const float dx = *(const float *)(sAw + mp * SA_STRIDE + 256);
-                        const float dy = *(const float *)(sBs + tkn * SBT_STRIDE + 256);
-                        const float d = __fmul_rn(dx, dy);
-                        // T::out_scale_q * OUT_SCALE_DEN: an integer template argument
-                        // times a power-of-two denominator, because C++ forbids a
-                        // floating-point template parameter.  Both factors are exact.
-                        acc[ti][n * 4 + l] = __fadd_rn(acc[ti][n * 4 + l], __fmul_rn(
-                            __fmul_rn(d, (float)isum[n * 4 + l]), (float)OUT_SCALE_Q / (float)OUT_SCALE_DEN));
+                for (int n = 0; n < NT; ++n) {
+                    const int tkn0 = n * 8 + ((lane & 3) * 2);
+                    const int tkn1 = tkn0 + 1;
+                    const float dy0 = *(const float *)(sBs + tkn0 * SBT_STRIDE + 256);
+                    const float dy1 = *(const float *)(sBs + tkn1 * SBT_STRIDE + 256);
+                    const float sc_f = (float)OUT_SCALE_Q / (float)OUT_SCALE_DEN;
+                    {
+                        const float d = __fmul_rn(dx_lo, dy0);
+                        acc[ti][n * 4 + 0] = __fadd_rn(acc[ti][n * 4 + 0], __fmul_rn(__fmul_rn(d, (float)isum[n * 4 + 0]), sc_f));
                     }
+                    {
+                        const float d = __fmul_rn(dx_lo, dy1);
+                        acc[ti][n * 4 + 1] = __fadd_rn(acc[ti][n * 4 + 1], __fmul_rn(__fmul_rn(d, (float)isum[n * 4 + 1]), sc_f));
+                    }
+                    {
+                        const float d = __fmul_rn(dx_hi, dy0);
+                        acc[ti][n * 4 + 2] = __fadd_rn(acc[ti][n * 4 + 2], __fmul_rn(__fmul_rn(d, (float)isum[n * 4 + 2]), sc_f));
+                    }
+                    {
+                        const float d = __fmul_rn(dx_hi, dy1);
+                        acc[ti][n * 4 + 3] = __fadd_rn(acc[ti][n * 4 + 3], __fmul_rn(__fmul_rn(d, (float)isum[n * 4 + 3]), sc_f));
+                    }
+                }
                 }   // su: sub-tiles sharing one sB staging
             // sB is re-staged for the next NSTG group; this barrier must be
             // reached by every thread even when the inner loop broke early, so
@@ -2993,6 +3518,188 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
                         } else *cell = acc[ti][n * 4 + l];
                     }
                 } else if (full_panel || (route < tokens && r0 + mp < rows)) {
+                    out[(size_t)route * (size_t)rows + (size_t)(r0 + mp)] = acc[ti][n * 4 + l];
+                }
+            }
+    }
+}
+
+__host__ __device__ static constexpr int wk_iq_direct_shmem(int warps, int grid_bytes) {
+    return WK_MMQ_STAGE_TILES * WK_MMQ_TILE_TOKENS * 272 + warps * 16 * 8 + grid_bytes;
+}
+
+// 直接按 mma A fragment 的 (row, quant-chunk) 归属解权重：每 lane 只算自己
+// 需要的 p[q]/p[4+q]，不再经过 shared sA 与 ldmatrix。shared 从 50 KiB 降到
+// ~11 KiB，并去掉每个超块的权重 shared 读写。
+template <class T, int NWARPS, bool full_panel, int MT = WK_MMQ_MAX_TILES>
+__device__ __forceinline__ void wk_iq_panel_direct(const unsigned char *w, const unsigned char *xq,
+                                                   float *out, int rows, int cols, int tokens, int tpt) {
+    constexpr int OUT_SCALE_Q = T::out_scale_q;
+    constexpr int OUT_SCALE_DEN = T::out_scale_den;
+    constexpr int TT = WK_MMQ_TILE_TOKENS;
+    constexpr int NSTG = WK_MMQ_STAGE_TILES;
+    constexpr int NT = TT / 8;
+    constexpr int NACC = 4 * NT;
+    constexpr int SB_PAD = 16;
+    constexpr int SBT_STRIDE = 256 + SB_PAD;
+    constexpr int SB_BYTES = NSTG * TT * SBT_STRIDE;
+    const int nblk = cols / 256;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int r0 = blockIdx.x * (NWARPS * 16) + warp * 16;
+    const int row_lo = lane >> 2;
+    const int row_hi = row_lo + 8;
+    const int q = lane & 3;
+    const size_t row_stride = (size_t)nblk * (size_t)T::block_bytes;
+
+    extern __shared__ __align__(16) int8_t smem_dyn[];
+    int8_t *sB = smem_dyn;
+    signed char *sLs = reinterpret_cast<signed char *>(sB + SB_BYTES);
+    uint32_t *sGrid = reinterpret_cast<uint32_t *>(sLs + NWARPS * 16 * 8);
+    using GridCache = WKIqGridCache<T>;
+    if constexpr (GridCache::enabled) {
+        const uint32_t *gsrc = GridCache::src();
+        for (int i = (int)threadIdx.x; i < GridCache::count; i += (int)blockDim.x)
+            sGrid[i] = gsrc[i];
+        __syncthreads();
+    }
+    const uint32_t *grid_ptr = GridCache::enabled ? sGrid : nullptr;
+    signed char *ls_w = sLs + warp * 16 * 8;
+
+    const int ntiles = (tokens + TT - 1) / TT;
+    const int t_lo = (int)blockIdx.y * tpt;
+    const int t_hi = min(ntiles, t_lo + tpt);
+    const int t_end = min(t_hi, t_lo + MT);
+    float acc[MT][NACC];
+#pragma unroll
+    for (int t = 0; t < MT; ++t)
+#pragma unroll
+        for (int l = 0; l < NACC; ++l) acc[t][l] = 0.0f;
+
+    const int rlo_g = r0 + row_lo, rhi_g = r0 + row_hi;
+    const int safe_lo = (rlo_g < rows) ? rlo_g : 0;
+    const int safe_hi = (rhi_g < rows) ? rhi_g : 0;
+
+    for (int b = 0; b < nblk; ++b) {
+        const unsigned char *wblo = w + (size_t)safe_lo * row_stride + (size_t)b * T::block_bytes;
+        const unsigned char *wbhi = w + (size_t)safe_hi * row_stride + (size_t)b * T::block_bytes;
+        const float dx_lo = T::d_of(wblo);
+        const float dx_hi = T::d_of(wbhi);
+        wk_tile<16, 8, int> Af[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            int lo_q, lo_4q, lo_ls, hi_q, hi_4q, hi_ls;
+            T::chunk(wblo, g, q, lo_q, lo_ls, grid_ptr);
+            T::chunk(wblo, g, 4 + q, lo_4q, lo_ls, grid_ptr);
+            T::chunk(wbhi, g, q, hi_q, hi_ls, grid_ptr);
+            T::chunk(wbhi, g, 4 + q, hi_4q, hi_ls, grid_ptr);
+            Af[g].x[0] = lo_q;
+            Af[g].x[1] = hi_q;
+            Af[g].x[2] = lo_4q;
+            Af[g].x[3] = hi_4q;
+            if (q == 0) {
+                ls_w[row_lo * 8 + g] = (signed char)lo_ls;
+                ls_w[row_hi * 8 + g] = (signed char)hi_ls;
+            }
+        }
+
+#pragma unroll
+        for (int ts = 0; ts < MT; ts += NSTG) {
+            if (!full_panel && t_lo + ts >= t_end) break;
+            const int tb_s = (t_lo + ts) * TT;
+            {
+                const int tid = (int)threadIdx.x;
+                const int nt = (int)blockDim.x;
+                constexpr int CHUNK = 16;
+                for (int i = tid * CHUNK; i < NSTG * TT * 256; i += nt * CHUNK) {
+                    const int trow = i >> 8;
+                    const int tcol = i & 255;
+                    int *dst = (int *)(sB + trow * SBT_STRIDE + tcol);
+                    const bool valid = full_panel || tb_s + trow < tokens;
+                    if (valid) {
+                        const unsigned char *row =
+                            xq + (size_t)(tb_s + trow) * (size_t)nblk * 292 + (size_t)b * 292 + 4;
+                        if (tcol == 0) *(float *)(sB + trow * SBT_STRIDE + 256) = wk_q8k_d(row - 4);
+                        const int *src = (const int *)(row + tcol);
+                        dst[0] = src[0];
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                        dst[3] = src[3];
+                    } else {
+                        dst[0] = dst[1] = dst[2] = dst[3] = 0;
+                        if (tcol == 0) *(float *)(sB + trow * SBT_STRIDE + 256) = 0.0f;
+                    }
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int su = 0; su < NSTG; ++su) {
+                const int ti = ts + su;
+                if (!full_panel && ti >= t_end - t_lo) break;
+                int8_t *sBs = sB + (size_t)(su * TT) * SBT_STRIDE;
+                int isum[NACC];
+#pragma unroll
+                for (int l = 0; l < NACC; ++l) isum[l] = 0;
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const int lsg_lo = (int)ls_w[row_lo * 8 + g];
+                    const int lsg_hi = (int)ls_w[row_hi * 8 + g];
+#pragma unroll
+                    for (int n = 0; n < NT; ++n) {
+                        wk_tile<8, 8, int> B_frag;
+                        wk_tile<16, 8, int> D;
+                        wk_mma::load_ldmatrix(B_frag,
+                            (const int *)(sBs + ((size_t)n * 8) * SBT_STRIDE) + g * 8,
+                            SBT_STRIDE / 4);
+                        wk_mma::mma(D, Af[g], B_frag);
+                        isum[n * 4 + 0] += lsg_lo * D.x[0];
+                        isum[n * 4 + 1] += lsg_lo * D.x[1];
+                        isum[n * 4 + 2] += lsg_hi * D.x[2];
+                        isum[n * 4 + 3] += lsg_hi * D.x[3];
+                    }
+                }
+#pragma unroll
+                for (int n = 0; n < NT; ++n) {
+                    const int tkn0 = n * 8 + ((lane & 3) * 2);
+                    const int tkn1 = tkn0 + 1;
+                    const float dy0 = *(const float *)(sBs + tkn0 * SBT_STRIDE + 256);
+                    const float dy1 = *(const float *)(sBs + tkn1 * SBT_STRIDE + 256);
+                    const float sc_f = (float)OUT_SCALE_Q / (float)OUT_SCALE_DEN;
+                    {
+                        const float d = __fmul_rn(dx_lo, dy0);
+                        acc[ti][n * 4 + 0] = __fadd_rn(acc[ti][n * 4 + 0], __fmul_rn(__fmul_rn(d, (float)isum[n * 4 + 0]), sc_f));
+                    }
+                    {
+                        const float d = __fmul_rn(dx_lo, dy1);
+                        acc[ti][n * 4 + 1] = __fadd_rn(acc[ti][n * 4 + 1], __fmul_rn(__fmul_rn(d, (float)isum[n * 4 + 1]), sc_f));
+                    }
+                    {
+                        const float d = __fmul_rn(dx_hi, dy0);
+                        acc[ti][n * 4 + 2] = __fadd_rn(acc[ti][n * 4 + 2], __fmul_rn(__fmul_rn(d, (float)isum[n * 4 + 2]), sc_f));
+                    }
+                    {
+                        const float d = __fmul_rn(dx_hi, dy1);
+                        acc[ti][n * 4 + 3] = __fadd_rn(acc[ti][n * 4 + 3], __fmul_rn(__fmul_rn(d, (float)isum[n * 4 + 3]), sc_f));
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int ti = 0; ti < MT; ++ti) {
+        const int t = t_lo + ti;
+        if (!full_panel && t >= t_end) break;
+        const int tb = t * TT;
+#pragma unroll
+        for (int n = 0; n < NT; ++n)
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const int mp = wk_tile<16, 8, int>::get_i(l);
+                const int np = wk_tile<16, 8, int>::get_j(l);
+                const int route = tb + n * 8 + np;
+                if (full_panel || (route < tokens && r0 + mp < rows)) {
                     out[(size_t)route * (size_t)rows + (size_t)(r0 + mp)] = acc[ti][n * 4 + l];
                 }
             }
@@ -3548,15 +4255,36 @@ static cudaError_t mmq_mma_iq_launch(const unsigned char *d_w, const unsigned ch
     //
     // (K side of the same coin: raising the chunk 128 -> 1024 in engine.zig is
     // worth +18% and the two combine, 170.3 -> 233.7.)
-    static int j_env = -2;
-    if (j_env == -2) { const char* e = getenv("WUKONG_CUDA_MMQ_J"); j_env = e ? atoi(e) : 128; }
-    // Tile unit is WK_MMQ_TILE_TOKENS tokens, not 8: the kernel sizes its
-    // acc[] and its t_lo/t_hi from the same constant, so a launcher that
-    // computed tiles at 8/tile would hand out twice the tpt the kernel
-    // expects and silently leave half of every block's token range uncomputed.
+    // 默认按块数自适应 token 分块：至少填满每 SM 一个 block，避免小行矩阵
+    // 只发出几十个 block 造成调度器 69% 时间无 warp 可发。
+    static int j_mode = -1;
+    static int j_val = 0;
+    if (j_mode < 0) {
+        const char* e = getenv("WUKONG_CUDA_MMQ_J");
+        if (!e) j_mode = 0;
+        else {
+            j_val = atoi(e);
+            j_mode = (j_val > 0) ? 1 : 2; // 1: 显式 token 宽, 2: 关闭切分
+        }
+    }
     constexpr int TPT = WK_MMQ_TILE_TOKENS;
     const int ntiles = (tokens + TPT - 1) / TPT;
-    int tiles_per_cta = j_env > 0 && j_env >= TPT ? j_env / TPT : ntiles;
+    int tiles_per_cta;
+    if (j_mode == 1) {
+        tiles_per_cta = (j_val >= TPT) ? j_val / TPT : ntiles;
+    } else if (j_mode == 2) {
+        tiles_per_cta = ntiles;
+    } else {
+        int sms = wk_gpu_sm_count();
+        if (sms <= 0) sms = 1;
+        const int rowtiles = (rows + rowtile - 1) / rowtile;
+        // 目标约每 SM 一个 block，并让各 token 块工作量均衡；无切分余量时
+        // tiles_per_cta 自然封顶到 ntiles。
+        int need_y = (sms + rowtiles - 1) / rowtiles;
+        if (need_y < 1) need_y = 1;
+        tiles_per_cta = (ntiles + need_y - 1) / need_y;
+    }
+    if (tiles_per_cta < 1) tiles_per_cta = 1;
     tiles_per_cta = min(tiles_per_cta, WK_MMQ_MAX_TILES);
     const dim3 grid((rows + rowtile - 1) / rowtile, (ntiles + tiles_per_cta - 1) / tiles_per_cta);
     const int threads = nw * WK_WARP;
@@ -3569,7 +4297,7 @@ static cudaError_t mmq_mma_iq_launch(const unsigned char *d_w, const unsigned ch
     // mismatch means either a uint32 under-allocation (launch failure, loud) or
     // unused tail (harmless).  cudaFuncSetAttribute is per template instance,
     // so it has to happen once per (type, warp) -- cached in a static.
-    const int shmem = (nw * 16 * 272) + (WK_MMQ_STAGE_TILES * WK_MMQ_TILE_TOKENS * 272) + (nw * 16 * 18 * 2) + wk_iq_grid_bytes(ttype);
+    const int shmem = (nw * 16 * 272) + (WK_MMQ_STAGE_TILES * WK_MMQ_TILE_TOKENS * 272) + (nw * 16 * 16) + wk_iq_grid_bytes(ttype);
     #define WK_IQ_ATTR(TP, W)                                                  \
         do {                                                                    \
             static bool done_##W = false;                                       \

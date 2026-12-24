@@ -2080,7 +2080,12 @@ fn buildMonitorSessionLines(
     defer allocator.free(samp_text);
     try pushKV(allocator, &lines, tr(lang, "采样", "Sampling"), samp_text, label_w, max_val, lbl, val, ell);
 
-    const lim_text = if (lang == .zh)
+    const lim_text = if (scene.stats.max_tokens == 0)
+        (if (lang == .zh)
+            try std.fmt.allocPrint(allocator, "种子 {d}  最大 自动", .{scene.sampling.seed})
+        else
+            try std.fmt.allocPrint(allocator, "seed {d}  max auto", .{scene.sampling.seed}))
+    else if (lang == .zh)
         try std.fmt.allocPrint(allocator, "种子 {d}  最大 {d}", .{ scene.sampling.seed, scene.stats.max_tokens })
     else
         try std.fmt.allocPrint(allocator, "seed {d}  max {d}", .{ scene.sampling.seed, scene.stats.max_tokens });
@@ -2864,7 +2869,12 @@ fn buildSessionLines(
     });
     try add(allocator, &lines, tr(lang, "采样", "Sampling"), samp, lbl, val, max_val, glyphs.ellipsis());
 
-    const seed_buf = if (lang == .zh)
+    const seed_buf = if (scene.stats.max_tokens == 0)
+        (if (lang == .zh)
+            try std.fmt.allocPrint(allocator, "种子 {d}  最大 自动", .{scene.sampling.seed})
+        else
+            try std.fmt.allocPrint(allocator, "seed {d}  max auto", .{scene.sampling.seed}))
+    else if (lang == .zh)
         try std.fmt.allocPrint(allocator, "种子 {d}  最大 {d}", .{ scene.sampling.seed, scene.stats.max_tokens })
     else
         try std.fmt.allocPrint(allocator, "seed {d}  max {d}", .{ scene.sampling.seed, scene.stats.max_tokens });
@@ -3034,7 +3044,7 @@ fn drawHelp(
         .{ .k = "  /topk N", .zh = "Top-k 截断（0 = 关闭）", .en = "Top-k cutoff (0 = off)" },
         .{ .k = "  /topp F", .zh = "Top-p 截断（0..1；区间外关闭）", .en = "Nucleus cutoff (0..1; off outside)" },
         .{ .k = "  /seed N", .zh = "随机种子", .en = "PRNG seed" },
-        .{ .k = "  /n N", .zh = "每次回复最大 token 数", .en = "Max new tokens per reply" },
+        .{ .k = "  /n N", .zh = "每次回复最大 token 数（0 = 不限制）", .en = "Max new tokens per reply (0 = no cap)" },
         .{ .k = "  /help", .zh = "显示帮助", .en = "Show this help" },
         .{ .k = "  /quit", .zh = "退出 TUI", .en = "Leave the TUI" },
     };

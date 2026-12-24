@@ -66,6 +66,8 @@ pub const Config = struct {
     logit_softcap: f32 = 20,
     logit_scale: f32 = 1.0,
     eos_token_id: u32 = 200001,
+    /// 会话回合终止 token `<|eot|>`；模型在最终回复末尾生成它。
+    eot_token_id: u32 = 200008,
 
     pub fn qDim(self: Config) usize {
         return @as(usize, self.n_heads) * self.head_dim;
@@ -75,6 +77,9 @@ pub const Config = struct {
     }
     pub fn gqa(self: Config) usize {
         return self.n_heads / self.n_kv_heads;
+    }
+    pub fn isStop(self: Config, token: u32) bool {
+        return token == self.eos_token_id or token == self.eot_token_id;
     }
 };
 
@@ -102,6 +107,7 @@ fn parseConfig(alloc: std.mem.Allocator, loaded: *const model_source.ModelSource
     if (loaded.infoFloat("final_logit_softcapping")) |x| c.logit_softcap = @floatCast(x);
     if (loaded.infoFloat("logit_scale")) |x| c.logit_scale = @floatCast(x);
     if (loaded.stopTokenId()) |x| c.eos_token_id = x;
+    if (loaded.eotTokenId()) |x| c.eot_token_id = x;
     if (c.n_heads == 0 or c.n_kv_heads == 0 or c.n_heads % c.n_kv_heads != 0) return error.BadConfig;
     if (c.head_dim == 0 or c.head_dim % 2 != 0) return error.BadConfig;
 
@@ -1391,6 +1397,7 @@ pub const Engine = struct {
 
     pub fn driver(e: *Engine) common.Driver {
         driver_ops.eos_id = e.cfg.eos_token_id;
+        driver_ops.eot_id = e.cfg.eot_token_id;
         return .{ .ctx = e, .ops = &driver_ops };
     }
 
@@ -1489,7 +1496,7 @@ pub const Engine = struct {
                 hit_limit = true;
                 break;
             }
-            if (next == e.cfg.eos_token_id) {
+            if (e.cfg.isStop(next)) {
                 eos = true;
                 break;
             }
@@ -1544,7 +1551,7 @@ pub const Engine = struct {
             };
             if (spec_prof) ns_ingest += t_ing.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             for (chain[0..m]) |tok| {
-                if (tok == e.cfg.eos_token_id) {
+                if (e.cfg.isStop(tok)) {
                     eos = true;
                     break :outer;
                 }
@@ -1623,7 +1630,7 @@ pub const Engine = struct {
                 hit_limit = true;
                 break;
             }
-            if (next == e.cfg.eos_token_id) {
+            if (e.cfg.isStop(next)) {
                 eos = true;
                 break;
             }
