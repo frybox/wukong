@@ -422,6 +422,12 @@ static int launch_tokens(const unsigned char *w, const unsigned char *x, float *
     if constexpr (TYPE == WK_TT_IQ3_XXS || TYPE == WK_TT_IQ3_S) {
         if (tokens == 3) return launch_rows<TYPE, 3, 2>(w, x, out, rows, cols, stream);
         if (tokens == 4) return launch_rows<TYPE, 4, 2>(w, x, out, rows, cols, stream);
+        // 推测验证默认一次提交 5 行（1 个确定 token + 4 个草稿），同样受益于
+        // 激活复用：旧 small 内核在此宽度约 700 GB/s，行复用路径可到 850+ GB/s。
+        if (tokens == 5) return launch_rows<TYPE, 5, 2>(w, x, out, rows, cols, stream);
+        if (tokens == 6) return launch_rows<TYPE, 6, 2>(w, x, out, rows, cols, stream);
+        if (tokens == 7) return launch_rows<TYPE, 7, 1>(w, x, out, rows, cols, stream);
+        if (tokens == 8) return launch_rows<TYPE, 8, 1>(w, x, out, rows, cols, stream);
     } else if constexpr (TYPE == WK_TT_IQ2_S || TYPE == WK_TT_IQ2_XXS || TYPE == WK_TT_IQ2_XS) {
         if (tokens == 2) return launch_rows<TYPE, 2, 2>(w, x, out, rows, cols, stream);
         if (tokens == 3) return launch_rows<TYPE, 3, 4>(w, x, out, rows, cols, stream);
