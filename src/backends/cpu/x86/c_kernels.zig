@@ -18,6 +18,7 @@ extern fn cpu_has_avx512_vbmi() c_int;
 extern fn cpu_has_fma() c_int;
 extern fn cpu_has_f16c() c_int;
 extern fn cpu_has_ssse3() c_int;
+extern fn cpu_has_bmi2() c_int;
 extern fn cpu_get_features_string() [*:0]const u8;
 
 // 256-element IQ dot-product kernels (Q8_K activation)
@@ -93,6 +94,7 @@ pub fn cpuHasAvx512Vbmi() bool { return cpu_has_avx512_vbmi() != 0; }
 pub fn cpuHasFma() bool { return cpu_has_fma() != 0; }
 pub fn cpuHasF16c() bool { return cpu_has_f16c() != 0; }
 pub fn cpuHasSsse3() bool { return cpu_has_ssse3() != 0; }
+pub fn cpuHasBmi2() bool { return cpu_has_bmi2() != 0; }
 pub fn featuresString() []const u8 { return std.mem.span(cpu_get_features_string()); }
 
 /// CPU feature detection results

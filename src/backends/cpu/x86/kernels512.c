@@ -27,6 +27,7 @@
 #include <string.h>
 #include <immintrin.h>
 #include "cpu_caps.h"
+#include "iq_tables.h"
 
 /* Exact f16 -> f32, byte-identical to kernels32.c k32_f16_to_f32. */
 static inline float k512_f16_to_f32(uint16_t h) {
@@ -81,6 +82,118 @@ float k512_q8_0_q8_0_vnni(int n, const void* vx, const void* vy) {
     return sumf;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* AVX-512BW/VNNI + BMI2 IQ1 系列（Q8_K 激活）                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint16_t d;
+    uint8_t  qs[32];
+    uint16_t qh[8];
+} k512_block_iq1_s;
+
+typedef struct {
+    uint8_t qs[32];
+    uint8_t qh[16];
+    uint8_t scales[8];
+} k512_block_iq1_m;
+
+static inline uint32_t k512_ld_u32(const void* p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+static inline uint16_t k512_ld_u16(const void* p) {
+    uint16_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+static inline int16_t k512_ld_i16(const void* p) {
+    int16_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+static inline float k512_ld_f32(const void* p) {
+    float v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((aligned(64)))
+static const uint16_t k512_iq1m_scale_idx[32] = {
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3,
+};
+
+__attribute__((target("bmi2")))
+float iq1_m_q8_k_avx512(int n, const void* vx, const void* vy) {
+    const k512_block_iq1_m* x = (const k512_block_iq1_m*)vx;
+    const uint8_t* y = (const uint8_t*)vy;
+    const int nb = n / 256;
+    const __m512i ones8 = _mm512_set1_epi8(1);
+    const __m512i scale_idx = _mm512_load_si512((const void*)k512_iq1m_scale_idx);
+    __m512 accf1 = _mm512_setzero_ps();
+    __m512 accf2 = _mm512_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb = (const uint8_t*)&x[i];
+        const uint8_t* q8b = y + (size_t)i * 292 + 4;
+        const uint8_t* qs = xb;
+        const uint8_t* qh = xb + 32;
+        const uint8_t* scales = xb + 48;
+        __m512i acc1 = _mm512_setzero_si512();
+        __m512i acc2 = _mm512_setzero_si512();
+        for (int ci = 0; ci < 4; ++ci) {
+            const uint64_t p0 = _pdep_u64(k512_ld_u32(qs + 8 * ci), 0x00ff00ff00ff00ffULL)
+                              | _pdep_u64(k512_ld_u16(qh + 4 * ci) & 0x7777, 0x0f000f000f000f00ULL);
+            const uint64_t p1 = _pdep_u64(k512_ld_u32(qs + 8 * ci + 4), 0x00ff00ff00ff00ffULL)
+                              | _pdep_u64(k512_ld_u16(qh + 4 * ci + 2) & 0x7777, 0x0f000f000f000f00ULL);
+            const __m512i q1b = _mm512_set_epi64(
+                (long long)iq1s_grid[(uint16_t)(p1 >> 48)],
+                (long long)iq1s_grid[(uint16_t)(p1 >> 32)],
+                (long long)iq1s_grid[(uint16_t)(p1 >> 16)],
+                (long long)iq1s_grid[(uint16_t)p1],
+                (long long)iq1s_grid[(uint16_t)(p0 >> 48)],
+                (long long)iq1s_grid[(uint16_t)(p0 >> 32)],
+                (long long)iq1s_grid[(uint16_t)(p0 >> 16)],
+                (long long)iq1s_grid[(uint16_t)p0]);
+            const __m512i q8v = _mm512_loadu_si512((const void*)(q8b + 64 * ci));
+            const __m512i absq = _mm512_and_si512(q1b, ones8);
+            const __mmask64 neg = _mm512_movepi8_mask(q1b);
+            const __m512i sy = _mm512_mask_sub_epi8(q8v, neg, _mm512_setzero_si512(), q8v);
+            const __m512i dot16 = _mm512_maddubs_epi16(absq, sy);
+
+            const uint16_t sc = k512_ld_u16(scales + 2 * ci);
+            const uint64_t lp = (_pdep_u64(sc & 0x0fff, 0x0007000700070007ULL) << 1)
+                              + 0x0001000100010001ULL;
+            const __m512i sraw = _mm512_castsi128_si512(_mm_cvtsi64_si128((long long)lp));
+            const __m512i scalev = _mm512_permutexvar_epi16(scale_idx, sraw);
+
+            acc1 = _mm512_add_epi32(acc1, _mm512_madd_epi16(dot16, scalev));
+
+            const uint8_t s8 = (uint8_t)_pext_u32(k512_ld_u32(qh + 4 * ci), 0x88888888u);
+            const uint64_t dmask = _pdep_u64(s8, 0x0101010101010101ULL) * 0xffULL;
+            const __m512i zero = _mm512_setzero_si512();
+            const __m512i dprod = _mm512_mask_sub_epi8(q8v, (__mmask64)dmask, zero, q8v);
+            const __m512i ddot16 = _mm512_maddubs_epi16(ones8, dprod);
+            acc2 = _mm512_add_epi32(acc2, _mm512_madd_epi16(ddot16, scalev));
+        }
+        uint16_t sc[4];
+        for (int j = 0; j < 4; ++j) sc[j] = k512_ld_u16(scales + 2 * j);
+        const uint16_t scale_u16 = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) |
+                                              ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+        const float d = k512_ld_f32(y + (size_t)i * 292) * k512_f16_to_f32(scale_u16);
+        const __m512 dv = _mm512_set1_ps(d);
+        accf1 = _mm512_fmadd_ps(dv, _mm512_cvtepi32_ps(acc1), accf1);
+        accf2 = _mm512_fmadd_ps(dv, _mm512_cvtepi32_ps(acc2), accf2);
+    }
+    return _mm512_reduce_add_ps(accf1) + 0.125f * _mm512_reduce_add_ps(accf2);
+}
+#endif
+
 #else
 /* This file is supposed to be compiled with AVX-512 VNNI enabled. Reaching
  * this branch means the build is misconfigured (that happened for real: a
@@ -103,4 +216,13 @@ float k512_q8_0_q8_0_vnni(int n, const void* vx, const void* vy) {
           "result.\n", stderr);
     abort();
 }
+
+#if defined(__x86_64__) || defined(_M_X64)
+float iq1_m_q8_k_avx512(int n, const void* vx, const void* vy) {
+    (void)n; (void)vx; (void)vy;
+    fputs("qwen35: FATAL: IQ1 AVX-512 kernel built without AVX-512 VNNI\n", stderr);
+    abort();
+}
+#endif
+
 #endif

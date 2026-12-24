@@ -11,6 +11,7 @@
 //! 或后端 matvec 完成。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const gguf = @import("../gguf.zig");
 const model_source = @import("../model_source.zig");
 const backend = @import("../backend.zig");
@@ -21,6 +22,7 @@ const Sampler = @import("../sampler.zig").Sampler;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Bytes = []const u8;
+extern "c" fn madvise(address: *anyopaque, length: usize, advice: c_int) c_int;
 const Matrix = backend.Matrix;
 
 fn ci(x: usize) c_int {
@@ -654,7 +656,81 @@ fn matrixFromView(o: *backend.MatvecContext, tv: model_source.TensorView, cols: 
     if (tv.data.len < need) return error.InvalidMatrixShape;
     const data = tv.data[0..need];
     const dev = if (upload) try o.upload(data) else null;
+    if (upload and dev != null) discardMappedPages(data);
     return .{ .bytes = data, .cols = cols, .rows = rows, .planes = planes, .kind = tv.ttype, .device = dev };
+}
+
+fn pageSize() usize {
+    return 4096;
+}
+
+/// 丢弃只读文件映射中已不再访问的干净页（仅 Linux/x86-64 启用）。
+fn discardMappedPages(data: []const u8) void {
+    if (comptime !(builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)) return;
+    if (data.len == 0) return;
+    const ps = pageSize();
+    const start = @intFromPtr(data.ptr);
+    const lo = start & ~(ps - 1);
+    const hi = (start + data.len + ps - 1) & ~(ps - 1);
+    _ = madvise(@ptrFromInt(lo), hi - lo, 4); // MADV_DONTNEED
+}
+
+fn discardRowPage(table: []const u8, row: u64, row_bytes: usize) void {
+    if (comptime !(builtin.os.tag == .linux and builtin.cpu.arch == .x86_64)) return;
+    const off = @as(usize, @intCast(row)) * row_bytes;
+    if (off >= table.len) return;
+    const len = @min(row_bytes, table.len - off);
+    discardMappedPages(table[off..][0..len]);
+}
+
+fn availableMemBytes(io: Io, a: A) ?u64 {
+    if (comptime builtin.os.tag != .linux) return null;
+    const text = Io.Dir.cwd().readFileAlloc(io, "/proc/meminfo", a, .limited(64 << 10)) catch return null;
+    defer a.free(text);
+    var it = std.mem.tokenizeScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "MemAvailable:")) {
+            var tok = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \t");
+            const kb_s = tok.next() orelse return null;
+            const kb = std.fmt.parseInt(u64, kb_s, 10) catch return null;
+            return kb * 1024;
+        }
+    }
+    return null;
+}
+
+const PreloadRange = struct { data: []const u8 };
+const PreloadCtx = struct { ranges: []const PreloadRange };
+fn preloadRange(ctx: *anyopaque, idx: usize) void {
+    const self: *PreloadCtx = @ptrCast(@alignCast(ctx));
+    const d = self.ranges[idx].data;
+    if (d.len == 0) return;
+    const ps = pageSize();
+    const vp: [*]const volatile u8 = @ptrCast(d.ptr);
+    var i: usize = 0;
+    while (i < d.len) : (i += ps) _ = vp[i];
+}
+
+fn preloadExpertRanges(e: *Engine, ranges: []const PreloadRange) bool {
+    if (ranges.len == 0) return false;
+    const force = @import("../process_env.zig").get("WUKONG_PRELOAD_EXPERTS");
+    var do_it = false;
+    if (force) |v| {
+        do_it = !std.mem.eql(u8, v, "0");
+    } else if (availableMemBytes(e.io, e.arena.allocator())) |avail| {
+        var total: u64 = 0;
+        for (e.layers) |lw| {
+            total += lw.gate_exps.bytes.len;
+            total += lw.up_exps.bytes.len;
+            total += lw.down_exps.bytes.len;
+        }
+        // 专家页占满内存时预读会抖动；只在略超可用内存时也预热（其余可回收页让位）。
+        do_it = avail > 0 and total <= avail + avail / 16;
+    }
+    if (!do_it) return false;
+    var ctx = PreloadCtx{ .ranges = ranges };
+    e.hostCtx().parallelMapWithMinChunk(&ctx, preloadRange, ranges.len, 1);
+    return true;
 }
 
 const Loader = struct {
@@ -739,10 +815,13 @@ pub const Engine = struct {
     scratch: Scratch,
     logits: []f32,
     sample_scratch: []f32,
+    /// 专家页已预热且模型基本装进 RAM 时，读完 Engram 行即丢页，避免挤占专家页缓存。
+    engram_drop: bool = false,
 
     pub fn load(e: *Engine, parent: A, path: Bytes, io: Io, threads: usize, kind: backend.Kind, kv_type: backend.KvType, context_size: ?u32) !void {
         _ = kv_type;
         e.host_o = null;
+        e.engram_drop = false;
         e.arena = .init(parent);
         errdefer e.arena.deinit();
         const a = e.arena.allocator();
@@ -1066,6 +1145,25 @@ pub const Engine = struct {
         e.sample_scratch = try a.alloc(f32, cfg.vocab);
         @memset(e.logits, 0);
         @memset(e.sample_scratch, 0);
+
+        // 专家常驻内存：模型能装下 RAM 时预热所有路由专家页，避免首轮 token 逐页从盘上读。
+        {
+            var ranges: std.ArrayList(PreloadRange) = .empty;
+            const chunk: usize = 256 << 10;
+            for (e.layers) |lw| {
+                inline for (.{ lw.gate_exps, lw.up_exps, lw.down_exps }) |m| {
+                    var off: usize = 0;
+                    while (off < m.bytes.len) {
+                        const n = @min(chunk, m.bytes.len - off);
+                        try ranges.append(a, .{ .data = m.bytes[off..][0..n] });
+                        off += n;
+                    }
+                }
+            }
+            e.engram_drop = preloadExpertRanges(e, ranges.items);
+            a.free(ranges.items);
+            // n_layers*3 的矩阵若全是 0 字节不需要预热。
+        }
     }
 
     pub fn deinit(e: *Engine) void {
@@ -1172,9 +1270,21 @@ pub const Engine = struct {
             }
         }
         const ehd = ec.head_dim;
-        for (0..cols) |c| {
-            const out = e.scratch.engram_row[c * ehd ..][0..ehd];
-            e.engramDecodeRow(eg, e.scratch.hash_rows[c], out);
+        const EngrCtx = struct {
+            e: *Engine,
+            eg: *const EngramLayer,
+            ehd: usize,
+            fn run(ctx: *anyopaque, c: usize) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const out = self.e.scratch.engram_row[c * self.ehd ..][0..self.ehd];
+                self.e.engramDecodeRow(self.eg, self.e.scratch.hash_rows[c], out);
+            }
+        };
+        var ectx = EngrCtx{ .e = e, .eg = eg, .ehd = ehd };
+        e.hostCtx().parallelMapWithMinChunk(&ectx, EngrCtx.run, cols, 1);
+        // Engram 表远大于常驻专家区：读完即丢页，避免它在页缓存里挤掉专家权重。
+        if (e.engram_drop) {
+            for (0..cols) |c| discardRowPage(eg.table, e.scratch.hash_rows[c], eg.row_bytes);
         }
         _ = lw;
         try e.apply(eg.kv, e.scratch.engram_kv[0 .. (cfg.hc + 1) * cfg.dim], e.scratch.engram_row[0 .. cols * ehd], 0);

@@ -30,6 +30,7 @@ static int force_mask_vbmi        = 0;
 static int force_mask_fma         = 0;
 static int force_mask_f16c        = 0;
 static int force_mask_ssse3       = 0;
+static int force_mask_bmi2        = 0;
 
 static void cpu_caps_apply_env(void) {
     const char* e = getenv("WUKONG_FORCE_SCALAR");
@@ -45,9 +46,10 @@ static void cpu_caps_apply_env(void) {
     if (strstr(e, "fma"))      force_mask_fma     = 1;
     if (strstr(e, "f16c"))     force_mask_f16c    = 1;
     if (strstr(e, "ssse3"))    force_mask_ssse3   = 1;
+    if (strstr(e, "bmi2"))     force_mask_bmi2    = 1;
     if (strstr(e, "all"))      force_mask_avx2 = force_mask_avx512f = force_mask_avx512bw =
                               force_mask_avx512vl = force_mask_avx512dq = force_mask_vnni =
-                              force_mask_vbmi = force_mask_fma = force_mask_f16c = force_mask_ssse3 = 1;
+                              force_mask_vbmi = force_mask_fma = force_mask_f16c = force_mask_ssse3 = force_mask_bmi2 = 1;
 }
 
 /* CPUID wrapper for x86-64 (inline asm, no GCC built-ins) */
@@ -81,6 +83,7 @@ static int avx512_vbmi_cached = -1;
 static int fma_cached         = -1;
 static int f16c_cached        = -1;
 static int ssse3_cached       = -1;
+static int bmi2_cached        = -1;
 
 /* One CPUID leaf-7 probe fills every leaf-7 feature at once. */
 __attribute__((constructor)) static void cpu_caps_init(void) {
@@ -113,6 +116,7 @@ __attribute__((constructor)) static void cpu_caps_init(void) {
     ssse3_cached = (one[2] >> 9)  & 1;
     fma_cached   = ymm_ok && ((one[2] >> 12) & 1);
     f16c_cached  = ymm_ok && ((one[2] >> 29) & 1);
+    bmi2_cached  = (ebx >> 8) & 1;   /* leaf7 EBX bit8 */
 
     /* Apply WUKONG_FORCE_SCALAR LAST, after every bit has been probed.
      * This ran here-but-never-actually-happened before: cpu_caps_apply_env()
@@ -131,6 +135,7 @@ __attribute__((constructor)) static void cpu_caps_init(void) {
     if (force_mask_fma)         fma_cached         = 0;
     if (force_mask_f16c)        f16c_cached        = 0;
     if (force_mask_ssse3)       ssse3_cached       = 0;
+    if (force_mask_bmi2)        bmi2_cached        = 0;
 
     /* AVX-512 features are only reachable when the 512-bit state is on; keep
      * the dependency invariant the probe built (avx512*_cached implies
@@ -154,6 +159,7 @@ int cpu_has_avx512_vbmi(void) { return avx512_vbmi_cached < 0 ? (cpu_caps_init()
 int cpu_has_fma(void)         { return fma_cached < 0 ? (cpu_caps_init(), fma_cached) : fma_cached; }
 int cpu_has_f16c(void)        { return f16c_cached < 0 ? (cpu_caps_init(), f16c_cached) : f16c_cached; }
 int cpu_has_ssse3(void)       { return ssse3_cached < 0 ? (cpu_caps_init(), ssse3_cached) : ssse3_cached; }
+int cpu_has_bmi2(void)        { return bmi2_cached < 0 ? (cpu_caps_init(), bmi2_cached) : bmi2_cached; }
 
 const char* cpu_get_features_string(void) {
     static char buf[128];

@@ -80,6 +80,12 @@ int cpu_has_f16c(void);
 int cpu_has_ssse3(void);
 
 /**
+ * @brief 检查 CPU 是否支持 BMI2（pdep/pext）。
+ * @return 支持返回 1，否则返回 0。
+ */
+int cpu_has_bmi2(void);
+
+/**
  * @brief Get a string describing the CPU features.
  * @return A static string describing detected CPU features.
  */
