@@ -34,6 +34,7 @@
 #include "iq_tables.h"
 #include <string.h>
 #include <math.h>
+#include <float.h>
 #include "cpu_caps.h"
 
 #if defined(__AVX2__)
@@ -862,7 +863,7 @@ static float k256_q6_k_q8_k_avx2(int n, const uint8_t * vx, const uint8_t * vy)
 /* Q8_K activation quantizer (port of quantizeQ8_K in act.zig)        */
 /* ------------------------------------------------------------------ */
 
-void quantize_q8_K(int n, const float * x, uint8_t * out)
+static void k256_quantize_q8_K_scalar(int n, const float * x, uint8_t * out)
 {
     for (int i = 0; i < n; i += 256) {
         uint8_t * o = out + (size_t)(i / 256) * 292;
@@ -893,6 +894,94 @@ void quantize_q8_K(int n, const float * x, uint8_t * out)
         for (int g = 0; g < 16; g++)
             memcpy(o + 260 + g * 2, &gsum[g], sizeof gsum[g]);
     }
+}
+
+#if defined(__AVX2__)
+/* 与标量路径逐字节一致：roundf 是 half-away-from-zero，最近偶数舍入
+ * 只在平局处差 1；平局且舍入方向朝零时补上 sign(v)。amax 用比较后
+ * blend 以跳过 NaN（与标量 `a > amax` 一致）。 */
+__attribute__((target("avx2")))
+static void k256_quantize_q8_K_avx2(int n, const float * x, uint8_t * out)
+{
+    const __m256 signmask = _mm256_set1_ps(-0.0f);
+    const __m256 half = _mm256_set1_ps(0.5f);
+    const __m256 zero_ps = _mm256_setzero_ps();
+    const __m256 fltmax = _mm256_set1_ps(FLT_MAX);
+    const __m256i plus1 = _mm256_set1_epi32(1);
+    const __m256i minus1 = _mm256_set1_epi32(-1);
+    const __m256i i127 = _mm256_set1_epi32(127);
+    const __m256i im127 = _mm256_set1_epi32(-127);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (int i = 0; i < n; i += 256) {
+        uint8_t * o = out + (size_t)(i / 256) * 292;
+        const float * xb = x + i;
+        __m256 vmax = _mm256_setzero_ps();
+        for (int k = 0; k < 256; k += 8) {
+            const __m256 v = _mm256_loadu_ps(xb + k);
+            const __m256 a = _mm256_andnot_ps(signmask, v);
+            vmax = _mm256_blendv_ps(vmax, a, _mm256_cmp_ps(a, vmax, _CMP_GT_OQ));
+        }
+        float amax_v[8];
+        _mm256_storeu_ps(amax_v, vmax);
+        float amax = 0.0f;
+        for (int k = 0; k < 8; k++) if (amax_v[k] > amax) amax = amax_v[k];
+        const float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+        const float inv = amax > 0.0f ? 1.0f / scale : 0.0f;
+        memcpy(o, &scale, sizeof scale);
+        const __m256 vinv = _mm256_set1_ps(inv);
+        int16_t gsum[16];
+        for (int k = 0; k < 256; k += 32) {
+            __m256i qi[4];
+            for (int c = 0; c < 4; c++) {
+                const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(xb + k + c * 8), vinv);
+                __m256i q = _mm256_cvtps_epi32(v);
+                const __m256 frac = _mm256_sub_ps(v, _mm256_cvtepi32_ps(q));
+                const __m256 tie = _mm256_cmp_ps(_mm256_andnot_ps(signmask, frac), half, _CMP_EQ_OQ);
+                const __m256 same = _mm256_cmp_ps(_mm256_xor_ps(frac, v), zero_ps, _CMP_GE_OQ);
+                const __m256i delta = _mm256_blendv_epi8(
+                    plus1, minus1, _mm256_castps_si256(_mm256_cmp_ps(v, zero_ps, _CMP_LT_OQ)));
+                const __m256i need = _mm256_and_si256(_mm256_castps_si256(tie), _mm256_castps_si256(same));
+                q = _mm256_add_epi32(q, _mm256_and_si256(delta, need));
+                const __m256 nan = _mm256_cmp_ps(v, v, _CMP_UNORD_Q);
+                const __m256 pinf = _mm256_cmp_ps(v, fltmax, _CMP_GT_OQ);
+                const __m256 ninf = _mm256_cmp_ps(v, _mm256_sub_ps(zero_ps, fltmax), _CMP_LT_OQ);
+                q = _mm256_blendv_epi8(q, i127, _mm256_castps_si256(_mm256_or_ps(nan, pinf)));
+                q = _mm256_blendv_epi8(q, im127, _mm256_castps_si256(ninf));
+                q = _mm256_max_epi32(q, im127);
+                q = _mm256_min_epi32(q, i127);
+                qi[c] = q;
+            }
+            const __m256i p01 = _mm256_packs_epi32(qi[0], qi[1]);
+            const __m256i p23 = _mm256_packs_epi32(qi[2], qi[3]);
+            const __m256i pk = _mm256_packs_epi16(p01, p23);
+            const __m256i bytes = _mm256_permutevar8x32_epi32(pk, perm);
+            _mm256_storeu_si256((__m256i *)(o + 4 + k), bytes);
+            const __m128i lo = _mm256_castsi256_si128(bytes);
+            const __m128i hi = _mm256_extracti128_si256(bytes, 1);
+            const __m128i bias = _mm_set1_epi8((char)0x80);
+            const __m128i z128 = _mm_setzero_si128();
+            const __m128i sl = _mm_sad_epu8(_mm_xor_si128(lo, bias), z128);
+            const __m128i sh = _mm_sad_epu8(_mm_xor_si128(hi, bias), z128);
+            const int s0 = (int)(_mm_cvtsi128_si64(sl) + _mm_extract_epi64(sl, 1)) - 16 * 128;
+            const int s1 = (int)(_mm_cvtsi128_si64(sh) + _mm_extract_epi64(sh, 1)) - 16 * 128;
+            gsum[k / 16] = (int16_t)s0;
+            gsum[k / 16 + 1] = (int16_t)s1;
+        }
+        for (int g = 0; g < 16; g++)
+            memcpy(o + 260 + g * 2, &gsum[g], sizeof gsum[g]);
+    }
+}
+#endif
+
+void quantize_q8_K(int n, const float * x, uint8_t * out)
+{
+#if defined(__AVX2__)
+    if (cpu_has_avx2()) {
+        k256_quantize_q8_K_avx2(n, x, out);
+        return;
+    }
+#endif
+    k256_quantize_q8_K_scalar(n, x, out);
 }
 
 /* ------------------------------------------------------------------ */

@@ -1245,6 +1245,16 @@ extern "C" int wk_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
     if (info.block_elems == 0) return (int)cudaErrorInvalidValue;
     if (cols % info.block_elems != 0) return (int)cudaErrorInvalidValue;
 
+    // 小批量专用核（<=8 token）按权重只读一次展开，优于 mmq tile 的固定
+    // 16-token 填充成本，也优于 warp-per-row 的逐 token 重复读权重。
+    static const bool use_small = !getenv("WUKONG_CUDA_NOSPLIT") && !getenv("WUKONG_CUDA_SPLIT_TT") &&
+        !getenv("WUKONG_CUDA_SPLIT") && !getenv("WUKONG_CUDA_COOP_WARPS") &&
+        !getenv("WUKONG_CUDA_RPB") && !getenv("WUKONG_CUDA_MEMONLY") && !getenv("WUKONG_SPLITDBG");
+    if (tokens <= 8 && use_small && wk_gpu_cc() == 809) {
+        const int rc = wk_launch_small_matvec(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);
+        if (rc != -1) return rc;
+    }
+
     // SMALL BATCHES SKIP THE TILE.  The tile kernel stages a 16-row slab and runs
     // tensor-core mma over it, so it pays a fixed cost (staging + barriers + SM
     // drain) that only amortises once the batch fills the slab; the warp-per-row
@@ -1290,14 +1300,6 @@ extern "C" int wk_launch_mul_mat_vec(const void *d_w_v, const void *d_xq_v,
                 wk_k_q6k_matvec_warp<<<(rows + 3) / 4, 128, 0, stream>>>(d_w, d_xq, d_out, rows, cols);
             }
             return (int)cudaGetLastError();
-        }
-        // 保留显式内核调优开关；新布局仅在实测的 Ada 架构上默认启用。
-        static const bool use_small = !getenv("WUKONG_CUDA_NOSPLIT") && !getenv("WUKONG_CUDA_SPLIT_TT") &&
-            !getenv("WUKONG_CUDA_SPLIT") && !getenv("WUKONG_CUDA_COOP_WARPS") &&
-            !getenv("WUKONG_CUDA_RPB") && !getenv("WUKONG_CUDA_MEMONLY") && !getenv("WUKONG_SPLITDBG");
-        if (tokens <= 4 && use_small && wk_gpu_cc() == 809) {
-            const int rc = wk_launch_small_matvec(d_w, d_xq, d_out, rows, cols, tokens, ttype, stream);
-            if (rc != -1) return rc;
         }
         // K-split kernel first: it needs a type with a `_part` body and a block
         // whose sub-block count divides `SPLIT` evenly.  `wk_split()` returns
@@ -1538,9 +1540,9 @@ extern "C" int wk_launch_mul_mat_vec_w16(const void *d_w, const float *d_x,
     cudaStream_t stream = (cudaStream_t)stream_v;
     if (rows <= 0 || cols <= 0 || tokens <= 0) return (int)cudaSuccess;
     if (ttype != WK_TT_F16 && ttype != WK_TT_BF16) return (int)cudaErrorInvalidValue;
-    // Decode（及小批量 <= 8）：warp-per-row 协作核，合并读取；需要 4 元素对齐
+    // Decode（及小批量 <= 16）：warp-per-row 协作核，合并读取；需要 4 元素对齐
     // （uint2 权重 / float4 激活），模型所有投影宽度都是 4 的倍数。
-    if (tokens <= 8 && cols >= 64 && (cols & 3) == 0) {
+    if (tokens <= 16 && cols >= 64 && (cols & 3) == 0) {
         constexpr int kWarps = 4;
         const int blocks = (rows + kWarps - 1) / kWarps;
         wk_k_mul_mat_vec_w16_coop<kWarps><<<blocks, kWarps * 32, 0, stream>>>(

@@ -357,8 +357,11 @@ pub const Pool = struct {
     threads: []std.Thread = &.{},
     n: usize = 1,
     closed: std.atomic.Value(bool) = .init(false),
-    /// 空闲 worker 在进 futex 前的自旋次数；解码 GPU 阶段较长时会白耗功耗。
-    spin_limit: usize = 500_000,
+    /// 空闲 worker 在进 futex 前的自旋次数。混合路径里两次 CPU matvec
+    /// 之间常夹着 GPU 稠密/共享专家阶段（毫秒级），31 个 worker 若长时间
+    /// 自旋会占满物理核并压低全核频率；短暂自旋覆盖连续 CPU 调用，长间隔
+    /// 直接睡到 futex。`WUKONG_CPU_SPIN` 可覆盖。
+    spin_limit: usize = 2_000,
 };
 
 fn rowsOf(t: Task) usize {

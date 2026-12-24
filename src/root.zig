@@ -4,7 +4,7 @@
 
 const std = @import("std");
 
-pub const vision = @import("vision/qwen.zig");
+pub const vision = @import("vision/encoder.zig");
 pub const process_env = @import("process_env.zig");
 pub const gguf = @import("gguf.zig");
 pub const safetensors = @import("safetensors.zig");

@@ -160,9 +160,10 @@ const Service = struct {
             break :blk fallback;
         };
         const ids = try s.tok.encodeParts(a, parts);
-        const prepared = vision.prepare(a, s.encoder, ids, input.images, s.tok) catch |err| return problem(req, a, .bad_request, @errorName(err), anthropic);
+        const context_limit: usize = if (@TypeOf(e.*) == Engine) Engine.max_seq else e.limit;
+        const prepared = vision.prepare(a, s.encoder, ids, input.images, s.tok, context_limit) catch |err| return problem(req, a, .bad_request, @errorName(err), anthropic);
         const prompt = prepared.ids;
-        if (prompt.len == 0 or prompt.len >= (if (@TypeOf(e.*) == Engine) Engine.max_seq else e.limit)) return problem(req, a, .bad_request, "prompt exceeds model context", anthropic);
+        if (prompt.len == 0 or prompt.len >= context_limit) return problem(req, a, .bad_request, "prompt exceeds model context", anthropic);
         var nonce: [16]u8 = undefined;
         s.io.random(&nonce);
         const id = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "msg_") else if (is_response) @as(Bytes, "resp_") else @as(Bytes, "chatcmpl-"), &nonce });

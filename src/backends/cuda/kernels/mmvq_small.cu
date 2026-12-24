@@ -443,6 +443,18 @@ static int launch_tokens(const unsigned char *w, const unsigned char *x, float *
     case 4:
         launch_small<TYPE, 4>(w, x, out, rows, cols, stream);
         break;
+    case 5:
+        launch_small<TYPE, 5>(w, x, out, rows, cols, stream);
+        break;
+    case 6:
+        launch_small<TYPE, 6>(w, x, out, rows, cols, stream);
+        break;
+    case 7:
+        launch_small<TYPE, 7>(w, x, out, rows, cols, stream);
+        break;
+    case 8:
+        launch_small<TYPE, 8>(w, x, out, rows, cols, stream);
+        break;
     default:
         return -1;
     }

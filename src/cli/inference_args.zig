@@ -41,10 +41,11 @@ pub fn run(
                 "  -p  top-p / nucleus cutoff in (0,1); <=0 or >=1 = off (default)\n" ++
                 "  -s  PRNG seed for sampling (default 12345)\n" ++
                 "  --threads N  intra-op worker count (0 = default)\n" ++
-                "  --ctx-size N  context size (KV capacity, default 4096)\n" ++
+                "  --ctx-size N  context size (KV capacity; default: VRAM-adaptive for Muse-Glimmer, 4096 otherwise)\n" ++
                 "  --tokens-file FILE  comma or whitespace separated token IDs (run only)\n" ++
-                "  --dspark FILE  DSpark / DFlash2 draft GGUF（Muse-Glimmer 贪心推测解码）\n" ++
-                "  --draft-max N  maximum DSpark proposals per round (CUDA default 1, CPU default 2)\n" ++
+                "  --dspark FILE  DSpark / DFlash2 draft GGUF（Muse-Glimmer 贪心推测解码；同目录 dflash*.gguf 自动发现）\n" ++
+                "  --draft-max N  maximum DSpark proposals per round (Muse default 4)\n" ++
+                "  --mmproj FILE  vision projector GGUF for serve (Muse 同目录 mmproj*.gguf 自动发现)\n" ++
                 "  --max-vram SIZE  Qwen4exp CUDA VRAM limit, e.g. 6GB or 6GiB\n" ++
                 "  --no-stage  Qwen4exp: disable multi-GPU pipeline parallelism\n" ++
                 "  --batch-k N  Qwen4exp prefill batch width (1..32768, default per engine)\n" ++

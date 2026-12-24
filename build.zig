@@ -144,6 +144,9 @@ const cuda_sources = [_][]const u8{
     // the host sampler's 1 MB D2H; see the file header for the graph constraint
     // that dictates the design.
     "sample.cu",
+    // Muse-Glimmer 视觉编码器（mmproj）的 patchify、LayerNorm、2D RoPE、
+    // 分组 softmax 与像素重排等辅助算子。
+    "vision.cu",
 };
 
 /// Every regular file under src/backends/cuda/kernels/.  These become explicit inputs of

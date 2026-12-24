@@ -192,6 +192,53 @@ float iq1_m_q8_k_avx512(int n, const void* vx, const void* vy) {
     }
     return _mm512_reduce_add_ps(accf1) + 0.125f * _mm512_reduce_add_ps(accf2);
 }
+
+/* IQ2_XXS：AVX-512 单指令 gather 一次取 8 个网格/符号 qword，替代 AVX2
+ * 路径里每个 64 权重块的 16 次标量表载入与拼装。整数和与 AVX2 逐位一致，
+ * 乘 0.125 并入块缩放。 */
+__attribute__((target("bmi2")))
+float iq2_xxs_q8_k_avx512(int n, const void* vx, const void* vy) {
+    const uint8_t* x = (const uint8_t*)vx;
+    const uint8_t* y = (const uint8_t*)vy;
+    const int nb = n / 256;
+    const __m512i zero = _mm512_setzero_si512();
+    const __m128i shuf = _mm_set_epi8(-1, -1, -1, -1, -1, -1, -1, -1,
+                                      11, 10, 9, 8, 3, 2, 1, 0);
+    __m512 acc = _mm512_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb = x + (size_t)i * 66;
+        const uint8_t* q8 = y + (size_t)i * 292 + 4;
+        __m512i sumi = _mm512_setzero_si512();
+        for (int ib = 0; ib < 4; ++ib) {
+            const uint8_t* rawp = xb + 2 + 16 * ib;
+            __m128i raw = _mm_loadu_si128((const __m128i*)rawp);
+            __m128i idx8 = _mm_shuffle_epi8(raw, shuf);
+            __m512i idx64 = _mm512_cvtepu8_epi64(idx8);
+            uint32_t a1 = k512_ld_u32(rawp + 4);
+            uint32_t a3 = k512_ld_u32(rawp + 12);
+            uint64_t a13 = (uint64_t)a1 | ((uint64_t)a3 << 32);
+            uint64_t bits = _pext_u64(a13, 0x0fffffff0fffffffULL);
+            uint64_t sbytes = _pdep_u64(bits, 0x7f7f7f7f7f7f7f7fULL);
+            __m128i sidx8 = _mm_cvtsi64_si128((long long)sbytes);
+            __m512i sidx64 = _mm512_cvtepu8_epi64(sidx8);
+            __m512i g = _mm512_i64gather_epi64(idx64, (const void*)iq2xxs_grid, 8);
+            __m512i sg = _mm512_i64gather_epi64(sidx64, (const void*)keven_signs_q2xs, 8);
+            __m512i a = _mm512_loadu_si512((const void*)(q8 + 64 * ib));
+            __mmask64 neg = _mm512_movepi8_mask(sg);
+            __m512i sy = _mm512_mask_sub_epi8(a, neg, zero, a);
+            __m512i dot16 = _mm512_maddubs_epi16(g, sy);
+            const int ls0 = (int)(a1 >> 28);
+            const int ls1 = (int)(a3 >> 28);
+            __m512i sc = _mm512_mask_set1_epi16(_mm512_set1_epi16((short)(2 * ls0 + 1)),
+                                                0xffff0000u, (short)(2 * ls1 + 1));
+            sumi = _mm512_add_epi32(sumi, _mm512_madd_epi16(dot16, sc));
+        }
+        const float d = 0.125f * k512_ld_f32(y + (size_t)i * 292) *
+                        k512_f16_to_f32(k512_ld_u16(x + (size_t)i * 66));
+        acc = _mm512_fmadd_ps(_mm512_set1_ps(d), _mm512_cvtepi32_ps(sumi), acc);
+    }
+    return _mm512_reduce_add_ps(acc);
+}
 #endif
 
 #else
@@ -221,6 +268,11 @@ float k512_q8_0_q8_0_vnni(int n, const void* vx, const void* vy) {
 float iq1_m_q8_k_avx512(int n, const void* vx, const void* vy) {
     (void)n; (void)vx; (void)vy;
     fputs("qwen35: FATAL: IQ1 AVX-512 kernel built without AVX-512 VNNI\n", stderr);
+    abort();
+}
+float iq2_xxs_q8_k_avx512(int n, const void* vx, const void* vy) {
+    (void)n; (void)vx; (void)vy;
+    fputs("qwen35: FATAL: IQ2 AVX-512 kernel built without AVX-512 VNNI\n", stderr);
     abort();
 }
 #endif

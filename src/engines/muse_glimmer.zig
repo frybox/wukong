@@ -43,9 +43,10 @@ const Io = std.Io;
 const Buf = backend.Buf;
 const LinearW = backend.LinearW;
 
-/// 预填充块宽：一次权重读取服务这么多 token。4096 上下文 + 16 层/卡时，
-/// 每块激活占 ~140 MB 显存，与 `scratchBytes` 的估算一致。
-pub const default_chunk: usize = 512;
+/// 预填充块宽：一次权重读取服务这么多 token。CUDA 的 256 元素块 MMQ
+/// 内核上限为 1024 token，超过会退回慢路径，所以默认取满 1024；
+/// CPU / 显存很小的情况由 `loadEx` 按上下文与显存再收紧。
+pub const default_chunk: usize = 1024;
 
 pub const Config = struct {
     n_layers: u32 = 52,
@@ -285,6 +286,157 @@ pub fn planStages(
     return error.OutOfVram;
 }
 
+/// 与 `planStages` 相同目标，但用逐层真实权重 `layer_w` + 每层 KV 字节
+/// （`kv_per_layer`）顺序切分连续区间。量化模型逐层体积并不相同（Muse-Glimmer
+/// 从 173 MiB 到 258 MiB），用平均值会把某些 stage 算小并导致加载期 OOM。
+/// 贪心填满当前设备再进入下一张：所有代价为正，早填满不会让后续更糟。
+pub fn planStagesWeighted(
+    alloc: std.mem.Allocator,
+    layer_w: []const usize,
+    kv_per_layer: usize,
+    caps: []const usize,
+    embed_cost: usize,
+    head_cost: usize,
+) !StagePlan {
+    const n_layers = layer_w.len;
+    const n_dev = caps.len;
+    if (n_dev == 0 or n_layers == 0) return error.OutOfVram;
+
+    var mode: u8 = 0;
+    while (mode < 4) : (mode += 1) {
+        const want_embed = mode == 0 or mode == 1;
+        const want_head = mode == 0 or mode == 2;
+        const rem = try alloc.alloc(usize, n_dev);
+        defer alloc.free(rem);
+        @memcpy(rem, caps);
+        var embed_dev: ?usize = null;
+        var head_dev: ?usize = null;
+        if (want_embed) {
+            if (rem[0] >= embed_cost) {
+                rem[0] -= embed_cost;
+                embed_dev = 0;
+            } else continue;
+        }
+        if (want_head) {
+            if (rem[n_dev - 1] >= head_cost) {
+                rem[n_dev - 1] -= head_cost;
+                head_dev = n_dev - 1;
+            } else continue;
+        }
+
+        const begin = try alloc.alloc(u32, n_dev);
+        defer alloc.free(begin);
+        const end = try alloc.alloc(u32, n_dev);
+        defer alloc.free(end);
+        @memset(begin, 0);
+        @memset(end, 0);
+        const usage = try alloc.alloc(usize, n_dev);
+        defer alloc.free(usage);
+        @memset(usage, 0);
+
+        var cur_layer: usize = 0;
+        var ok = true;
+        for (0..n_dev) |i| {
+            begin[i] = @intCast(cur_layer);
+            var used: usize = 0;
+            while (cur_layer < n_layers) {
+                const cost = std.math.add(usize, layer_w[cur_layer], kv_per_layer) catch {
+                    ok = false;
+                    break;
+                };
+                if (used + cost > rem[i]) break;
+                used += cost;
+                cur_layer += 1;
+            }
+            end[i] = @intCast(cur_layer);
+            usage[i] = used;
+            if (used == 0 and i + 1 < n_dev and cur_layer < n_layers) {
+                // 本卡放不下下一层就交给后续卡；若后面也放不下最终会失败。
+            }
+        }
+        if (!ok or cur_layer < n_layers) continue;
+
+        var n_stage: usize = 0;
+        for (0..n_dev) |i| {
+            const has_layers = end[i] > begin[i];
+            const has_special = embed_dev == i or head_dev == i;
+            if (has_layers or has_special) {
+                usage[i] += if (embed_dev == i) embed_cost else 0;
+                usage[i] += if (head_dev == i) head_cost else 0;
+                n_stage += 1;
+            }
+        }
+        if (n_stage == 0) continue;
+
+        const devices = try alloc.alloc(c_int, n_stage);
+        errdefer alloc.free(devices);
+        const pbegin = try alloc.alloc(u32, n_stage);
+        errdefer alloc.free(pbegin);
+        const pend = try alloc.alloc(u32, n_stage);
+        errdefer alloc.free(pend);
+        const pusage = try alloc.alloc(usize, n_stage);
+        errdefer alloc.free(pusage);
+        var si: usize = 0;
+        for (0..n_dev) |i| {
+            const has_layers = end[i] > begin[i];
+            const has_special = embed_dev == i or head_dev == i;
+            if (!has_layers and !has_special) continue;
+            devices[si] = @intCast(i);
+            pbegin[si] = begin[i];
+            pend[si] = end[i];
+            pusage[si] = usage[i];
+            si += 1;
+        }
+        return .{
+            .devices = devices,
+            .begin = pbegin,
+            .end = pend,
+            .embed_stage = if (embed_dev) |d| blk: {
+                var k: usize = 0;
+                while (k < n_stage and devices[k] != @as(c_int, @intCast(d))) : (k += 1) {}
+                break :blk if (k < n_stage) k else null;
+            } else null,
+            .head_stage = if (head_dev) |d| blk: {
+                var k: usize = 0;
+                while (k < n_stage and devices[k] != @as(c_int, @intCast(d))) : (k += 1) {}
+                break :blk if (k < n_stage) k else null;
+            } else null,
+            .usage = pusage,
+        };
+    }
+    return error.OutOfVram;
+}
+
+/// 按显存、模型最大上下文、每 token KV 与槽位数估算默认上下文。
+///
+/// `avail_bytes` 是各设备可用于「权重 + KV」的字节数（已扣除 CUDA 上下文、
+/// scratch 与安全余量），`model_bytes` 是全部层权重 + embed + lm_head 驻留
+/// 显存的字节数，`kv_per_token` 是单槽每 token 的 KV 字节数。结果向下对齐到
+/// `alignment`，避免默认上下文出现 173184 这类不便于运维的值；若可用显存
+/// 不足以放满 `floor`，仍返回 `floor`（由调用方在规划阶段继续降级或报错）。
+pub fn chooseDefaultContext(
+    avail_bytes: usize,
+    model_bytes: usize,
+    kv_per_token: usize,
+    slots: u32,
+    max_pos: usize,
+    floor: usize,
+    alignment: usize,
+) usize {
+    const fl = @min(floor, max_pos);
+    if (max_pos <= 16 or kv_per_token == 0) return fl;
+    if (avail_bytes <= model_bytes) return fl;
+    const slot_count: usize = if (slots == 0) 1 else slots;
+    const per_token = std.math.mul(usize, kv_per_token, slot_count) catch return fl;
+    const fit = (avail_bytes - model_bytes) / per_token;
+    if (fit <= fl) return fl;
+    const limited = @min(fit, max_pos);
+    const step = @max(@as(usize, 1), alignment);
+    var rounded = (limited / step) * step;
+    if (rounded < fl) rounded = limited;
+    return @max(@min(rounded, max_pos), fl);
+}
+
 // ---------------------------------------------------------------------------
 // 流水线作业与队列
 // ---------------------------------------------------------------------------
@@ -302,6 +454,8 @@ const Job = struct {
     /// 草稿验证批不在这里自动 ingest（由调用方按接受前缀 ingest）。
     skip_ingest: bool = false,
     hidden: []f32,
+    /// 可选：本块每行的输入行（视觉 token 的 embedding 覆盖）。
+    input_rows: []const common.InputRow = &.{},
 };
 
 /// 定容阻塞队列（stage 的输入环）或非阻塞队列（free / done 池，容量 = 池大小）。
@@ -460,7 +614,7 @@ pub const Engine = struct {
     stages: []*Stage = &.{},
     /// DFlash2 草稿（`--dspark`）；仅单 stage 且 embed/head 都在设备上时可用。
     draft: ?*dflash2.Model = null,
-    draft_max: usize = 1,
+    draft_max: usize = 4,
 
     jobs: []*Job = &.{},
     free_q: JobQueue = undefined,
@@ -505,8 +659,8 @@ pub const Engine = struct {
         return try loaded.tensor(a, alt);
     }
 
-    /// 每层权重字节数（从第 0 层的张量视图累加，所有层同形）。
-    fn layerBytes(a: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded) !usize {
+    /// 指定层的权重字节数（量化等级逐层不同，必须按层累计而不是拿第 0 层乘层数）。
+    fn layerBytesAt(a: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded, layer: u32) !usize {
         const names = [_][]const u8{
             "attn_norm.weight",   "attn_post_norm.weight", "ffn_norm.weight",  "ffn_post_norm.weight",
             "attn_q_norm.weight", "attn_k_norm.weight",    "attn_q.weight",    "attn_k.weight",
@@ -516,11 +670,18 @@ pub const Engine = struct {
         var total: usize = 0;
         for (names) |nm| {
             var b: [96]u8 = undefined;
-            const name = try std.fmt.bufPrint(&b, "blk.0.{s}", .{nm});
+            const name = try std.fmt.bufPrint(&b, "blk.{d}.{s}", .{ layer, nm });
             const tv = (try findTensor(a, loaded, name)) orelse return error.MissingTensor;
             total += tv.data.len;
         }
         return total;
+    }
+
+    /// 全部层的逐层权重字节数。
+    fn layerBytesAll(a: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded, n_layers: u32) ![]usize {
+        const out = try a.alloc(usize, n_layers);
+        for (0..n_layers) |i| out[i] = try layerBytesAt(a, loaded, @intCast(i));
+        return out;
     }
 
     fn tensorBytes(a: std.mem.Allocator, loaded: *const model_source.ModelSource.Loaded, name: []const u8) !usize {
@@ -553,6 +714,15 @@ pub const Engine = struct {
         return (512 << 20) + scratchBytes(cfg, chunk, max_seq) + (64 << 20);
     }
 
+    pub const LoadOptions = struct {
+        context_size: ?u32 = null,
+        devices_override: ?[]const c_int = null,
+        /// 为并发 KV 槽位预留的预算（当前引擎单槽执行，默认 1）。
+        slots: u32 = 1,
+        /// 模型之外需要预留在同一张卡上的显存（例如已发现的 DFlash 草稿）。
+        vram_reserve: usize = 0,
+    };
+
     /// 读取配置、划分 stage、加载权重并启动流水线线程。
     pub fn load(
         e: *Engine,
@@ -564,7 +734,7 @@ pub const Engine = struct {
         kv_type: backend.KvType,
         context_size: ?u32,
     ) !void {
-        return e.loadEx(alloc, path, io, threads, kind, kv_type, context_size, null);
+        return e.loadWith(alloc, path, io, threads, kind, kv_type, .{ .context_size = context_size });
     }
 
     /// 同 `load`，但可显式指定参与流水线的设备列表（测试里用 `{0,0,0}` 在单卡上
@@ -579,6 +749,22 @@ pub const Engine = struct {
         kv_type: backend.KvType,
         context_size: ?u32,
         devices_override: ?[]const c_int,
+    ) !void {
+        return e.loadWith(alloc, path, io, threads, kind, kv_type, .{
+            .context_size = context_size,
+            .devices_override = devices_override,
+        });
+    }
+
+    pub fn loadWith(
+        e: *Engine,
+        alloc: std.mem.Allocator,
+        path: []const u8,
+        io: Io,
+        threads: usize,
+        kind: backend.Kind,
+        kv_type: backend.KvType,
+        opts: LoadOptions,
     ) !void {
         e.* = .{ .alloc = alloc, .io = io, .kind = kind, .kv_type = kv_type };
         const loaded_source = try model_source.load(alloc, io, path);
@@ -596,22 +782,13 @@ pub const Engine = struct {
         e.cfg = try parseConfig(alloc, loaded_ptr);
         const cfg = &e.cfg;
 
-        // 上下文上限：默认 4096（与其它引擎一致），--ctx 指定时校验上限。
-        const cap_pos: usize = cfg.max_pos;
-        var limit: usize = @min(cap_pos, common.default_context_limit);
-        if (context_size) |cs| {
-            if (cs == 0 or cs > cap_pos) return error.ContextLengthExceeded;
-            limit = cs;
-        }
-        if (limit < max_seq_floor) return error.ContextLengthExceeded;
-        e.limit = limit;
-        e.max_seq = limit;
-
         if (process_env.get("WUKONG_MUSE_CHUNK")) |v| {
             const n = std.fmt.parseInt(usize, v, 10) catch 0;
             if (n >= 1) e.chunk = n;
         }
-        if (e.chunk > e.max_seq) e.chunk = e.max_seq;
+        // CUDA 256 元素块 MMQ 的输入上限是 1024 token；更大的块会退回慢路径。
+        if (kind == .cuda and e.chunk > 1024) e.chunk = 1024;
+        if (e.chunk > cfg.max_pos) e.chunk = cfg.max_pos;
         e.prof = process_env.get("WUKONG_PROF") != null;
 
         const kv_dim = cfg.kvDim();
@@ -620,15 +797,29 @@ pub const Engine = struct {
             e.kv_type = .f32;
             std.debug.print("[muse-glimmer] kv_dim={d} 不是 32 的倍数，KV cache 退回 f32\n", .{kv_dim});
         }
-        const layer_w = try layerBytes(alloc, loaded_ptr);
+        const layer_w = try layerBytesAll(alloc, loaded_ptr, cfg.n_layers);
+        var total_layer_w: usize = 0;
+        for (layer_w) |w| total_layer_w += w;
         const embed_b = try tensorBytes(alloc, loaded_ptr, "token_embd.weight");
         const head_b = try tensorBytes(alloc, loaded_ptr, "output.weight");
-        const kv_per_layer = 2 * backend.kvRowBytes(kv_dim, e.kv_type) * e.max_seq;
-        const layer_cost = layer_w + kv_per_layer;
-
+        const kv_row = backend.kvRowBytes(kv_dim, e.kv_type);
+        const kv_per_token = 2 * kv_row * cfg.n_layers;
+        const weights_layers_embed = std.math.add(usize, total_layer_w, embed_b) catch std.math.maxInt(usize);
+        const model_bytes_total = std.math.add(usize, weights_layers_embed, head_b) catch std.math.maxInt(usize);
         // ---- 规划 stage ----
+        const cap_pos: usize = cfg.max_pos;
         var n_stages: usize = 1;
         if (kind == .cpu) {
+            var limit: usize = @min(cap_pos, common.default_context_limit);
+            if (opts.context_size) |cs| {
+                if (cs == 0 or cs > cap_pos) return error.ContextLengthExceeded;
+                limit = cs;
+            }
+            if (limit < max_seq_floor) return error.ContextLengthExceeded;
+            if (e.chunk > limit) e.chunk = limit;
+            e.limit = limit;
+            e.max_seq = limit;
+            const kv_per_layer = 2 * kv_row * limit;
             e.plan = .{
                 .devices = try alloc.alloc(c_int, 1),
                 .begin = try alloc.alloc(u32, 1),
@@ -640,14 +831,14 @@ pub const Engine = struct {
             e.plan.devices[0] = -1;
             e.plan.begin[0] = 0;
             e.plan.end[0] = cfg.n_layers;
-            e.plan.usage[0] = @as(usize, cfg.n_layers) * layer_cost + embed_b + head_b;
+            e.plan.usage[0] = total_layer_w + @as(usize, cfg.n_layers) * kv_per_layer + embed_b + head_b;
             n_stages = 1;
         } else {
             if (comptime !backend.cuda_built) return error.BackendUnavailable;
             const total_dev = backend.cudaDeviceCount();
             if (total_dev == 0) return error.BackendUnavailable;
             var devs: []c_int = undefined;
-            if (devices_override) |ov| {
+            if (opts.devices_override) |ov| {
                 for (ov) |d| if (d < 0 or d >= @as(c_int, @intCast(total_dev))) return error.BadConfig;
                 devs = try alloc.dupe(c_int, ov);
             } else {
@@ -655,13 +846,16 @@ pub const Engine = struct {
                 devs = try alloc.alloc(c_int, total_dev);
                 for (0..total_dev) |i| devs[i] = @intCast(i);
             }
+            defer alloc.free(devs);
             if (devs.len == 0) return error.BackendUnavailable;
-            const reserve = stageReserve(cfg.*, e.chunk, e.max_seq);
-            const caps = try alloc.alloc(usize, devs.len);
-            defer alloc.free(caps);
+
+            const free_b = try alloc.alloc(usize, devs.len);
+            defer alloc.free(free_b);
+            var total_free: usize = 0;
             for (devs, 0..) |d, i| {
                 const info = backend.cudaDeviceInfo(d) orelse return error.BackendUnavailable;
-                caps[i] = if (info.free > reserve) info.free - reserve else 0;
+                free_b[i] = info.free;
+                total_free += info.free;
             }
             // 环境变量可强制把大表放 host（调试 / 显存紧张时的退路）。
             const embed_cost: usize = if (process_env.get("WUKONG_MUSE_EMBED")) |v|
@@ -672,18 +866,64 @@ pub const Engine = struct {
                 (if (std.mem.eql(u8, v, "host")) std.math.maxInt(usize) else head_b)
             else
                 head_b;
-            e.plan = planStages(alloc, cfg.n_layers, caps, layer_cost, embed_cost, head_cost) catch |err| switch (err) {
-                error.OutOfVram => {
-                    var tot: usize = 0;
-                    for (caps) |c| tot += c;
-                    std.debug.print(
-                        "[muse-glimmer] 显存不足以容纳全部层：需要 {d} MiB，4 卡合计可用 {d} MiB（每卡扣预留 {d} MiB 后 {d} 卡）\n",
-                        .{ (@as(usize, cfg.n_layers) * layer_cost) >> 20, tot >> 20, reserve >> 20, devs.len },
-                    );
-                    return error.OutOfVram;
-                },
-                else => return err,
-            };
+
+            var limit: usize = 0;
+            var adaptive = false;
+            if (opts.context_size) |cs| {
+                if (cs == 0 or cs > cap_pos) return error.ContextLengthExceeded;
+                limit = cs;
+            } else {
+                adaptive = true;
+                // 预览预留按模型最大上下文算 scratch：它只多出 4 B × max_seq 的
+                // 统计缓冲，宁可略保守也不能在真正分配时反超可用显存。
+                const preview_reserve = stageReserve(cfg.*, e.chunk, cap_pos);
+                var avail_total: usize = 0;
+                for (free_b) |f| avail_total += if (f > preview_reserve) f - preview_reserve else 0;
+                const headroom = @max(@as(usize, 384 << 20), total_free / 40);
+                const avail = if (avail_total > opts.vram_reserve + headroom)
+                    avail_total - opts.vram_reserve - headroom
+                else
+                    0;
+                limit = chooseDefaultContext(avail, model_bytes_total, kv_per_token, opts.slots, cap_pos, common.default_context_limit, 32768);
+            }
+            if (limit < max_seq_floor) return error.ContextLengthExceeded;
+            if (e.chunk > limit) e.chunk = limit;
+
+            const caps = try alloc.alloc(usize, devs.len);
+            defer alloc.free(caps);
+            var reserve: usize = 0;
+            while (true) {
+                reserve = stageReserve(cfg.*, e.chunk, limit);
+                for (free_b, 0..) |f, i| caps[i] = if (f > reserve) f - reserve else 0;
+                const kv_per_layer = 2 * kv_row * limit;
+                e.plan = planStagesWeighted(alloc, layer_w, kv_per_layer, caps, embed_cost, head_cost) catch |err| switch (err) {
+                    error.OutOfVram => {
+                        if (adaptive and limit > max_seq_floor) {
+                            const next = if (limit > 32768)
+                                ((limit - 1) / 32768) * 32768
+                            else if (limit > 8192)
+                                ((limit - 1) / 4096) * 4096
+                            else
+                                limit / 2;
+                            limit = @max(next, max_seq_floor);
+                            if (e.chunk > limit) e.chunk = limit;
+                            continue;
+                        }
+                        var tot: usize = 0;
+                        for (caps) |c| tot += c;
+                        const need = total_layer_w + @as(usize, cfg.n_layers) * (2 * kv_row * limit) + embed_b + head_b;
+                        std.debug.print(
+                            "[muse-glimmer] 显存不足以容纳全部层：需要 {d} MiB，{d} 卡合计可用 {d} MiB（每卡扣预留 {d} MiB）\n",
+                            .{ need >> 20, devs.len, tot >> 20, reserve >> 20 },
+                        );
+                        return error.OutOfVram;
+                    },
+                    else => return err,
+                };
+                break;
+            }
+            e.limit = limit;
+            e.max_seq = limit;
             // 设备编号列表替换为规划后的 stage 设备（planStages 用的是 caps 索引，
             // 需要映射回真实设备号）。
             for (e.plan.devices) |*pd| {
@@ -691,6 +931,17 @@ pub const Engine = struct {
                 pd.* = devs[idx];
             }
             n_stages = e.plan.devices.len;
+            std.debug.print(
+                "[muse-glimmer] 上下文 {d} tokens（{s}，槽位 {d}，模型上限 {d}，每 token KV {d} KiB，{d} 层）\n",
+                .{
+                    e.max_seq,
+                    if (opts.context_size != null) "--ctx-size" else "自适应显存",
+                    if (opts.slots == 0) 1 else opts.slots,
+                    cap_pos,
+                    kv_per_token >> 10,
+                    cfg.n_layers,
+                },
+            );
         }
         errdefer e.freePlan();
         if (kind == .cuda) {
@@ -1052,6 +1303,10 @@ pub const Engine = struct {
     /// 多块时前面的块 `want_logits=false`（末 stage 做完层后直接回收作业），
     /// 只有最后一块进入 `done_q`。
     fn runChunks(e: *Engine, tokens: []const u32, pos0: u32) void {
+        e.runChunksRows(tokens, &.{}, pos0);
+    }
+
+    fn runChunksRows(e: *Engine, tokens: []const u32, rows: []const common.InputRow, pos0: u32) void {
         const k = e.chunk;
         const host_embed = e.kind != .cpu and e.plan.embed_stage == null;
         var i: usize = 0;
@@ -1061,6 +1316,9 @@ pub const Engine = struct {
             j.n = n;
             j.pos0 = pos0 + @as(u32, @intCast(i));
             j.want_logits = (i + n == tokens.len);
+            j.all_logits = false;
+            j.skip_ingest = false;
+            j.input_rows = if (rows.len != 0) rows[i..][0..n] else &.{};
             @memcpy(j.tokens[0..n], tokens[i..][0..n]);
             if (host_embed) hostEmbedJob(e, j);
             e.stages[0].in_q.push(j);
@@ -1076,6 +1334,9 @@ pub const Engine = struct {
         j.n = 1;
         j.pos0 = pos;
         j.want_logits = true;
+        j.all_logits = false;
+        j.skip_ingest = false;
+        j.input_rows = &.{};
         j.tokens[0] = token;
         if (host_embed) hostEmbedJob(e, j);
         e.stages[0].in_q.push(j);
@@ -1085,6 +1346,11 @@ pub const Engine = struct {
 
     pub fn prefill(e: *Engine, prompt: []const u32) Buf {
         e.runChunks(prompt, 0);
+        return e.logits_buf;
+    }
+
+    pub fn prefillRows(e: *Engine, prompt: []const u32, rows: []const common.InputRow) Buf {
+        e.runChunksRows(prompt, rows, 0);
         return e.logits_buf;
     }
 
@@ -1169,6 +1435,7 @@ pub const Engine = struct {
         j.want_logits = true;
         j.all_logits = true;
         j.skip_ingest = true;
+        j.input_rows = &.{};
         @memcpy(j.tokens[0..rows], tokens);
         st.in_q.push(j);
         const done = e.done_q.pop() orelse return error.JobPoolExhausted;
@@ -1182,6 +1449,7 @@ pub const Engine = struct {
         e: *Engine,
         a: std.mem.Allocator,
         prompt: []const u32,
+        rows: []const common.InputRow,
         n: usize,
         progress: ?*const fn (?*anyopaque, u32) void,
         ctx: ?*anyopaque,
@@ -1191,12 +1459,16 @@ pub const Engine = struct {
         const dr = e.draft.?;
         const st = e.stages[0];
         const start_ts = Io.Clock.Timestamp.now(io, .awake);
-        _ = e.prefill(prompt);
+        if (rows.len != 0) {
+            _ = e.prefillRows(prompt, rows);
+        } else {
+            _ = e.prefill(prompt);
+        }
+        var next: u32 = e.sample();
         const mid_ts = Io.Clock.Timestamp.now(io, .awake);
 
         var gen: std.ArrayList(u32) = .empty;
         errdefer gen.deinit(a);
-        var next: u32 = e.sample();
         var pos0: usize = prompt.len;
         var eos = false;
         var hit_limit = false;
@@ -1207,6 +1479,10 @@ pub const Engine = struct {
         var chain: [64]u32 = undefined;
         var inputs: [64]u32 = undefined;
         var y: [64]u32 = undefined;
+        const spec_prof = process_env.get("WUKONG_MUSE_SPEC_PROF") != null;
+        var ns_prop: i96 = 0;
+        var ns_verify: i96 = 0;
+        var ns_ingest: i96 = 0;
 
         outer: while (gen.items.len < n) {
             if (pos0 >= e.limit) {
@@ -1233,6 +1509,7 @@ pub const Engine = struct {
                 next = e.sample();
                 continue;
             }
+            const t_prop = if (spec_prof) Io.Clock.Timestamp.now(io, .awake) else undefined;
             const k = blk: {
                 const kk = dr.propose(st.exec, backend.StepCtx{}, st.embed.?, st.output_weight.?, pos0, next, chain[0..max_chain]) catch |err| {
                     std.debug.print("[muse-glimmer] draft propose 失败：{s}\\n", .{@errorName(err)});
@@ -1240,6 +1517,7 @@ pub const Engine = struct {
                 };
                 break :blk kk;
             };
+            if (spec_prof) ns_prop += t_prop.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             if (k == 0) {
                 e.step(next, @intCast(pos0));
                 dr.ingest(pos0, 0, 1) catch {};
@@ -1249,7 +1527,9 @@ pub const Engine = struct {
             }
             inputs[0] = next;
             @memcpy(inputs[1 .. k + 1], chain[0..k]);
+            const t_ver = if (spec_prof) Io.Clock.Timestamp.now(io, .awake) else undefined;
             try e.verifyBatch(inputs[0 .. k + 1], pos0, y[0 .. k + 1]);
+            if (spec_prof) ns_verify += t_ver.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             var m: usize = 0;
             while (m < k and y[m] == chain[m]) : (m += 1) {}
             const next_after: u32 = if (m == k) y[k] else y[m];
@@ -1258,9 +1538,11 @@ pub const Engine = struct {
             accepted += m;
             if (m < pos_reached.len) pos_reached[m] += 1;
             // 已提交 = 本轮处理的 next（pos0）加上接受的 m 个草稿，共 m+1 行特征。
+            const t_ing = if (spec_prof) Io.Clock.Timestamp.now(io, .awake) else undefined;
             dr.ingest(pos0, 0, m + 1) catch |err| {
                 std.debug.print("[muse-glimmer] draft ingest 失败：{s}\\n", .{@errorName(err)});
             };
+            if (spec_prof) ns_ingest += t_ing.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             for (chain[0..m]) |tok| {
                 if (tok == e.cfg.eos_token_id) {
                     eos = true;
@@ -1277,6 +1559,14 @@ pub const Engine = struct {
         const end_ts = Io.Clock.Timestamp.now(io, .awake);
         const prefill_ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6;
         const decode_ms: f64 = @as(f64, @floatFromInt(mid_ts.durationTo(end_ts).raw.nanoseconds)) / 1e6;
+        if (spec_prof) {
+            std.debug.print("[muse-spec] rounds={d} propose_ms={d:.1} verify_ms={d:.1} ingest_ms={d:.1}\n", .{
+                rounds,
+                @as(f64, @floatFromInt(ns_prop)) / 1e6,
+                @as(f64, @floatFromInt(ns_verify)) / 1e6,
+                @as(f64, @floatFromInt(ns_ingest)) / 1e6,
+            });
+        }
         const total = gen.items.len;
         return .{
             .tokens = try gen.toOwnedSlice(a),
@@ -1303,6 +1593,63 @@ pub const Engine = struct {
         return e.generateRows(a, prompt, &.{}, 0, n, on_token, ctx, null);
     }
 
+    fn generatePlainRows(
+        e: *Engine,
+        a: std.mem.Allocator,
+        prompt: []const u32,
+        rows: []const common.InputRow,
+        n: usize,
+        progress: ?*const fn (?*anyopaque, u32) void,
+        ctx: ?*anyopaque,
+        halt: ?*const bool,
+    ) !common.GenResult {
+        const io = e.io;
+        const start_ts = Io.Clock.Timestamp.now(io, .awake);
+        if (rows.len != 0) {
+            _ = e.prefillRows(prompt, rows);
+        } else {
+            _ = e.prefill(prompt);
+        }
+        var next: u32 = e.sample();
+        const mid_ts = Io.Clock.Timestamp.now(io, .awake);
+        var gen: std.ArrayList(u32) = .empty;
+        errdefer gen.deinit(a);
+        var pos: usize = prompt.len;
+        var eos = false;
+        var hit_limit = false;
+        var gen_ns: i96 = 0;
+        while (gen.items.len < n) {
+            if (pos >= e.limit) {
+                hit_limit = true;
+                break;
+            }
+            if (next == e.cfg.eos_token_id) {
+                eos = true;
+                break;
+            }
+            try gen.append(a, next);
+            if (progress) |cb| cb(ctx, next);
+            if (gen.items.len == n) break;
+            if (halt) |h| if (h.*) break;
+            const t0 = Io.Clock.Timestamp.now(io, .awake);
+            e.step(next, @intCast(pos));
+            next = e.sample();
+            gen_ns += t0.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
+            pos += 1;
+        }
+        const prefill_ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6;
+        const decode_ms: f64 = @as(f64, @floatFromInt(gen_ns)) / 1e6;
+        const total = gen.items.len;
+        return .{
+            .tokens = try gen.toOwnedSlice(a),
+            .prefill_ms = prefill_ms,
+            .decode_ms = decode_ms,
+            .ms_per_token = if (total > 0) decode_ms / @as(f64, @floatFromInt(total)) else 0,
+            .hit_eos = eos,
+            .hit_context_limit = hit_limit,
+        };
+    }
+
     pub fn generateRows(
         e: *Engine,
         a: std.mem.Allocator,
@@ -1315,10 +1662,19 @@ pub const Engine = struct {
         halt: ?*const bool,
     ) !common.GenResult {
         _ = next_position;
-        if (rows.len != 0) return error.UnsupportedImageInput;
+        if (rows.len != 0) {
+            if (rows.len != prompt.len) return error.InvalidInputRows;
+            for (rows) |row| {
+                if (row.embedding.len != 0 and row.embedding.len != e.cfg.hidden) return error.InvalidEmbeddingWidth;
+            }
+        }
         if (e.draft != null and e.sampler.temperature <= 0) {
             if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
-            return e.generateDraft(a, prompt, n, on_token, ctx, halt);
+            return e.generateDraft(a, prompt, rows, n, on_token, ctx, halt);
+        }
+        if (rows.len != 0) {
+            if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
+            return e.generatePlainRows(a, prompt, rows, n, on_token, ctx, halt);
         }
         return common.generateUntil(e.driver(), a, e.io, prompt, n, on_token, ctx, halt);
     }
@@ -1510,16 +1866,18 @@ fn verifyHeadDevice(st: *Stage, g: backend.StepCtx, rows: usize) void {
     const hidden: usize = c.hidden;
     const vocab: usize = c.vocab;
     const ex = st.exec;
-    const xk = st.xK;
-    for (0..rows) |r| {
-        const xrow = xk.span(r * hidden, hidden);
-        const normed = st.norm_rows.span(r * hidden, hidden);
-        const logits = st.logits_rows.span(r * vocab, vocab);
-        ex.rmsnorm(g, normed, xrow, st.output_norm, c.rms_eps);
-        ex.matvec(g, logits, st.output_weight.?, normed);
-        if (c.logit_scale != 1.0) ex.scaleVec(g, logits, c.logit_scale);
-        if (c.logit_softcap > 0) ex.softcap(g, logits, c.logit_softcap);
+    if (rows == 0) return;
+    // 所有行的 output_norm 与 lm_head 各做一次批量调用：逐行 matvec 会把
+    // 721 MiB 的 202k×6656 lm_head 重复读 `rows` 遍。
+    ex.rmsnormRows(g, st.norm_rows.span(0, rows * hidden), st.xK.span(0, rows * hidden), st.output_norm, rows, c.rms_eps);
+    const logits = st.logits_rows.span(0, rows * vocab);
+    if (rows == 1) {
+        ex.matvec(g, logits, st.output_weight.?, st.norm_rows.span(0, hidden));
+    } else {
+        ex.matvecBatchK(g, logits, st.output_weight.?, st.norm_rows.span(0, rows * hidden), rows);
     }
+    if (c.logit_scale != 1.0) ex.scaleVec(g, logits, c.logit_scale);
+    if (c.logit_softcap > 0) ex.softcap(g, logits, c.logit_softcap);
 }
 
 /// head 落在 host 时的末 stage 输出：设备上做 output_norm，拷回 host 后由
@@ -1546,7 +1904,9 @@ fn forwardDecode(st: *Stage, g: backend.StepCtx, job: *Job) void {
     const ex = st.exec;
     const token = job.tokens[0];
     if (st.has_embed) {
-        switch (st.embed.?) {
+        if (job.input_rows.len == 1 and job.input_rows[0].embedding.len != 0) {
+            ex.copyFromHost(g, st.x, job.input_rows[0].embedding);
+        } else switch (st.embed.?) {
             .quant => |q| ex.dequantRow(g, st.x, q, token),
             .f32 => |m| ex.copyFromHost(g, st.x, m[@as(usize, token) * hidden ..][0..hidden]),
         }
@@ -1574,13 +1934,34 @@ fn forwardChunk(st: *Stage, g: backend.StepCtx, job: *Job) void {
     const k = job.n;
     const xk = st.xK.span(0, k * hidden);
     if (st.has_embed) {
-        switch (st.embed.?) {
-            .quant => |q| ex.dequantRows(g, xk, q),
-            .f32 => |m| {
-                for (0..k) |r| {
-                    ex.copyFromHost(g, st.xK.span(r * hidden, hidden), m[@as(usize, job.tokens[r]) * hidden ..][0..hidden]);
+        var has_override = false;
+        if (job.input_rows.len == k) {
+            for (job.input_rows) |row| {
+                if (row.embedding.len != 0) {
+                    has_override = true;
+                    break;
                 }
-            },
+            }
+        }
+        if (!has_override) {
+            switch (st.embed.?) {
+                .quant => |q| ex.dequantRows(g, xk, q),
+                .f32 => |m| {
+                    for (0..k) |r| {
+                        ex.copyFromHost(g, st.xK.span(r * hidden, hidden), m[@as(usize, job.tokens[r]) * hidden ..][0..hidden]);
+                    }
+                },
+            }
+        } else {
+            for (0..k) |r| {
+                const dst = st.xK.span(r * hidden, hidden);
+                if (job.input_rows[r].embedding.len != 0) {
+                    ex.copyFromHost(g, dst, job.input_rows[r].embedding);
+                } else switch (st.embed.?) {
+                    .quant => |q| ex.dequantRow(g, dst, q, job.tokens[r]),
+                    .f32 => |m| ex.copyFromHost(g, dst, m[@as(usize, job.tokens[r]) * hidden ..][0..hidden]),
+                }
+            }
         }
         ex.rmsnormRows(g, xk, xk, st.ones_hidden, k, c.rms_eps);
     } else {
@@ -1623,7 +2004,9 @@ fn hostEmbedJob(e: *Engine, job: *Job) void {
     };
     for (0..job.n) |r| {
         const dst = job.hidden[r * hidden ..][0..hidden];
-        if (q) |qr| {
+        if (job.input_rows.len == job.n and job.input_rows[r].embedding.len != 0) {
+            @memcpy(dst, job.input_rows[r].embedding);
+        } else if (q) |qr| {
             he.dequantRow(.{}, Buf.wrap(dst), qr, job.tokens[r]);
         } else switch (e.host_embed.?) {
             .f32 => |m| @memcpy(dst, m[@as(usize, job.tokens[r]) * hidden ..][0..hidden]),
@@ -2354,6 +2737,43 @@ test "muse_glimmer: CUDA 前向与 CPU 对拍，单卡上 3-stage 流水线与�
     defer a.free(lg_pipe_step);
     readLogits(&pipe_e, lg_pipe_step);
     for (lg_pipe_step, lg_dev) |g, w| try testing.expect(@abs(g - w) <= 5e-3 + 5e-3 * @abs(w));
+}
+
+test "muse_glimmer: 默认上下文按显存/槽位/模型上限估算" {
+    const gib: usize = 1 << 30;
+    const ceil_ctx = 4096;
+    const kb = 1024;
+    // 24GB 卡、文本模型：19GiB 预算 − 12GiB 权重 = 7GiB 可放 KV。
+    try std.testing.expectEqual(@as(usize, 131072), chooseDefaultContext(19 * gib, 12 * gib, 52 * kb, 1, 1048576, ceil_ctx, 32768));
+    // 4 个槽位均分 KV → 降到 32K。
+    try std.testing.expectEqual(@as(usize, 32768), chooseDefaultContext(19 * gib, 12 * gib, 52 * kb, 4, 1048576, ceil_ctx, 32768));
+    // 模型自身只支持 4096 → 取模型上限。
+    try std.testing.expectEqual(@as(usize, 4096), chooseDefaultContext(19 * gib, 12 * gib, 52 * kb, 1, 4096, ceil_ctx, 32768));
+    // 显存连权重都放不下时返回下限，交由规划阶段报错。
+    try std.testing.expectEqual(@as(usize, 4096), chooseDefaultContext(2 * gib, 12 * gib, 52 * kb, 1, 1048576, ceil_ctx, 32768));
+}
+
+test "muse_glimmer: 逐层不等权重的 stage 划分不超过各卡容量" {
+    const a = std.testing.allocator;
+    const lw = [_]usize{ 3 << 30, 1 << 30, 2 << 30, 4 << 30, 1 << 30, 2 << 30 };
+    const kv = 1 << 30;
+    const caps = [_]usize{ 12 << 30, 12 << 30 };
+    const plan = try planStagesWeighted(a, &lw, kv, &caps, 1 << 30, 1 << 30);
+    defer {
+        a.free(plan.devices);
+        a.free(plan.begin);
+        a.free(plan.end);
+        a.free(plan.usage);
+    }
+    try std.testing.expectEqual(@as(usize, 2), plan.devices.len);
+    var total: usize = 0;
+    for (plan.usage, 0..) |u, i| {
+        try std.testing.expect(u <= caps[i]);
+        total += u;
+    }
+    var expected: usize = (1 << 30) * 2 + @as(usize, lw.len) * kv;
+    for (lw) |w| expected += w;
+    try std.testing.expectEqual(expected, total);
 }
 
 test "muse_glimmer: BF16 权重路径（CPU 对拍 + CUDA cuBLAS 批量 GEMM）" {

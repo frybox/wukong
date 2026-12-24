@@ -490,7 +490,8 @@ pub const Model = struct {
                 ex.matvecBatchK(gd, g2, l.ffn_up, fconv_in, rows);
             }
             ex.swiglu(gd, g1, g2);
-            const down = t2.span(0, rows * d);
+            // `post` 仍在 t2 里，FFN down 不能再写 t2（会覆盖残差），用空闲的 p_a。
+            const down = m.p_a.span(0, rows * d);
             if (rows == 1) ex.matvec(gd, down, l.ffn_down, g1) else ex.matvecBatchK(gd, down, l.ffn_down, g1, rows);
             const fconv_out = t3.span(0, rows * d);
             ex.tokenConv(gd, fconv_out, down, dyn, l.ffn_conv_base, rows, d, cfg.kernel, cfg.groups, 1);

@@ -65,6 +65,10 @@ pub const Options = struct {
     draft_max: ?usize = null,
     /// 可选的 LoRA adapter GGUF 路径（当前仅 qwen35 支持）。
     adapter_path: ?[]const u8 = null,
+    /// 按并发 KV 槽位预算上下文（Muse 默认 1 槽）。
+    context_slots: u32 = 1,
+    /// 模型之外预留的显存字节数（例如 Muse 的 DFlash 草稿权重）。
+    vram_reserve: usize = 0,
 };
 
 pub const Engine = union(Architecture) {
@@ -110,7 +114,11 @@ pub const Engine = union(Architecture) {
             .muse_glimmer => {
                 if (opts.mtp) return error.UnsupportedOption;
                 self.* = .{ .muse_glimmer = undefined };
-                try self.muse_glimmer.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.context_size);
+                try self.muse_glimmer.loadWith(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, .{
+                    .context_size = opts.context_size,
+                    .slots = opts.context_slots,
+                    .vram_reserve = opts.vram_reserve,
+                });
                 errdefer self.muse_glimmer.deinit();
                 if (opts.draft_path) |draft| try self.muse_glimmer.loadDraft(draft, opts.threads);
                 if (opts.draft_max) |limit| self.muse_glimmer.draft_max = limit;

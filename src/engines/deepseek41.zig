@@ -647,7 +647,7 @@ const Scratch = struct {
 fn matrixFromView(o: *backend.MatvecContext, tv: model_source.TensorView, cols: usize, rows: usize, planes: usize, upload: bool) !Matrix {
     if (tv.dims.len != (if (planes == 1) @as(usize, 2) else 3) or tv.dims[0] != cols or tv.dims[1] != rows or (planes > 1 and tv.dims[2] != planes)) return error.InvalidMatrixShape;
     switch (tv.ttype) {
-        .f32, .bf16, .f16, .q8_0, .nvfp4, .mxfp4, .q4_0, .q5_0, .iq4_nl, .q4_k, .q5_k, .q6_k, .iq2_s, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .iq4_xs, .q2_k, .q3_k, .q2_0 => {},
+        .f32, .bf16, .f16, .q8_0, .nvfp4, .mxfp4, .q4_0, .q5_0, .iq4_nl, .q4_k, .q5_k, .q6_k, .iq2_s, .iq2_xxs, .iq2_xs, .iq3_xxs, .iq3_s, .iq4_xs, .iq1_s, .iq1_m, .q2_k, .q3_k, .q2_0 => {},
         else => return error.UnsupportedMatrixType,
     }
     const be = gguf.blockElems(tv.ttype);

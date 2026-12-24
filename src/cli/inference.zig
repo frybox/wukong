@@ -47,6 +47,55 @@ pub const Options = struct {
     model: []const u8,
 };
 
+pub const Companions = struct { draft: ?[]const u8 = null, projector: ?[]const u8 = null };
+
+fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
+}
+
+fn endsWithIgnoreCase(text: []const u8, suffix: []const u8) bool {
+    return text.len >= suffix.len and std.ascii.eqlIgnoreCase(text[text.len - suffix.len ..], suffix);
+}
+
+/// 在模型同目录下寻找 Muse-Glimmer 随附的 `dflash*.gguf` 与 `mmproj*.gguf`。
+/// 找不到不是错误；调用方保留显式 `--dspark` / `--mmproj` 的优先级。
+pub fn discoverCompanions(arena: std.mem.Allocator, io: Io, model_path: []const u8) !Companions {
+    const dir_path = std.fs.path.dirname(model_path) orelse ".";
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return .{};
+    defer dir.close(io);
+    var draft: ?[]const u8 = null;
+    var projector: ?[]const u8 = null;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .directory or !endsWithIgnoreCase(entry.name, ".gguf")) continue;
+        if (draft == null and startsWithIgnoreCase(entry.name, "dflash")) {
+            draft = try std.fs.path.join(arena, &.{ dir_path, entry.name });
+        } else if (projector == null and startsWithIgnoreCase(entry.name, "mmproj")) {
+            projector = try std.fs.path.join(arena, &.{ dir_path, entry.name });
+        }
+    }
+    return .{ .draft = draft, .projector = projector };
+}
+
+/// 为同卡驻留的草稿权重预留显存（权重文件 + 约 384 MiB 工作缓冲/CUDA 开销）。
+pub fn draftVramReserve(io: Io, draft_path: []const u8) usize {
+    const st = Io.Dir.cwd().statFile(io, draft_path, .{}) catch return 384 << 20;
+    return @as(usize, @intCast(st.size)) + (384 << 20);
+}
+
+/// 为 CUDA 视觉编码器预留显存（mmproj 权重 + 工作缓冲/cuBLAS workspace）。
+pub fn projectorVramReserve(io: Io, projector_path: []const u8) usize {
+    const st = Io.Dir.cwd().statFile(io, projector_path, .{}) catch return 896 << 20;
+    return @as(usize, @intCast(st.size)) + (896 << 20);
+}
+
+/// 从环境变量读取 Muse 并发槽位预算（默认 1）。
+pub fn applySlotBudget(load: *wk.engine.Options) void {
+    const raw = wk.process_env.get("WUKONG_MUSE_SLOTS") orelse return;
+    const n = std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return;
+    if (n > 0) load.context_slots = n;
+}
+
 pub fn configure(map: *const std.process.Environ.Map) void {
     wk.process_env.map = map;
     if (map.get("WUKONG_SIMD_TIER")) |t| wk.engines.qwen35.Engine.setSimdTier(t);
@@ -103,6 +152,8 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
         return error.UnsupportedVramLimit;
     }
     var load = opts.load;
+    var projector = opts.projector;
+    applySlotBudget(&load);
     load.mtp = (arch == .qwen35 or arch == .qwen4exp) and opts.speculate and !std.mem.eql(u8, wk.process_env.get("WUKONG_SPEC_MTP") orelse "1", "0");
     if (!opts.speculate and (load.draft_path != null or load.draft_max != null)) {
         try err_out.writeAll("推测解码已关闭，无法使用 --dspark 或 --draft-max\n");
@@ -121,6 +172,27 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
             };
         }
     }
+    if (arch == .muse_glimmer) {
+        const need_draft = opts.speculate and load.draft_path == null;
+        const need_projector = opts.mode == .serve and projector == null;
+        if (need_draft or need_projector) {
+            const companions = discoverCompanions(arena, io, opts.path) catch Companions{};
+            if (need_draft and companions.draft != null) {
+                const draft = companions.draft.?;
+                load.draft_path = draft;
+                std.debug.print("[muse-glimmer] 自动发现草稿模型 {s}\n", .{draft});
+            }
+            if (need_projector and companions.projector != null) {
+                const proj = companions.projector.?;
+                projector = proj;
+                std.debug.print("[muse-glimmer] 自动发现 mmproj {s}\n", .{proj});
+            }
+        }
+        if (load.draft_path) |draft| load.vram_reserve = draftVramReserve(io, draft);
+        if (opts.mode == .serve and projector != null and load.backend_kind == .cuda) {
+            load.vram_reserve += projectorVramReserve(io, projector.?);
+        }
+    }
     var engine: wk.engine.Engine = undefined;
     engine.load(arch, arena, io, opts.path, load) catch |err| {
         try err_out.print("error: failed to load '{s}': {s}\n", .{ opts.path, @errorName(err) });
@@ -137,8 +209,13 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
                 return err;
             };
             const vision = @import("../server/vision.zig");
-            const encoder = if (@TypeOf(e.*) == wk.engines.qwen35.Engine and opts.projector != null)
-                try vision.Encoder.open(arena, io, opts.projector.?, opts.load.threads, e.cfg.hidden)
+            const supports_vision = @TypeOf(e.*) == wk.engines.qwen35.Engine or @TypeOf(e.*) == wk.engines.muse_glimmer.Engine;
+            const encoder = if (supports_vision and projector != null)
+                vision.Encoder.open(arena, io, projector.?, opts.load.threads, e.cfg.hidden, opts.load.backend_kind == .cuda) catch |err| {
+                    try err_out.print("vision encoder: {s}\n", .{@errorName(err)});
+                    try err_out.flush();
+                    return err;
+                }
             else
                 null;
             defer if (encoder) |v| v.close();

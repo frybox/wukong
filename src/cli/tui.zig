@@ -139,6 +139,8 @@ extern "kernel32" fn GlobalMemoryStatusEx(lpBuffer: *WinMemoryStatusEx) callconv
 extern "kernel32" fn GetSystemTimes(lpIdleTime: ?*WinFileTime, lpKernelTime: ?*WinFileTime, lpUserTime: ?*WinFileTime) callconv(.winapi) c_int;
 extern "kernel32" fn GetLocalTime(lpSystemTime: *WinSystemTime) callconv(.winapi) void;
 
+/// glibc / Darwin 的 `struct tm` 还带 `tm_gmtoff` 和 `tm_zone` 两个字段；
+/// 只声明到 `tm_isdst` 会让 localtime_r 越界写栈，把活动日志文本写坏。
 const CTm = extern struct {
     sec: c_int,
     min: c_int,
@@ -149,8 +151,14 @@ const CTm = extern struct {
     wday: c_int,
     yday: c_int,
     isdst: c_int,
+    gmtoff: c_long,
+    zone: ?[*:0]const u8,
 };
 extern "c" fn localtime_r(timep: *const c_long, result: *CTm) ?*CTm;
+comptime {
+    // glibc/Darwin 的 struct tm 至少 56 字节；结构体缩水会让 localtime_r 再次写坏栈上日志。
+    if (@sizeOf(CTm) < 56) @compileError("CTm too small for glibc/Darwin struct tm");
+}
 
 comptime {
     if (@sizeOf(WinInputEvent) != 16 or @sizeOf(WinInputRecord) != 20)
@@ -579,12 +587,20 @@ fn loadModel(job: *LoadJob) !void {
     const arch = job.arch;
 
     var load = opts.load;
+    inference.applySlotBudget(&load);
     load.mtp = (arch == .qwen35 or arch == .qwen4exp) and opts.speculate and !std.mem.eql(u8, wk.process_env.get("WUKONG_SPEC_MTP") orelse "1", "0");
     if (arch == .inkling2_loop) {
         if (opts.speculate and load.draft_path == null) {
             load.draft_path = try std.fs.path.join(a, &.{ std.fs.path.dirname(opts.path) orelse ".", "dspark-Inkling-2-Mini-Q8_0.gguf" });
             std.Io.Dir.cwd().access(io, load.draft_path.?, .{}) catch |e| return e;
         }
+    }
+    if (arch == .muse_glimmer) {
+        if (opts.speculate and load.draft_path == null) {
+            const companions = inference.discoverCompanions(a, io, opts.path) catch inference.Companions{};
+            if (companions.draft) |draft| load.draft_path = draft;
+        }
+        if (load.draft_path) |draft| load.vram_reserve = inference.draftVramReserve(io, draft);
     }
     if (!opts.speculate and (load.draft_path != null or load.draft_max != null)) return error.UnsupportedOption;
 

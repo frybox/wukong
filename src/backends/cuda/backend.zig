@@ -2084,7 +2084,9 @@ pub const CudaBackend = struct {
     /// BF16 批量投影的 cuBLAS/wmma 路径。成功返回 true（已写 `d_out`）；任何
     /// 条件不满足（句柄不可用、对齐等）返回 false，由调用方退回标量 w16 核。
     fn tryDenseBf16(self: *CudaBackend, w_dev: *anyopaque, d_x: [*]const f32, d_out: [*]f32, rows: usize, cols: usize, tokens: usize) bool {
-        if (tokens < 8 or rows == 0 or cols == 0) return false;
+        // 小批量（草稿验证 <=16 行）走 w16 协作核：cuBLAS 首次调用会按形状
+        // 惰性加载内核，实测一次约 1.4s，不能落在每个进程前几轮推理里。
+        if (tokens < 32 or rows == 0 or cols == 0) return false;
         if ((tokens * cols) % 4 != 0) return false;
         const cu = &(self.cu orelse return false);
         ensureBuf(&cu.lib, &self.d_bf16_in, &self.d_bf16_in_bytes, tokens * cols * @sizeOf(u16)) catch return false;

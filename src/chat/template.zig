@@ -780,13 +780,13 @@ pub fn renderMuse(a: Allocator, context: std.json.Value, bos: []const u8) ![]con
             try out.append(a, .{ .bytes = "<|message|>", .input = false });
             var tmp: std.ArrayList(u8) = .empty;
             try contentOf(a, &tmp, m);
-            try out.append(a, .{ .bytes = try a.dupe(u8, tmp.items), .input = true });
+            try appendMuseContent(&out, a, tmp.items);
             try out.append(a, .{ .bytes = "<|eot|>", .input = false });
         } else if (std.mem.eql(u8, role, "user")) {
             try out.append(a, .{ .bytes = "<|start|>user<|message|>", .input = false });
             var tmp: std.ArrayList(u8) = .empty;
             try contentOf(a, &tmp, m);
-            try out.append(a, .{ .bytes = try a.dupe(u8, tmp.items), .input = true });
+            try appendMuseContent(&out, a, tmp.items);
             try out.append(a, .{ .bytes = "<|eot|>", .input = false });
         } else if (std.mem.eql(u8, role, "tool")) {
             const nm_v = m.object.get("name") orelse return error.UnsupportedTemplateFeature;
@@ -798,7 +798,7 @@ pub fn renderMuse(a: Allocator, context: std.json.Value, bos: []const u8) ![]con
             try out.append(a, .{ .bytes = "\">\n", .input = false });
             var tmp: std.ArrayList(u8) = .empty;
             try contentOf(a, &tmp, m);
-            try out.append(a, .{ .bytes = try a.dupe(u8, tmp.items), .input = true });
+            try appendMuseContent(&out, a, tmp.items);
             try out.append(a, .{ .bytes = "\n</tool_output><|eot|>", .input = false });
         } else if (std.mem.eql(u8, role, "assistant")) {
             var reasoning: ?[]const u8 = null;
@@ -822,7 +822,7 @@ pub fn renderMuse(a: Allocator, context: std.json.Value, bos: []const u8) ![]con
             }
             if (body.items.len != 0) {
                 try out.append(a, .{ .bytes = "<|start|>assistant to=user<|message|>", .input = false });
-                try out.append(a, .{ .bytes = try a.dupe(u8, body.items), .input = true });
+                try appendMuseContent(&out, a, body.items);
                 try out.append(a, .{ .bytes = "<|eot|>", .input = false });
             }
         } else {
@@ -831,6 +831,31 @@ pub fn renderMuse(a: Allocator, context: std.json.Value, bos: []const u8) ![]con
     }
     if (add_gen) try out.append(a, .{ .bytes = "<|start|>assistant", .input = false });
     return out.items;
+}
+
+/// 用户/系统/工具内容里的 `<|patch|>` / `<|video|>` 是模板为图片/视频生成的
+/// 占位符，不是用户原文；它们必须以 `input=false` 的片段进入分词器，才能被
+/// 识别成单个特殊 token（用户原文里的 `<|` 已被 appendEscMuse 打断）。
+fn appendMuseContent(out: *std.ArrayList(Part), a: Allocator, bytes: []const u8) !void {
+    const markers = [_][]const u8{ "<|patch|>", "<|video|>" };
+    var start: usize = 0;
+    while (start < bytes.len) {
+        var best: ?usize = null;
+        var best_len: usize = 0;
+        for (markers) |m| {
+            if (std.mem.indexOfPos(u8, bytes, start, m)) |idx| {
+                if (best == null or idx < best.?) {
+                    best = idx;
+                    best_len = m.len;
+                }
+            }
+        }
+        const idx = best orelse break;
+        if (idx > start) try out.append(a, .{ .bytes = bytes[start..idx], .input = true });
+        try out.append(a, .{ .bytes = bytes[idx .. idx + best_len], .input = false });
+        start = idx + best_len;
+    }
+    if (start < bytes.len) try out.append(a, .{ .bytes = bytes[start..], .input = true });
 }
 
 /// 模板的 `esc`：`<|`、`<image>`、`<video>` 在用户文本里打断成带空格形式，防止
@@ -866,4 +891,22 @@ test "Muse-Glimmer 简化模板：system 块、user/assistant 轮次与生成提
     for (parts) |p| try b.appendSlice(a, p.bytes);
     try std.testing.expect(std.mem.startsWith(u8, b.items, "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 512."));
     try std.testing.expect(std.mem.indexOf(u8, b.items, "<|start|>user<|message|>Hi < |start|><|eot|><|start|>assistant") != null);
+}
+
+test "Muse-Glimmer 模板：图片占位符作为非输入片段保留为特殊 token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"messages":[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image"},{"type":"text","text":"<|patch|>说明"}]}],"add_generation_prompt":true}
+    , .{ .allocate = .alloc_always });
+    const parts = try renderMuse(a, ctx, "");
+    var saw_marker = false;
+    var saw_escaped = false;
+    for (parts) |p| {
+        if (std.mem.eql(u8, p.bytes, "<|patch|>") and !p.input) saw_marker = true;
+        if (std.mem.eql(u8, p.bytes, "< |patch|>说明") and p.input) saw_escaped = true;
+    }
+    try std.testing.expect(saw_marker);
+    try std.testing.expect(saw_escaped);
 }
