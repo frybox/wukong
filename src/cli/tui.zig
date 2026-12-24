@@ -157,7 +157,8 @@ const CTm = extern struct {
 extern "c" fn localtime_r(timep: *const c_long, result: *CTm) ?*CTm;
 comptime {
     // glibc/Darwin 的 struct tm 至少 56 字节；结构体缩水会让 localtime_r 再次写坏栈上日志。
-    if (@sizeOf(CTm) < 56) @compileError("CTm too small for glibc/Darwin struct tm");
+    // Windows 使用 GetLocalTime，不走 localtime_r，LLP64 下结构体更小是正常的。
+    if (builtin.os.tag != .windows and @sizeOf(CTm) < 56) @compileError("CTm too small for glibc/Darwin struct tm");
 }
 
 comptime {

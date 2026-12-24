@@ -76,6 +76,7 @@ extern fn cudaMemcpyAsync(P, ?*const anyopaque, usize, c_int, P) c_int;
 extern fn cudaMemcpy(P, ?*const anyopaque, usize, c_int) c_int;
 extern fn cudaMemsetAsync(P, c_int, usize, P) c_int;
 extern fn cudaGetErrorString(c_int) [*:0]const u8;
+extern fn cudaGetLastError() c_int;
 const Q8Projection = extern struct { weights: [*]const u8, input: F, output: F, rows: c_int };
 extern fn wk_graph_q8_group([*]const Q8Projection, c_int, c_int, F, c_int, P) c_int;
 extern fn wk_graph_matvec_q6k_group([*]const [*]const u8, [*]const F, [*]const c_int, c_int, c_int, C, [*]u8, P) c_int;
@@ -351,10 +352,15 @@ pub const Graph = struct {
     fn copyMappedToDevice(raw: [*]u8, bytes: []const u8) c_int {
         const rc = cudaMemcpy(@ptrCast(raw), @ptrCast(bytes.ptr), bytes.len, 1);
         if (rc == 0) return 0;
+        // 首次失败已由回退路径处理；清掉 CUDA 粘滞错误，避免后续靠
+        // cudaGetLastError 判断启动结果的 launcher 误读到这个旧错误。
+        _ = cudaGetLastError();
         const stage = std.heap.page_allocator.alloc(u8, bytes.len) catch return rc;
         defer std.heap.page_allocator.free(stage);
         @memcpy(stage, bytes);
-        return cudaMemcpy(@ptrCast(raw), @ptrCast(stage.ptr), bytes.len, 1);
+        const staged_rc = cudaMemcpy(@ptrCast(raw), @ptrCast(stage.ptr), bytes.len, 1);
+        if (staged_rc != 0) _ = cudaGetLastError();
+        return staged_rc;
     }
     pub fn restoreRawQ8(g: *Graph, m: b.Matrix) !void {
         _ = g;
