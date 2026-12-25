@@ -1579,6 +1579,8 @@ pub const Engine = struct {
                 break;
             }
             if (e.cfg.isStop(next)) {
+                // `<|eot|>` 结束当前消息，需要交给输出解析器闭合工具调用；EOS 只停止生成。
+                if (next == e.cfg.eot_token_id) if (progress) |cb| cb(ctx, next);
                 eos = true;
                 break;
             }
@@ -1662,6 +1664,7 @@ pub const Engine = struct {
             if (spec_prof) ns_ingest += t_ing.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             for (chain[0..m]) |tok| {
                 if (e.cfg.isStop(tok)) {
+                    if (tok == e.cfg.eot_token_id) if (progress) |cb| cb(ctx, tok);
                     eos = true;
                     break :outer;
                 }
@@ -1753,6 +1756,7 @@ pub const Engine = struct {
                 break;
             }
             if (e.cfg.isStop(next)) {
+                if (next == e.cfg.eot_token_id) if (progress) |cb| cb(ctx, next);
                 eos = true;
                 break;
             }

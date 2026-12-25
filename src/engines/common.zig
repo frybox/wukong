@@ -171,6 +171,8 @@ pub fn generateUntil(
             break;
         }
         if (next == drv.ops.eos_id or (drv.ops.eot_id != null and next == drv.ops.eot_id.?)) {
+            // `<|eot|>` 是结束当前消息的控制 token，需要交给上层解析器闭合调用。
+            if (drv.ops.eot_id != null and next == drv.ops.eot_id.?) if (progress) |f| f(progress_ctx, next);
             hit_eos = true;
             break;
         }
@@ -248,6 +250,51 @@ test "generate stops on EOS without appending it" {
     try std.testing.expect(res.hit_eos);
     try std.testing.expect(!res.hit_context_limit);
     try std.testing.expectEqual(@as(usize, 2), T.n_step);
+}
+
+test "generate delivers Muse EOT to the progress callback before stopping" {
+    const T = struct {
+        var samples: usize = 0;
+        fn reset(_: *anyopaque) void {
+            samples = 0;
+        }
+        fn prefill(_: *anyopaque, _: []const u32) Buf {
+            return Buf.empty;
+        }
+        fn step(_: *anyopaque, _: u32, _: u32) void {}
+        fn sample(_: *anyopaque) u32 {
+            samples += 1;
+            return if (samples >= 3) 3 else 1;
+        }
+        fn maxSeq(_: *anyopaque) u32 {
+            return 64;
+        }
+        var ops: Driver.Ops = .{
+            .reset = reset,
+            .prefill = prefill,
+            .step = step,
+            .sample = sample,
+            .max_seq = maxSeq,
+            .eos_id = 2,
+            .eot_id = 3,
+        };
+    };
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var self: u8 = 0;
+    var seen: std.ArrayList(u32) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    const drv = Driver{ .ctx = &self, .ops = &T.ops };
+    const res = try generateUntil(drv, std.testing.allocator, threaded.io(), &.{ 7, 8 }, 16, struct {
+        fn cb(ctx: ?*anyopaque, tok: u32) void {
+            const list: *std.ArrayList(u32) = @ptrCast(@alignCast(ctx.?));
+            list.append(std.testing.allocator, tok) catch unreachable;
+        }
+    }.cb, &seen, null);
+    defer std.testing.allocator.free(res.tokens);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 3 }, seen.items);
+    try std.testing.expectEqual(@as(usize, 2), res.tokens.len);
+    try std.testing.expect(res.hit_eos);
 }
 
 test "generate stops at the context limit, not past it" {

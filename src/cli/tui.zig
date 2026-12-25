@@ -1392,7 +1392,7 @@ const App = struct {
             .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
             .prompt = &.{},
             .n_predict = self.max_new_tokens,
-            .family = if (self.arch == .inkling2_loop) .inkling else if (self.arch == .muse_glimmer) .muse else .qwen35,
+            .family = if (self.arch == .inkling2_loop) .inkling else if (self.arch == .muse_glimmer) .muse else if (self.arch == .deepseek41) .deepseek else .qwen35,
             .thinking_open = false,
             .shared = &self.shared,
         };

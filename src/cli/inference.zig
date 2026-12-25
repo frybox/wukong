@@ -423,6 +423,8 @@ fn runStructuredChat(arena: std.mem.Allocator, io: Io, e: anytype, tok: *wk.toke
         .inkling
     else if (@TypeOf(e.*) == wk.engines.muse_glimmer.Engine)
         .muse
+    else if (@TypeOf(e.*) == wk.engines.deepseek41.Engine)
+        .deepseek
     else
         .qwen35;
     var stream = ChatStream{ .parser = wk.chat_output.Parser.init(arena, family, tools, prefix, if (@TypeOf(e.*) == wk.engines.qwen4exp.Engine or @TypeOf(e.*) == wk.engines.deepseek41.Engine) tok.endsInThinking(prompt) else thinking == .bool and thinking.bool), .tokenizer = tok };

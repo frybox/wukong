@@ -174,6 +174,8 @@ const Service = struct {
             .inkling
         else if (@TypeOf(e.*) == wk.engines.muse_glimmer.Engine)
             .muse
+        else if (@TypeOf(e.*) == wk.engines.deepseek41.Engine)
+            .deepseek
         else
             .qwen35;
         var run: Run = .{ .stops = input.stops, .arena = a, .id = id, .model = s.model, .created = Io.Timestamp.now(s.io, .real).toSeconds(), .tok = s.tok, .parser = wk.chat_output.Parser.init(a, family, get(input.context, "tools"), prefix, (@TypeOf(e.*) == wk.engines.qwen4exp.Engine or @TypeOf(e.*) == wk.engines.deepseek41.Engine) and s.tok.endsInThinking(prompt)) };

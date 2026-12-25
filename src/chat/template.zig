@@ -561,105 +561,619 @@ test "Qwen3.8 模板在系统消息边界和显式关闭思考时保留用户轮
     try std.testing.expectEqualStrings("user", parts[0].bytes);
 }
 
-/// DeepSeek-V4.1（joyai-llm）的简化模板渲染：模板文件使用了 namespace、宏、
-/// dict、raise_exception 等大量 Jinja 特性，通用解释器还不支持。本函数覆盖
-/// 纯文本多轮对话（system/user/assistant/latest_reminder），输出与官方模板
-/// 在无工具、无图片、无任务控制标记时逐字节一致；遇到 tools/response_format
-/// 或非字符串 content 返回 error.UnsupportedTemplateFeature。
-pub fn renderDeepseek41(a: Allocator, context: std.json.Value) ![]const Part {
-    if (context != .object) return error.ExpectedObject;
-    const obj = context.object;
-    if (obj.get("tools")) |v| {
-        if (v != .null and !(v == .array and v.array.items.len == 0)) return error.UnsupportedTemplateFeature;
-    }
-    if (obj.get("response_format")) |v| {
-        if (v != .null) return error.UnsupportedTemplateFeature;
-    }
-    const msgs_v = obj.get("messages") orelse return error.InvalidTemplateContext;
-    if (msgs_v != .array) return error.InvalidTemplateContext;
-    const msgs = msgs_v.array.items;
-    if (msgs.len == 0) return error.InvalidTemplateContext;
-    const add_gen = if (obj.get("add_generation_prompt")) |v| (if (v == .bool) v.bool else false) else false;
-    var thinking = true;
-    if (obj.get("thinking_mode")) |v| {
-        if (v == .string) thinking = std.mem.eql(u8, v.string, "thinking");
-    } else if (obj.get("enable_thinking")) |v| {
-        if (v == .bool) thinking = v.bool;
-    } else if (obj.get("thinking")) |v| {
-        if (v == .bool) thinking = v.bool;
-    }
-    if (obj.get("reasoning_effort")) |v| {
-        if (v == .string and std.mem.eql(u8, v.string, "none") and obj.get("thinking_mode") == null and obj.get("enable_thinking") == null and obj.get("thinking") == null) thinking = false;
-    }
+// ---------------------------------------------------------------------------
+// 简化模板共用的 JSON 与转义辅助
+// ---------------------------------------------------------------------------
 
-    var out: std.ArrayList(Part) = .empty;
-    try out.append(a, .{ .bytes = "<｜begin▁of▁sentence｜>", .input = false });
+fn valueTruthy(v: std.json.Value) bool {
+    return switch (v) {
+        .null => false,
+        .bool => |b| b,
+        .integer => |n| n != 0,
+        .float => |f| f != 0,
+        .number_string => |s| s.len != 0 and !std.mem.eql(u8, s, "0"),
+        .string => |s| s.len != 0,
+        .array => |arr| arr.items.len != 0,
+        .object => |obj| obj.count() != 0,
+    };
+}
 
-    const roleOf = struct {
-        fn f(m: std.json.Value) ?[]const u8 {
-            if (m != .object) return null;
-            const r = m.object.get("role") orelse return null;
-            if (r != .string) return null;
-            return r.string;
+fn appendJsonString(a: Allocator, out: *std.ArrayList(u8), s: Bytes) !void {
+    try out.append(a, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(a, "\\\""),
+            '\\' => try out.appendSlice(a, "\\\\"),
+            '\n' => try out.appendSlice(a, "\\n"),
+            '\r' => try out.appendSlice(a, "\\r"),
+            '\t' => try out.appendSlice(a, "\\t"),
+            0x08 => try out.appendSlice(a, "\\b"),
+            0x0c => try out.appendSlice(a, "\\f"),
+            else => {
+                if (c < 0x20) {
+                    const hex = "0123456789abcdef";
+                    try out.appendSlice(a, &.{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xf] });
+                } else try out.append(a, c);
+            },
         }
-    }.f;
-    const contentOf = struct {
-        fn f(m: std.json.Value) anyerror![]const u8 {
-            if (m != .object) return error.InvalidTemplateContext;
-            const c = m.object.get("content") orelse return "";
-            return switch (c) {
-                .null => "",
-                .string => |s| s,
-                else => error.UnsupportedTemplateFeature,
-            };
-        }
-    }.f;
+    }
+    try out.append(a, '"');
+}
 
-    for (msgs, 0..) |m, idx| {
-        const role = roleOf(m) orelse return error.InvalidTemplateContext;
-        const content = try contentOf(m);
-        if (idx == 0) {
-            if (thinking or std.mem.eql(u8, role, "system")) {
-                try out.append(a, .{ .bytes = "<｜System｜>", .input = false });
+fn appendPythonJson(a: Allocator, out: *std.ArrayList(u8), v: std.json.Value) anyerror!void {
+    switch (v) {
+        .null => try out.appendSlice(a, "null"),
+        .bool => |b| try out.appendSlice(a, if (b) "true" else "false"),
+        .integer => |n| try out.print(a, "{d}", .{n}),
+        .float => |f| {
+            const one = try std.fmt.allocPrint(a, "{d}", .{f});
+            try out.appendSlice(a, one);
+            if (std.mem.indexOfAny(u8, one, ".eE") == null) try out.appendSlice(a, ".0");
+        },
+        .number_string => |s| try out.appendSlice(a, s),
+        .string => |s| try appendJsonString(a, out, s),
+        .array => |arr| {
+            try out.append(a, '[');
+            for (arr.items, 0..) |item, i| {
+                if (i != 0) try out.appendSlice(a, ", ");
+                try appendPythonJson(a, out, item);
             }
-            if (thinking) {
-                try out.append(a, .{ .bytes = "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n", .input = false });
+            try out.append(a, ']');
+        },
+        .object => |obj| {
+            try out.append(a, '{');
+            var it = obj.iterator();
+            var i: usize = 0;
+            while (it.next()) |e| : (i += 1) {
+                if (i != 0) try out.appendSlice(a, ", ");
+                try appendJsonString(a, out, e.key_ptr.*);
+                try out.appendSlice(a, ": ");
+                try appendPythonJson(a, out, e.value_ptr.*);
             }
-        }
-        if (std.mem.eql(u8, role, "system")) {
-            if (idx > 0) try out.append(a, .{ .bytes = "<｜System｜>", .input = false });
-            try out.append(a, .{ .bytes = content, .input = true });
-        } else if (std.mem.eql(u8, role, "user")) {
-            try out.append(a, .{ .bytes = "<｜User｜>", .input = false });
-            try out.append(a, .{ .bytes = content, .input = true });
-        } else if (std.mem.eql(u8, role, "assistant")) {
-            if (thinking) {
-                if (m.object.get("reasoning_content")) |rc| {
-                    if (rc == .string) try out.append(a, .{ .bytes = rc.string, .input = true });
-                }
-                try out.append(a, .{ .bytes = "</think>", .input = false });
-            }
-            try out.append(a, .{ .bytes = content, .input = true });
-            const wo_eos = if (m.object.get("wo_eos")) |v| (v == .bool and v.bool) else false;
-            if (!wo_eos) try out.append(a, .{ .bytes = "<｜end▁of▁sentence｜>", .input = false });
-        } else if (std.mem.eql(u8, role, "latest_reminder")) {
-            try out.append(a, .{ .bytes = "<｜latest_reminder｜>", .input = false });
-            try out.append(a, .{ .bytes = content, .input = true });
-        } else {
-            return error.UnsupportedTemplateFeature;
-        }
-        const last = idx + 1 == msgs.len;
-        var transition = add_gen and last;
-        if (!last) {
-            if (roleOf(msgs[idx + 1])) |next_role| {
-                if (std.mem.eql(u8, next_role, "assistant") or std.mem.eql(u8, next_role, "latest_reminder")) transition = true;
-            }
-        }
-        if (transition and (std.mem.eql(u8, role, "user") or (std.mem.eql(u8, role, "system") and idx > 0))) {
-            try out.append(a, .{ .bytes = if (thinking) "<｜Assistant｜><think>" else "<｜Assistant｜></think>", .input = false });
+            try out.append(a, '}');
+        },
+    }
+}
+
+fn pythonJson(a: Allocator, v: std.json.Value) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try appendPythonJson(a, &out, v);
+    return out.items;
+}
+
+/// 将任意 Json 值按 Jinja 的 `string` 过滤器转换成文本。
+fn valueText(a: Allocator, v: std.json.Value) ![]const u8 {
+    return switch (v) {
+        .null => "None",
+        .bool => |b| if (b) "True" else "False",
+        .integer => |n| try std.fmt.allocPrint(a, "{d}", .{n}),
+        .float => |f| try std.fmt.allocPrint(a, "{d}", .{f}),
+        .number_string => |s| s,
+        .string => |s| s,
+        else => error.UnsupportedTemplateFeature,
+    };
+}
+
+fn replaceAllLiteral(a: Allocator, s: Bytes, needle: Bytes, repl: Bytes) ![]const u8 {
+    if (std.mem.indexOf(u8, s, needle) == null) return s;
+    var out: std.ArrayList(u8) = .empty;
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, s, start, needle)) |idx| {
+        try out.appendSlice(a, s[start..idx]);
+        try out.appendSlice(a, repl);
+        start = idx + needle.len;
+    }
+    try out.appendSlice(a, s[start..]);
+    return out.items;
+}
+
+/// 把用户的工具调用参数按其协议形式（对象或 JSON 字符串）解析为对象。
+fn toolArgumentObject(a: Allocator, v: std.json.Value) !std.json.Value {
+    switch (v) {
+        .object => return v,
+        .string => |s| {
+            if (std.mem.trim(u8, s, " \t\r\n").len == 0) return .{ .object = .empty };
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, s, .{ .allocate = .alloc_always }) catch return error.UnsupportedTemplateFeature;
+            if (parsed != .object) return error.UnsupportedTemplateFeature;
+            return parsed;
+        },
+        else => return error.UnsupportedTemplateFeature,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DeepSeek-V4.1（joyai-llm）简化模板（含工具调用）
+// ---------------------------------------------------------------------------
+
+const DsBlockKind = enum { text, image, tool_result, unsupported };
+const DsBlock = struct { kind: DsBlockKind, text: []const u8 = "", tool_id: []const u8 = "" };
+const DsMsg = struct {
+    role: Bytes,
+    content: Bytes = "",
+    reasoning_content: ?[]const u8 = null,
+    tool_calls: []const std.json.Value = &.{},
+    blocks: ?std.ArrayList(DsBlock) = null,
+    tools: std.json.Value = .null,
+    response_format: std.json.Value = .null,
+    wo_eos: bool = false,
+    task: ?[]const u8 = null,
+};
+
+fn dsJoinedText(a: Allocator, blocks: []const std.json.Value) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var first = true;
+    for (blocks) |b| {
+        const kind = if (b == .object) b.object.get("type") else null;
+        const tn = if (kind != null and kind.? == .string) kind.?.string else "";
+        const piece: ?[]const u8 = if (std.mem.eql(u8, tn, "text") or std.mem.eql(u8, tn, "input_text") or std.mem.eql(u8, tn, "output_text"))
+            (if (b == .object) blk: {
+                const tv = b.object.get("text") orelse break :blk null;
+                if (tv == .string) break :blk tv.string;
+                if (tv == .null) break :blk "";
+                break :blk null;
+            } else null)
+        else if (std.mem.eql(u8, tn, "image") or std.mem.eql(u8, tn, "image_url") or std.mem.eql(u8, tn, "input_image"))
+            "<｜deepseek_image｜>"
+        else
+            null;
+        if (piece) |p| {
+            if (!first) try out.appendSlice(a, "\n\n");
+            try out.appendSlice(a, p);
+            first = false;
         }
     }
     return out.items;
+}
+
+fn dsContentText(a: Allocator, m: std.json.Value) ![]const u8 {
+    const c = if (m == .object) m.object.get("content") else null;
+    if (c == null or c.? == .null) return "";
+    return switch (c.?) {
+        .string => |s| s,
+        .array => |arr| dsJoinedText(a, arr.items),
+        else => error.UnsupportedTemplateFeature,
+    };
+}
+
+fn dsBlocksFromContent(a: Allocator, v: std.json.Value) !std.ArrayList(DsBlock) {
+    var out: std.ArrayList(DsBlock) = .empty;
+    switch (v) {
+        .null => try out.append(a, .{ .kind = .text, .text = "" }),
+        .string => |s| try out.append(a, .{ .kind = .text, .text = s }),
+        .array => |arr| for (arr.items) |part| {
+            if (part != .object) {
+                try out.append(a, .{ .kind = .unsupported, .text = "" });
+                continue;
+            }
+            const kind_v = part.object.get("type") orelse std.json.Value.null;
+            const kind = if (kind_v == .string) kind_v.string else "";
+            if (std.mem.eql(u8, kind, "text") or std.mem.eql(u8, kind, "input_text") or std.mem.eql(u8, kind, "output_text")) {
+                const tv = part.object.get("text") orelse std.json.Value.null;
+                try out.append(a, .{ .kind = .text, .text = if (tv == .string) tv.string else "" });
+            } else if (std.mem.eql(u8, kind, "image") or std.mem.eql(u8, kind, "image_url") or std.mem.eql(u8, kind, "input_image")) {
+                try out.append(a, .{ .kind = .image });
+            } else try out.append(a, .{ .kind = .unsupported, .text = kind });
+        },
+        else => return error.UnsupportedTemplateFeature,
+    }
+    return out;
+}
+
+fn dsQualifiedName(a: Allocator, name: Bytes, ns_v: std.json.Value) ![]const u8 {
+    var ns: ?[]const u8 = null;
+    switch (ns_v) {
+        .null => {},
+        .string => |s| if (s.len != 0) {
+            ns = s;
+        },
+        .object => |obj| if (obj.get("name")) |nv| {
+            if (nv == .string and nv.string.len != 0) ns = nv.string;
+        },
+        else => {},
+    }
+    var n = name;
+    if (std.mem.indexOf(u8, n, "::")) |idx| {
+        const prefix = n[0..idx];
+        if (ns) |existing| if (!std.mem.eql(u8, existing, prefix)) return error.UnsupportedTemplateFeature;
+        if (std.mem.indexOf(u8, n[idx + 2 ..], "::") != null) return error.UnsupportedTemplateFeature;
+        ns = prefix;
+        n = n[idx + 2 ..];
+    }
+    if (ns) |s| {
+        if (std.mem.indexOf(u8, s, "::") != null) return error.UnsupportedTemplateFeature;
+        return std.fmt.allocPrint(a, "{s}::{s}", .{ s, n });
+    }
+    return n;
+}
+
+fn dsRenderTools(a: Allocator, out: *std.ArrayList(u8), tools: std.json.Value) !void {
+    if (tools != .array) return error.ExpectedTools;
+    try out.appendSlice(a, "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n");
+    for (tools.array.items, 0..) |tool, ti| {
+        if (ti != 0) try out.append(a, '\n');
+        if (tool != .object) return error.ExpectedTools;
+        const fn_v = if (tool.object.get("function")) |f| f else tool;
+        if (fn_v != .object) return error.ExpectedTools;
+        const name_v = fn_v.object.get("name") orelse return error.ExpectedFunction;
+        if (name_v != .string) return error.ExpectedFunction;
+        const ns_v = if (tool.object.get("namespace")) |nv| (if (nv != .null) nv else (fn_v.object.get("namespace") orelse .null)) else (fn_v.object.get("namespace") orelse .null);
+        const qname = try dsQualifiedName(a, name_v.string, ns_v);
+        try out.append(a, '{');
+        var first = true;
+        var it = fn_v.object.iterator();
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.key_ptr.*, "namespace")) continue;
+            if (!first) try out.appendSlice(a, ", ");
+            first = false;
+            try appendJsonString(a, out, e.key_ptr.*);
+            try out.appendSlice(a, ": ");
+            if (std.mem.eql(u8, e.key_ptr.*, "name")) {
+                try appendPythonJson(a, out, .{ .string = qname });
+            } else if (std.mem.eql(u8, e.key_ptr.*, "description") and ns_v == .object) {
+                const nsd = ns_v.object.get("description");
+                if (nsd != null and nsd.? == .string and nsd.?.string.len != 0) {
+                    const desc = if (e.value_ptr.* == .string) e.value_ptr.*.string else "";
+                    const merged = try std.fmt.allocPrint(a, "{s}\n{s}", .{ nsd.?.string, desc });
+                    try appendPythonJson(a, out, .{ .string = merged });
+                } else try appendPythonJson(a, out, e.value_ptr.*);
+            } else try appendPythonJson(a, out, e.value_ptr.*);
+        }
+        if (fn_v.object.get("name") == null) {
+            if (!first) try out.appendSlice(a, ", ");
+            try out.appendSlice(a, "\"name\": ");
+            try appendPythonJson(a, out, .{ .string = qname });
+            first = false;
+        }
+        if (fn_v.object.get("description") == null and ns_v == .object) {
+            const nsd = ns_v.object.get("description");
+            if (nsd != null and nsd.? == .string and nsd.?.string.len != 0) {
+                if (!first) try out.appendSlice(a, ", ");
+                try out.appendSlice(a, "\"description\": ");
+                const merged = try std.fmt.allocPrint(a, "{s}\n", .{nsd.?.string});
+                try appendPythonJson(a, out, .{ .string = merged });
+            }
+        }
+        try out.append(a, '}');
+    }
+    try out.appendSlice(a, "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+}
+
+fn dsRenderToolCalls(a: Allocator, out: *std.ArrayList(Part), calls: []const std.json.Value) !void {
+    const dst = "｜DSML｜";
+    try out.append(a, .{ .bytes = "\n\n<", .input = false });
+    try out.append(a, .{ .bytes = dst, .input = false });
+    try out.append(a, .{ .bytes = " calls>\n", .input = false });
+    for (calls, 0..) |tc, ci| {
+        if (ci != 0) try out.append(a, .{ .bytes = "\n", .input = false });
+        if (tc != .object) return error.ExpectedFunction;
+        const fn_v = if (tc.object.get("function")) |f| f else tc;
+        if (fn_v != .object) return error.ExpectedFunction;
+        const name_v = fn_v.object.get("name") orelse return error.ExpectedFunction;
+        if (name_v != .string) return error.ExpectedFunction;
+        const ns_v = if (tc.object.get("namespace")) |nv| (if (nv != .null) nv else (fn_v.object.get("namespace") orelse .null)) else (fn_v.object.get("namespace") orelse .null);
+        const qname = try dsQualifiedName(a, name_v.string, ns_v);
+        try out.append(a, .{ .bytes = "<", .input = false });
+        try out.append(a, .{ .bytes = dst, .input = false });
+        try out.append(a, .{ .bytes = " invoke name=\"", .input = false });
+        try out.append(a, .{ .bytes = qname, .input = true });
+        try out.append(a, .{ .bytes = "\">\n", .input = false });
+        const args_v = fn_v.object.get("arguments") orelse std.json.Value.null;
+        const args = try toolArgumentObject(a, args_v);
+        var first = true;
+        var it = args.object.iterator();
+        while (it.next()) |e| {
+            if (!first) try out.append(a, .{ .bytes = "\n", .input = false });
+            first = false;
+            const is_str = e.value_ptr.* == .string;
+            try out.append(a, .{ .bytes = "<", .input = false });
+            try out.append(a, .{ .bytes = dst, .input = false });
+            try out.append(a, .{ .bytes = " parameter name=\"", .input = false });
+            try out.append(a, .{ .bytes = e.key_ptr.*, .input = true });
+            try out.append(a, .{ .bytes = "\" string=\"", .input = false });
+            try out.append(a, .{ .bytes = if (is_str) "true" else "false", .input = false });
+            try out.append(a, .{ .bytes = "\">", .input = false });
+            if (is_str) {
+                try out.append(a, .{ .bytes = e.value_ptr.*.string, .input = true });
+            } else {
+                const js = try pythonJson(a, e.value_ptr.*);
+                try out.append(a, .{ .bytes = js, .input = true });
+            }
+            try out.append(a, .{ .bytes = "</", .input = false });
+            try out.append(a, .{ .bytes = dst, .input = false });
+            try out.append(a, .{ .bytes = " parameter>", .input = false });
+        }
+        try out.append(a, .{ .bytes = "\n</", .input = false });
+        try out.append(a, .{ .bytes = dst, .input = false });
+        try out.append(a, .{ .bytes = " invoke>", .input = false });
+    }
+    try out.append(a, .{ .bytes = "\n</", .input = false });
+    try out.append(a, .{ .bytes = dst, .input = false });
+    try out.append(a, .{ .bytes = " calls>", .input = false });
+}
+
+/// DeepSeek-V4.1（joyai-llm）的简化模板渲染：模板文件使用了 namespace、宏、
+/// dict、raise_exception 等大量 Jinja 特性，通用解释器还不支持。本函数按官方
+/// 模板的预处理与输出格式覆盖文本、图片占位、工具定义/历史与 response_format。
+pub fn renderDeepseek41(a: Allocator, context: std.json.Value) ![]const Part {
+    if (context != .object) return error.ExpectedObject;
+    const obj = context.object;
+    const msgs_v = obj.get("messages") orelse return error.InvalidTemplateContext;
+    if (msgs_v != .array) return error.InvalidTemplateContext;
+    if (msgs_v.array.items.len == 0) return error.InvalidTemplateContext;
+    const add_gen = if (obj.get("add_generation_prompt")) |v| (if (v == .bool) v.bool else false) else false;
+    const drop_thinking = if (obj.get("drop_thinking")) |v| (if (v == .bool) v.bool else true) else true;
+
+    var thinking = true;
+    if (obj.get("thinking_mode")) |v| {
+        if (v != .null) {
+            if (v == .string) thinking = std.mem.eql(u8, v.string, "thinking") else return error.UnsupportedTemplateFeature;
+        } else thinking = try dsDefaultThinking(obj);
+    } else thinking = try dsDefaultThinking(obj);
+
+    var budget: i64 = 75;
+    if (obj.get("reasoning_effort")) |v| switch (v) {
+        .null => {},
+        .string => |s| {
+            if (std.mem.eql(u8, s, "none")) budget = 75 else if (std.mem.eql(u8, s, "minimal") or std.mem.eql(u8, s, "low")) budget = 50 else if (std.mem.eql(u8, s, "medium") or std.mem.eql(u8, s, "high") or std.mem.eql(u8, s, "xhigh")) budget = 75 else if (std.mem.eql(u8, s, "max")) budget = 100 else return error.UnsupportedTemplateFeature;
+        },
+        .integer => |n| {
+            if (n < 1 or n > 100) return error.UnsupportedTemplateFeature;
+            budget = n;
+        },
+        else => return error.UnsupportedTemplateFeature,
+    };
+
+    // 1. 合并工具结果与连续用户轮次，应用顶层 tools/response_format。
+    var msgs: std.ArrayList(DsMsg) = .empty;
+    for (msgs_v.array.items) |raw| {
+        if (raw != .object) return error.InvalidTemplateContext;
+        const role_v = raw.object.get("role") orelse return error.InvalidTemplateContext;
+        if (role_v != .string) return error.InvalidTemplateContext;
+        const role = role_v.string;
+        const content_v = raw.object.get("content") orelse std.json.Value.null;
+        var rc: ?[]const u8 = null;
+        const rcv = raw.object.get("reasoning_content");
+        if (rcv != null and rcv.? != .null) {
+            if (rcv.? == .string) rc = rcv.?.string;
+        } else if (raw.object.get("thinking")) |tv| {
+            if (tv == .string) rc = tv.string;
+        }
+        if (std.mem.eql(u8, role, "tool")) {
+            var body: []const u8 = "";
+            switch (content_v) {
+                .null => body = if (raw.object.get("content") != null) "None" else "",
+                .string => |s| body = s,
+                .array => |arr| body = try dsJoinedText(a, arr.items),
+                else => return error.UnsupportedTemplateFeature,
+            }
+            var id_v = raw.object.get("tool_call_id") orelse std.json.Value.null;
+            if (id_v != .string) id_v = .{ .string = "" };
+            const block = DsBlock{ .kind = .tool_result, .text = body, .tool_id = id_v.string };
+            if (msgs.items.len != 0 and std.mem.eql(u8, msgs.items[msgs.items.len - 1].role, "user")) {
+                const last = &msgs.items[msgs.items.len - 1];
+                if (last.blocks == null) last.blocks = .empty;
+                try last.blocks.?.append(a, block);
+            } else {
+                var blocks: std.ArrayList(DsBlock) = .empty;
+                try blocks.append(a, block);
+                try msgs.append(a, .{ .role = "user", .blocks = blocks });
+            }
+        } else if (std.mem.eql(u8, role, "user")) {
+            const blocks = try dsBlocksFromContent(a, content_v);
+            if (msgs.items.len != 0 and std.mem.eql(u8, msgs.items[msgs.items.len - 1].role, "user") and msgs.items[msgs.items.len - 1].task == null) {
+                const last = &msgs.items[msgs.items.len - 1];
+                if (last.blocks == null) last.blocks = .empty;
+                try last.blocks.?.appendSlice(a, blocks.items);
+            } else {
+                try msgs.append(a, .{ .role = "user", .blocks = blocks });
+            }
+        } else {
+            var m: DsMsg = .{ .role = role };
+            switch (content_v) {
+                .null => {},
+                .string => |s| m.content = s,
+                .array => |arr| m.content = try dsJoinedText(a, arr.items),
+                else => return error.UnsupportedTemplateFeature,
+            }
+            m.reasoning_content = rc;
+            if (raw.object.get("tool_calls")) |tc| {
+                if (tc == .array) m.tool_calls = tc.array.items else if (tc != .null) return error.UnsupportedTemplateFeature;
+            }
+            if (raw.object.get("tools")) |tv| m.tools = tv;
+            if (raw.object.get("response_format")) |rv| m.response_format = rv;
+            if (raw.object.get("wo_eos")) |wv| m.wo_eos = wv == .bool and wv.bool;
+            if (raw.object.get("task")) |tv| {
+                if (tv == .null) {} else if (tv == .string) m.task = tv.string else return error.UnsupportedTemplateFeature;
+            }
+            try msgs.append(a, m);
+        }
+    }
+
+    const top_tools = obj.get("tools") orelse std.json.Value.null;
+    const top_rf = obj.get("response_format") orelse std.json.Value.null;
+    if (valueTruthy(top_tools) or valueTruthy(top_rf)) {
+        if (msgs.items.len == 0 or !std.mem.eql(u8, msgs.items[0].role, "system")) {
+            try msgs.insert(a, 0, .{ .role = "system" });
+        }
+        const first = &msgs.items[0];
+        if (valueTruthy(top_tools) and !valueTruthy(first.tools)) first.tools = top_tools;
+        if (valueTruthy(top_rf) and !valueTruthy(first.response_format)) first.response_format = top_rf;
+    }
+
+    // 2. 按前一个 assistant 的 tool_calls 顺序重排工具结果。
+    var ids: std.ArrayList([]const u8) = .empty;
+    for (msgs.items) |*m| {
+        if (std.mem.eql(u8, m.role, "assistant") and m.tool_calls.len != 0) {
+            ids.clearRetainingCapacity();
+            for (m.tool_calls) |tc| {
+                var id: []const u8 = "";
+                if (tc == .object) {
+                    if (tc.object.get("id")) |iv| {
+                        if (iv == .string and iv.string.len != 0) id = iv.string;
+                    }
+                    if (id.len == 0) {
+                        if (tc.object.get("function")) |fv| {
+                            if (fv == .object) {
+                                if (fv.object.get("id")) |iv| {
+                                    if (iv == .string) id = iv.string;
+                                }
+                            }
+                        }
+                    }
+                }
+                try ids.append(a, id);
+            }
+        } else if (std.mem.eql(u8, m.role, "user") and m.blocks != null) {
+            var count: usize = 0;
+            for (m.blocks.?.items) |b| if (b.kind == .tool_result) {
+                count += 1;
+            };
+            if (count > 1) {
+                const Order = struct { order: usize, block: DsBlock };
+                var trs: std.ArrayList(Order) = .empty;
+                for (m.blocks.?.items) |b| {
+                    if (b.kind != .tool_result) continue;
+                    var order: usize = 0;
+                    for (ids.items, 0..) |id, ii| {
+                        if (id.len != 0 and std.mem.eql(u8, id, b.tool_id)) order = ii;
+                    }
+                    try trs.append(a, .{ .order = order, .block = b });
+                }
+                for (1..trs.items.len) |i| {
+                    const key = trs.items[i];
+                    var j = i;
+                    while (j > 0 and trs.items[j - 1].order > key.order) : (j -= 1) trs.items[j] = trs.items[j - 1];
+                    trs.items[j] = key;
+                }
+                var k: usize = 0;
+                for (m.blocks.?.items) |*b| {
+                    if (b.kind == .tool_result) {
+                        b.* = trs.items[k].block;
+                        k += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 计算最后一个起始用户轮与是否带工具。
+    var last_user: isize = -1;
+    var has_tools = false;
+    for (msgs.items, 0..) |m, idx| {
+        var starts = std.mem.eql(u8, m.role, "system") and idx > 0;
+        if (std.mem.eql(u8, m.role, "user")) {
+            if (m.blocks) |blocks| {
+                var found = false;
+                for (blocks.items) |b| {
+                    if (b.kind == .text or b.kind == .image) {
+                        found = true;
+                        break;
+                    }
+                }
+                starts = found;
+            } else starts = true;
+        }
+        if (starts) last_user = @intCast(idx);
+        if (valueTruthy(m.tools)) has_tools = true;
+    }
+    const effective_drop = drop_thinking and !has_tools;
+
+    var out: std.ArrayList(Part) = .empty;
+    try out.append(a, .{ .bytes = "<｜begin▁of▁sentence｜>", .input = false });
+    const append = struct {
+        fn f(aa: Allocator, o: *std.ArrayList(Part), s: Bytes, input: bool) !void {
+            if (s.len != 0) try o.append(aa, .{ .bytes = s, .input = input });
+        }
+    }.f;
+    const effort_header = try std.fmt.allocPrint(a, "Reasoning Effort: {d} (range 1-100, the higher the value, the more thorough the reasoning)\n\n", .{budget});
+
+    for (msgs.items, 0..) |m, idx| {
+        const idx_i: isize = @intCast(idx);
+        if (idx == 0) {
+            if (thinking or std.mem.eql(u8, m.role, "system")) try append(a, &out, "<｜System｜>", false);
+            if (thinking) try append(a, &out, effort_header, false);
+        }
+        if (std.mem.eql(u8, m.role, "system")) {
+            if (idx > 0) try append(a, &out, "<｜System｜>", false);
+            try append(a, &out, m.content, true);
+            if (valueTruthy(m.tools)) {
+                try append(a, &out, "\n\n", false);
+                var tools_buf: std.ArrayList(u8) = .empty;
+                try dsRenderTools(a, &tools_buf, m.tools);
+                try append(a, &out, tools_buf.items, false);
+            }
+            if (valueTruthy(m.response_format)) {
+                try append(a, &out, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n", false);
+                const rf = try pythonJson(a, m.response_format);
+                try append(a, &out, rf, false);
+            }
+        } else if (std.mem.eql(u8, m.role, "user")) {
+            try append(a, &out, "<｜User｜>", false);
+            var first = true;
+            if (m.blocks) |blocks| for (blocks.items) |b| {
+                if (!first) try append(a, &out, "\n\n", false);
+                first = false;
+                switch (b.kind) {
+                    .text => try append(a, &out, b.text, true),
+                    .image => try append(a, &out, "<｜deepseek_image｜>", false),
+                    .tool_result => {
+                        try append(a, &out, "<tool_result>", false);
+                        try append(a, &out, b.text, true);
+                        try append(a, &out, "</tool_result>", false);
+                    },
+                    .unsupported => {
+                        try append(a, &out, "[Unsupported ", false);
+                        try append(a, &out, b.text, true);
+                        try append(a, &out, "]", false);
+                    },
+                }
+            };
+        } else if (std.mem.eql(u8, m.role, "latest_reminder")) {
+            try append(a, &out, "<｜latest_reminder｜>", false);
+            try append(a, &out, m.content, true);
+        } else if (std.mem.eql(u8, m.role, "assistant")) {
+            const prev_has_task = idx > 0 and msgs.items[idx - 1].task != null;
+            if (thinking and !prev_has_task and (!effective_drop or idx_i > last_user)) {
+                try append(a, &out, m.reasoning_content orelse "", true);
+                try append(a, &out, "</think>", false);
+            }
+            try append(a, &out, m.content, true);
+            if (m.tool_calls.len != 0) try dsRenderToolCalls(a, &out, m.tool_calls);
+            if (!m.wo_eos) try append(a, &out, "<｜end▁of▁sentence｜>", false);
+        } else return error.UnsupportedTemplateFeature;
+
+        const last = idx + 1 == msgs.items.len;
+        const next_role: ?[]const u8 = if (!last) msgs.items[idx + 1].role else null;
+        if (last or (next_role != null and (std.mem.eql(u8, next_role.?, "assistant") or std.mem.eql(u8, next_role.?, "latest_reminder")))) {
+            if (m.task) |task| {
+                const task_tok: ?[]const u8 = if (std.mem.eql(u8, task, "action")) "<｜action｜>" else if (std.mem.eql(u8, task, "query")) "<｜query｜>" else if (std.mem.eql(u8, task, "authority")) "<｜authority｜>" else if (std.mem.eql(u8, task, "domain")) "<｜domain｜>" else if (std.mem.eql(u8, task, "title")) "<｜title｜>" else if (std.mem.eql(u8, task, "read_url")) "<｜read_url｜>" else null;
+                const tok = task_tok orelse return error.UnsupportedTemplateFeature;
+                if (std.mem.eql(u8, task, "action")) {
+                    try append(a, &out, "<｜Assistant｜>", false);
+                    try append(a, &out, if (thinking) "<think>" else "</think>", false);
+                }
+                try append(a, &out, tok, false);
+            } else if ((std.mem.eql(u8, m.role, "user") or (std.mem.eql(u8, m.role, "system") and idx > 0)) and (add_gen or !last)) {
+                try append(a, &out, "<｜Assistant｜>", false);
+                const open = thinking and (!effective_drop or idx_i >= last_user);
+                try append(a, &out, if (open) "<think>" else "</think>", false);
+            }
+        }
+    }
+    return out.items;
+}
+
+fn dsDefaultThinking(obj: std.json.ObjectMap) !bool {
+    if (obj.get("thinking")) |v| {
+        if (v != .null and v != .string) return valueTruthy(v);
+    }
+    if (obj.get("enable_thinking")) |v| {
+        if (v != .null) return valueTruthy(v);
+    }
+    if (obj.get("reasoning_effort")) |v| {
+        if (v == .string and std.mem.eql(u8, v.string, "none")) return false;
+    }
+    return true;
 }
 
 test "DeepSeek-V4.1 简化模板与官方输出一致并保留用户文本边界" {
@@ -684,27 +1198,245 @@ test "DeepSeek-V4.1 简化模板与官方输出一致并保留用户文本边界
     try std.testing.expectEqualStrings("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hi<｜Assistant｜><think>", b2.items);
 }
 
+test "DeepSeek 简化模板：工具定义、调用历史与结果重排" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"messages":[
+        \\{"role":"user","content":"查天气"},
+        \\{"role":"assistant","tool_calls":[
+        \\{"id":"a","type":"function","function":{"name":"find","arguments":{"q":"x"}}},
+        \\{"id":"b","type":"function","function":{"name":"lookup","arguments":{"city":"杭州"}}}]},
+        \\{"role":"tool","tool_call_id":"b","content":"B"},
+        \\{"role":"tool","tool_call_id":"a","content":"A"}],
+        \\"tools":[{"type":"function","function":{"name":"find","description":"查找","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}},{"type":"function","function":{"name":"lookup","description":"查询","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],
+        \\"add_generation_prompt":true,"enable_thinking":false}
+    , .{ .allocate = .alloc_always });
+    const parts = try renderDeepseek41(a, ctx);
+    var out: std.ArrayList(u8) = .empty;
+    for (parts) |p| try out.appendSlice(a, p.bytes);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "## Tools\n\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"name\": \"find\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "<｜DSML｜ invoke name=\"find\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "<｜DSML｜ parameter name=\"city\" string=\"true\">杭州") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "<｜User｜><tool_result>A</tool_result>\n\n<tool_result>B</tool_result>") != null);
+}
+
 // ---------------------------------------------------------------------------
-// Muse-Glimmer 1.5 简化模板（无工具、无图片）
+// Muse-Glimmer 1.5 简化模板（含工具调用）
 // ---------------------------------------------------------------------------
 
-/// 与官方 `chat_template.jinja` 在「纯文本、无工具、无图片/视频」条件下的逐字节
-/// 输出一致：sys 块 + `<|start|>{role}<|message|>...` 轮次，assistant 带
-/// `to=user` / 推理段 `to=self`。`bos` 由调用方从 tokenizer 配置传入。
+fn museEscHeaderBuf(a: Allocator, out: *std.ArrayList(u8), s: Bytes) !void {
+    var tmp: std.ArrayList(u8) = .empty;
+    try appendEscMuse(&tmp, a, s);
+    for (tmp.items) |c| try out.append(a, if (c == '\r' or c == '\n') @as(u8, ' ') else c);
+}
+
+fn museEscAttrBuf(a: Allocator, out: *std.ArrayList(u8), s: Bytes) !void {
+    var tmp: std.ArrayList(u8) = .empty;
+    try museEscHeaderBuf(a, &tmp, s);
+    for (tmp.items) |c| switch (c) {
+        '&' => try out.appendSlice(a, "&amp;"),
+        '"' => try out.appendSlice(a, "&quot;"),
+        '\'' => try out.appendSlice(a, "&#39;"),
+        '<' => try out.appendSlice(a, "&lt;"),
+        '>' => try out.appendSlice(a, "&gt;"),
+        else => try out.append(a, c),
+    };
+}
+
+fn museEscBuf(a: Allocator, out: *std.ArrayList(u8), s: Bytes) !void {
+    try appendEscMuse(out, a, s);
+}
+
+fn museFn(tool: std.json.Value) ?std.json.Value {
+    if (tool != .object) return null;
+    if (tool.object.get("function")) |f| {
+        if (f == .object) return f;
+    }
+    return tool;
+}
+
+fn museFnLine(a: Allocator, out: *std.ArrayList(u8), name: Bytes, fn_v: std.json.Value, deferred: bool) !void {
+    if (fn_v != .object) return error.ExpectedFunction;
+    if (deferred) {
+        // 简化路径没有 deferred_render_mode 变体，但在出现 defer_loading 时仍按默认描述渲染。
+        try out.appendSlice(a, "\n{\"name\": ");
+        var tmp: std.ArrayList(u8) = .empty;
+        try appendJsonString(a, &tmp, name);
+        try museEscBuf(a, out, tmp.items);
+        try out.appendSlice(a, ", \"description\": ");
+        const dv = fn_v.object.get("description") orelse std.json.Value.null;
+        const desc: []const u8 = if (dv == .string) try std.fmt.allocPrint(a, "{s} [deferred: use tool_search to load full schema]", .{dv.string}) else " [deferred: use tool_search to load full schema]";
+        tmp.clearRetainingCapacity();
+        try appendJsonString(a, &tmp, desc);
+        try museEscBuf(a, out, tmp.items);
+        try out.appendSlice(a, ", \"defer_loading\": true}");
+        return;
+    }
+    const dv = fn_v.object.get("description") orelse std.json.Value.null;
+    const desc: []const u8 = if (valueTruthy(dv)) try valueText(a, dv) else "";
+    const pv = fn_v.object.get("parameters") orelse std.json.Value.null;
+    var p_json: []const u8 = undefined;
+    if (pv == .object) {
+        if (pv.object.count() == 0) {
+            p_json = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
+        } else if (!pv.object.contains("additionalProperties")) {
+            const raw = try pythonJson(a, pv);
+            p_json = try std.fmt.allocPrint(a, "{s}, \"additionalProperties\": false}}", .{raw[0 .. raw.len - 1]});
+        } else p_json = try pythonJson(a, pv);
+    } else if (valueTruthy(pv)) {
+        p_json = try pythonJson(a, pv);
+    } else {
+        p_json = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
+    }
+    try out.appendSlice(a, "\n{\"name\": ");
+    var tmp: std.ArrayList(u8) = .empty;
+    try appendJsonString(a, &tmp, name);
+    try museEscBuf(a, out, tmp.items);
+    try out.appendSlice(a, ", \"description\": ");
+    tmp.clearRetainingCapacity();
+    try appendJsonString(a, &tmp, desc);
+    try museEscBuf(a, out, tmp.items);
+    try out.appendSlice(a, ", \"parameters\": ");
+    try museEscBuf(a, out, p_json);
+    try out.append(a, '}');
+}
+
+fn museRenderToolDefs(a: Allocator, tools: []const std.json.Value) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "In this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata");
+    var loose = false;
+    var fns: std.ArrayList(u8) = .empty;
+    for (tools) |tool| {
+        if (tool != .object) return error.ExpectedTools;
+        const kind_v = tool.object.get("type") orelse std.json.Value.null;
+        if (kind_v == .string and std.mem.eql(u8, kind_v.string, "namespace")) {
+            // 协议适配层目前只生成函数工具；命名空间按最小结构保留元数据。
+            const nv = tool.object.get("name") orelse return error.ExpectedFunction;
+            if (nv != .string) return error.ExpectedFunction;
+            try out.appendSlice(a, "\n{\"name\": ");
+            var tmp: std.ArrayList(u8) = .empty;
+            try appendJsonString(a, &tmp, nv.string);
+            try museEscBuf(a, &out, tmp.items);
+            try out.appendSlice(a, ", \"description\": \"\"}");
+            continue;
+        }
+        const fn_v = museFn(tool) orelse return error.ExpectedFunction;
+        const nv = fn_v.object.get("name") orelse return error.ExpectedFunction;
+        if (nv != .string) return error.ExpectedFunction;
+        if (!loose) {
+            try out.appendSlice(a, "\n{\"name\": \"\", \"description\": \"\"}");
+            loose = true;
+        }
+        const is_deferred = if (fn_v.object.get("defer_loading")) |dv| (dv == .bool and dv.bool) else false;
+        try museFnLine(a, &fns, nv.string, fn_v, is_deferred);
+    }
+    try out.appendSlice(a, "\n// Function schemas");
+    try out.appendSlice(a, fns.items);
+    try out.appendSlice(a, "\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.");
+    return out.items;
+}
+
+fn museRenderRecipients(a: Allocator, tools: []const std.json.Value) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
+    var recipients: std.ArrayList([]const u8) = .empty;
+    try recipients.appendSlice(a, &.{ "\"self\"", "\"commentary\"" });
+    if (tools.len != 0) {
+        var first: ?[]const u8 = null;
+        var names: std.ArrayList([]const u8) = .empty;
+        for (tools) |tool| {
+            if (tool != .object) continue;
+            const kind_v = tool.object.get("type") orelse std.json.Value.null;
+            if (kind_v == .string and std.mem.eql(u8, kind_v.string, "namespace")) {
+                if (tool.object.get("name")) |nv| if (nv == .string) try names.append(a, try std.fmt.allocPrint(a, "{s}.*", .{nv.string}));
+            } else if (first == null) {
+                const fn_v = museFn(tool) orelse continue;
+                const nv = fn_v.object.get("name") orelse continue;
+                if (nv != .string) continue;
+                first = nv.string;
+                try names.append(a, try std.fmt.allocPrint(a, "[func_name] (e.g., {s})", .{nv.string}));
+            }
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn f(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.order(u8, x, y) == .lt;
+            }
+        }.f);
+        var prev: ?[]const u8 = null;
+        for (names.items) |nm| {
+            if (prev != null and std.mem.eql(u8, prev.?, nm)) continue;
+            prev = nm;
+            var q: std.ArrayList(u8) = .empty;
+            try q.append(a, '"');
+            try museEscHeaderBuf(a, &q, nm);
+            try q.append(a, '"');
+            try recipients.append(a, q.items);
+        }
+        try out.appendSlice(a, "- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    try recipients.append(a, "\"user\"");
+    try out.appendSlice(a, "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: ");
+    for (recipients.items, 0..) |r, i| {
+        if (i != 0) try out.appendSlice(a, ", ");
+        try out.appendSlice(a, r);
+    }
+    try out.append(a, '.');
+    return out.items;
+}
+
+fn museRenderAtem(a: Allocator, tc: std.json.Value) ![]const u8 {
+    if (tc != .object) return error.ExpectedFunction;
+    const fn_v = tc.object.get("function") orelse return error.ExpectedFunction;
+    if (fn_v != .object) return error.ExpectedFunction;
+    const nv = fn_v.object.get("name") orelse return error.ExpectedFunction;
+    if (nv != .string) return error.ExpectedFunction;
+    const args_v = fn_v.object.get("arguments") orelse std.json.Value.null;
+    const args = try toolArgumentObject(a, args_v);
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "<atem:function_calls>\n<atem:invoke name=\"");
+    try museEscAttrBuf(a, &out, nv.string);
+    try out.appendSlice(a, "\">\n");
+    var it = args.object.iterator();
+    while (it.next()) |e| {
+        try out.appendSlice(a, "<atem:parameter name=\"");
+        try museEscAttrBuf(a, &out, e.key_ptr.*);
+        try out.appendSlice(a, "\">");
+        switch (e.value_ptr.*) {
+            .bool => |b| try out.appendSlice(a, if (b) "true" else "false"),
+            .null => try out.appendSlice(a, "null"),
+            .object, .array => {
+                const js = try pythonJson(a, e.value_ptr.*);
+                try museEscBuf(a, &out, js);
+            },
+            .string => |s| try museEscBuf(a, &out, s),
+            .integer, .float, .number_string => {
+                const js = try pythonJson(a, e.value_ptr.*);
+                try museEscBuf(a, &out, js);
+            },
+        }
+        try out.appendSlice(a, "</atem:parameter>\n");
+    }
+    try out.appendSlice(a, "</atem:invoke>\n</atem:function_calls>");
+    return out.items;
+}
+
+/// 与官方 `chat_template.jinja` 的文本路径对齐：sys 块 + `<|start|>{role}<|message|>...`
+/// 轮次，assistant 带 `to=user` / 推理段 `to=self`，并按官方 ATEM 格式渲染工具定义与调用。
+/// `bos` 由调用方从 tokenizer 配置传入。
 pub fn renderMuse(a: Allocator, context: std.json.Value, bos: []const u8) ![]const Part {
     if (context != .object) return error.ExpectedObject;
     const obj = context.object;
-    if (obj.get("tools")) |v| {
-        if (v != .null and !(v == .array and v.array.items.len == 0)) return error.UnsupportedTemplateFeature;
-    }
-    if (obj.get("response_format")) |v| {
-        if (v != .null) return error.UnsupportedTemplateFeature;
-    }
     const msgs_v = obj.get("messages") orelse return error.InvalidTemplateContext;
     if (msgs_v != .array) return error.InvalidTemplateContext;
     const msgs = msgs_v.array.items;
     if (msgs.len == 0) return error.InvalidTemplateContext;
     const add_gen = if (obj.get("add_generation_prompt")) |v| (if (v == .bool) v.bool else false) else false;
+    const tools_v = obj.get("tools") orelse std.json.Value.null;
+    const tools: []const std.json.Value = if (tools_v == .array) tools_v.array.items else &.{};
+    const has_tools = tools.len != 0;
 
     var out: std.ArrayList(Part) = .empty;
     try out.append(a, .{ .bytes = bos, .input = false });
@@ -743,29 +1475,52 @@ pub fn renderMuse(a: Allocator, context: std.json.Value, bos: []const u8) ![]con
             if (rv == .string and (std.mem.eql(u8, rv.string, "system") or std.mem.eql(u8, rv.string, "developer"))) {
                 var tmp: std.ArrayList(u8) = .empty;
                 try contentOf(a, &tmp, msgs[0]);
-                instructions = try a.dupe(u8, tmp.items);
+                var ins: []const u8 = try a.dupe(u8, tmp.items);
+                ins = try replaceAllLiteral(a, ins, "Reasoning effort", "Reasoning strength");
+                ins = try replaceAllLiteral(a, ins, "Reasoning Effort", "Reasoning Strength");
+                ins = try replaceAllLiteral(a, ins, "reasoning effort", "reasoning strength");
+                ins = try replaceAllLiteral(a, ins, "REASONING EFFORT", "REASONING STRENGTH");
+                if (ins.len != 0) instructions = ins;
                 rest = msgs[1..];
             }
         }
     }
 
-    // 系统块：默认两行 + 可选 instructions + 固定推理强度（xhigh=512）+ recipients。
-    try out.append(a, .{ .bytes = "<|start|>system<|message|>", .input = false });
-    try out.append(a, .{ .bytes = "You are an open source large language model trained by Meta Superintelligence Labs", .input = false });
-    try out.append(a, .{ .bytes = "\n\nKnowledge cutoff: 2026-02-28.", .input = false });
+    // 系统块：默认两行 + 可选 instructions + 工具定义 + schema + 推理强度 + recipients。
+    try out.append(a, .{ .bytes = "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.", .input = false });
     if (instructions) |ins| {
         try out.append(a, .{ .bytes = "\n\n", .input = false });
         try out.append(a, .{ .bytes = ins, .input = true });
     }
-    try out.append(a, .{
-        .bytes = "\n\nReasoning strength: 512." ++
-            "\n\nUse the appropriate recipient for each message:\n\n" ++
-            "- \"self\": private reasoning and tool planning.\n" ++
-            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n" ++
-            "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n" ++
-            "\n# Valid recipients: \"self\", \"commentary\", \"user\".",
-        .input = false,
-    });
+    if (has_tools) {
+        const defs = try museRenderToolDefs(a, tools);
+        try out.append(a, .{ .bytes = "\n\n", .input = false });
+        try out.append(a, .{ .bytes = defs, .input = false });
+    }
+    if (obj.get("response_format")) |rf| {
+        if (rf == .object) {
+            const kind_v = rf.object.get("type") orelse std.json.Value.null;
+            if (kind_v == .string and std.mem.eql(u8, kind_v.string, "json_schema")) {
+                if (rf.object.get("json_schema")) |js| {
+                    if (js == .object and js.object.get("schema") != null and js.object.get("schema").? == .object) {
+                        var tmp: std.ArrayList(u8) = .empty;
+                        try tmp.appendSlice(a, "\n\nIn your final response to the user's latest message the output must adhere to the following json schema: ");
+                        const sj = try pythonJson(a, js.object.get("schema").?);
+                        try museEscBuf(a, &tmp, sj);
+                        try out.append(a, .{ .bytes = tmp.items, .input = false });
+                    }
+                }
+            }
+        }
+    }
+    var has_strength = false;
+    if (instructions) |ins| {
+        has_strength = std.mem.indexOf(u8, ins, "reasoning strength:") != null;
+    }
+    if (!has_strength) try out.append(a, .{ .bytes = "\n\nReasoning strength: 512.", .input = false });
+    const recipients = try museRenderRecipients(a, tools);
+    try out.append(a, .{ .bytes = "\n\n", .input = false });
+    try out.append(a, .{ .bytes = recipients, .input = false });
     try out.append(a, .{ .bytes = "<|eot|>", .input = false });
 
     for (rest, 0..) |m, idx| {
@@ -773,7 +1528,15 @@ pub fn renderMuse(a: Allocator, context: std.json.Value, bos: []const u8) ![]con
         const rv = m.object.get("role") orelse return error.InvalidTemplateContext;
         if (rv != .string) return error.InvalidTemplateContext;
         const role = rv.string;
-        _ = idx;
+        const last = idx + 1 == rest.len;
+        const next_role: ?[]const u8 = if (!last) blk: {
+            const n = rest[idx + 1];
+            if (n == .object) {
+                const nr = n.object.get("role") orelse break :blk null;
+                break :blk if (nr == .string) nr.string else null;
+            }
+            break :blk null;
+        } else null;
         if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "developer")) {
             try out.append(a, .{ .bytes = "<|start|>", .input = false });
             try out.append(a, .{ .bytes = role, .input = false });
@@ -789,12 +1552,44 @@ pub fn renderMuse(a: Allocator, context: std.json.Value, bos: []const u8) ![]con
             try appendMuseContent(&out, a, tmp.items);
             try out.append(a, .{ .bytes = "<|eot|>", .input = false });
         } else if (std.mem.eql(u8, role, "tool")) {
-            const nm_v = m.object.get("name") orelse return error.UnsupportedTemplateFeature;
-            if (nm_v != .string) return error.UnsupportedTemplateFeature;
+            var tname: ?[]const u8 = null;
+            if (m.object.get("name")) |nv| {
+                if (nv == .string and nv.string.len != 0) tname = nv.string;
+            }
+            if (tname == null) {
+                var tcid: ?[]const u8 = null;
+                var resolved: []const u8 = "";
+                if (m.object.get("tool_call_id")) |iv| {
+                    if (iv == .string and iv.string.len != 0) {
+                        tcid = iv.string;
+                        resolved = iv.string;
+                    }
+                }
+                for (msgs) |mm| {
+                    if (mm != .object) continue;
+                    const tcs = mm.object.get("tool_calls") orelse continue;
+                    if (tcs != .array) continue;
+                    for (tcs.array.items) |tc| {
+                        if (tc != .object) continue;
+                        const idv = tc.object.get("id") orelse continue;
+                        if (tcid == null or idv != .string or !std.mem.eql(u8, idv.string, tcid.?)) continue;
+                        const fv = tc.object.get("function") orelse continue;
+                        if (fv != .object) continue;
+                        const nm = fv.object.get("name") orelse continue;
+                        if (nm == .string) resolved = nm.string;
+                    }
+                }
+                if (resolved.len != 0) tname = resolved;
+            }
+            const name = tname orelse return error.UnsupportedTemplateFeature;
+            var hdr: std.ArrayList(u8) = .empty;
+            try museEscHeaderBuf(a, &hdr, name);
+            var attr: std.ArrayList(u8) = .empty;
+            try museEscAttrBuf(a, &attr, name);
             try out.append(a, .{ .bytes = "<|start|>tool ", .input = false });
-            try out.append(a, .{ .bytes = nm_v.string, .input = true });
+            try out.append(a, .{ .bytes = hdr.items, .input = true });
             try out.append(a, .{ .bytes = "<|message|><tool_output name=\"", .input = false });
-            try out.append(a, .{ .bytes = nm_v.string, .input = true });
+            try out.append(a, .{ .bytes = attr.items, .input = true });
             try out.append(a, .{ .bytes = "\">\n", .input = false });
             var tmp: std.ArrayList(u8) = .empty;
             try contentOf(a, &tmp, m);
@@ -812,18 +1607,59 @@ pub fn renderMuse(a: Allocator, context: std.json.Value, bos: []const u8) ![]con
             }
             if (reasoning) |rs| {
                 try out.append(a, .{ .bytes = "<|start|>assistant to=self<|message|>", .input = false });
-                try out.append(a, .{ .bytes = rs, .input = true });
+                var esc: std.ArrayList(u8) = .empty;
+                try appendEscMuse(&esc, a, rs);
+                try out.append(a, .{ .bytes = esc.items, .input = true });
                 try out.append(a, .{ .bytes = "<|eom|>", .input = false });
             }
             var body: std.ArrayList(u8) = .empty;
             try contentOf(a, &body, m);
-            if (m.object.get("tool_calls")) |tc| {
-                if (tc != .null and !(tc == .array and tc.array.items.len == 0)) return error.UnsupportedTemplateFeature;
-            }
-            if (body.items.len != 0) {
-                try out.append(a, .{ .bytes = "<|start|>assistant to=user<|message|>", .input = false });
+            const calls_v = m.object.get("tool_calls") orelse std.json.Value.null;
+            const has_calls = calls_v == .array and calls_v.array.items.len != 0;
+            if (calls_v != .null and calls_v != .array) return error.UnsupportedTemplateFeature;
+            if (has_calls) {
+                if (body.items.len != 0) {
+                    try out.append(a, .{ .bytes = "<|start|>assistant to=commentary<|message|>", .input = false });
+                    try appendMuseContent(&out, a, body.items);
+                    try out.append(a, .{ .bytes = "<|eom|>", .input = false });
+                }
+                const end_token: []const u8 = if (next_role != null and std.mem.eql(u8, next_role.?, role)) "<|eom|>" else "<|eot|>";
+                for (calls_v.array.items, 0..) |tc, ci| {
+                    if (tc != .object) return error.ExpectedFunction;
+                    const fv = tc.object.get("function") orelse return error.ExpectedFunction;
+                    if (fv != .object) return error.ExpectedFunction;
+                    const nm = fv.object.get("name") orelse return error.ExpectedFunction;
+                    if (nm != .string) return error.ExpectedFunction;
+                    var hdr: std.ArrayList(u8) = .empty;
+                    try museEscHeaderBuf(a, &hdr, nm.string);
+                    try out.append(a, .{ .bytes = "<|start|>assistant to=", .input = false });
+                    try out.append(a, .{ .bytes = hdr.items, .input = true });
+                    try out.append(a, .{ .bytes = "<|message|>", .input = false });
+                    const atem = try museRenderAtem(a, tc);
+                    try out.append(a, .{ .bytes = atem, .input = false });
+                    const term: []const u8 = if (ci + 1 == calls_v.array.items.len) end_token else "<|eom|>";
+                    try out.append(a, .{ .bytes = term, .input = false });
+                }
+            } else if (body.items.len != 0 or reasoning == null) {
+                var recipient: []const u8 = "user";
+                if (m.object.get("recipient")) |recv| {
+                    if (recv == .string and recv.string.len != 0) recipient = recv.string;
+                }
+                var end_turn = false;
+                if (std.mem.eql(u8, recipient, "user")) {
+                    end_turn = true;
+                } else if (std.mem.eql(u8, recipient, "self") or std.mem.eql(u8, recipient, "commentary")) {
+                    end_turn = false;
+                } else if (m.object.get("end_turn")) |et| {
+                    if (et == .bool) end_turn = et.bool;
+                }
+                var hdr: std.ArrayList(u8) = .empty;
+                try museEscHeaderBuf(a, &hdr, recipient);
+                try out.append(a, .{ .bytes = "<|start|>assistant to=", .input = false });
+                try out.append(a, .{ .bytes = hdr.items, .input = true });
+                try out.append(a, .{ .bytes = "<|message|>", .input = false });
                 try appendMuseContent(&out, a, body.items);
-                try out.append(a, .{ .bytes = "<|eot|>", .input = false });
+                try out.append(a, .{ .bytes = if (end_turn) "<|eot|>" else "<|eom|>", .input = false });
             }
         } else {
             return error.UnsupportedTemplateFeature;
@@ -891,6 +1727,27 @@ test "Muse-Glimmer 简化模板：system 块、user/assistant 轮次与生成提
     for (parts) |p| try b.appendSlice(a, p.bytes);
     try std.testing.expect(std.mem.startsWith(u8, b.items, "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 512."));
     try std.testing.expect(std.mem.indexOf(u8, b.items, "<|start|>user<|message|>Hi < |start|><|eot|><|start|>assistant") != null);
+}
+
+test "Muse-Glimmer 简化模板：工具定义、调用历史与按 tool_call_id 解析工具名" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"messages":[
+        \\{"role":"user","content":"查天气"},
+        \\{"role":"assistant","content":"先查","reasoning_content":"需要工具","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":{"city":"杭州","days":2}}}]},
+        \\{"role":"tool","tool_call_id":"c1","content":"晴"}],
+        \\"tools":[{"type":"function","function":{"name":"get_weather","description":"查询天气","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}],
+        \\"add_generation_prompt":true}
+    , .{ .allocate = .alloc_always });
+    const parts = try renderMuse(a, ctx, "");
+    var out: std.ArrayList(u8) = .empty;
+    for (parts) |p| try out.appendSlice(a, p.bytes);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "// Function schemas\n{\"name\": \"get_weather\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., get_weather)\", \"user\".") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "<|start|>assistant to=commentary<|message|>先查<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">杭州</atem:parameter>\n<atem:parameter name=\"days\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n晴\n</tool_output><|eot|>") != null);
 }
 
 test "Muse-Glimmer 模板：图片占位符作为非输入片段保留为特殊 token" {

@@ -168,6 +168,10 @@ python3 tests/check_multimodal.py --model qwen
 
 `--mmproj` 选用与语言模型配套的投影器。服务检查投影器类型和嵌入宽度。视觉编码在 CPU 执行，wukong 的语言后端按模板顺序预填充文本与视觉行；图像使用时间、高度、宽度三个交错的位置坐标。未配置投影器的服务对图片返回 HTTP 400。语音和视频输入暂未接入。
 
+### DeepSeek-V4.1-Flash 与 Muse-Glimmer 1.5 简化模板
+
+两者的官方 `chat_template.jinja` 使用了通用 Jinja 解释器尚未覆盖的大量特性，因此 `serve`、`chat` 和 `tui` 使用逐字节对齐官方输出的简化渲染器，并分别按模型格式回读工具调用：DeepSeek-V4.1 使用 `｜DSML｜` 调用格式，Muse-Glimmer 使用 ATEM `<atem:function_calls>` 格式。三种 HTTP 入口均支持工具定义、工具调用历史（OpenAI/Messages 的 JSON 字符串参数会在边界解析）与工具结果；简化模板还处理 DeepSeek 的工具结果重排、图片占位符以及模板上下文中的 `response_format`。
+
 ### Qwen4-35B-A3B 文本推理
 
 Qwen4-35B-A3B 使用 GGUF 架构 `qwen4exp`。`run`、`chat` 和 `serve` 均接收第一片路径，其余分片按同目录的标准 GGUF 名称加载。例如：
