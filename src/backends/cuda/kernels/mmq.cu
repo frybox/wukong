@@ -1217,7 +1217,8 @@ static cudaError_t mmq_mma_k_launch(const unsigned char *d_w, const unsigned cha
     // 大矩阵用 8-warp/128 行 block：同样的共享内存预算下把 occupancy 从
     // 8 warps/SM 提到 16 warps/SM（两个 256 线程 block），与 IQ 内核一致。
     // 小行数矩阵仍用 4-warp/64 行，并在 token 少时收窄 token_tile 以换并行块数。
-    const bool use_w8 = rows >= 2048 && tokens > 8;
+    // 9–16 行验证也走 16 列分块，避免被 8 warp 分支强制扩成 64 列。
+    const bool use_w8 = rows >= 2048 && tokens > 8 && (tokens > 16 || wk_gpu_cc() != 809);
     const int tile = (tokens <= 16 || (rows <= 512 && tokens > 16)) ? 16 : 64;
     if (use_w8) {
         int sms = wk_gpu_sm_count();
@@ -3150,7 +3151,7 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
     constexpr int SB_PAD = 16;
     constexpr int SBT_STRIDE = 256 + SB_PAD;
     constexpr int SA_BYTES = NWARPS * 16 * SA_STRIDE;
-    constexpr int SB_BYTES = WK_MMQ_STAGE_TILES * WK_MMQ_TILE_TOKENS * SBT_STRIDE;
+    constexpr int SB_BYTES = (MT == 1 ? 1 : WK_MMQ_STAGE_TILES) * WK_MMQ_TILE_TOKENS * SBT_STRIDE;
     int8_t *sB = sA + SA_BYTES;
     int8_t *sAw = sA + warp * 16 * SA_STRIDE;
     // ls 值域只到 ±32（IQ4_XS 的 -32 bias 是下限），用 short 存：每块省 4.6 KiB
@@ -3174,7 +3175,7 @@ __device__ __forceinline__ void wk_iq_panel(const unsigned char *w, const unsign
     // (16 rows x TT tokens) D-fragment sum for token-tile t, accumulated across
     // all super-blocks b.
     constexpr int TT = WK_MMQ_TILE_TOKENS;
-    constexpr int NSTG = WK_MMQ_STAGE_TILES;     // acc-tiles per sB staging
+    constexpr int NSTG = MT == 1 ? 1 : WK_MMQ_STAGE_TILES;     // acc-tiles per sB staging
     constexpr int NT = TT / 8;                    // mma instructions per tile
     constexpr int NACC = 4 * NT;                  // D registers per tile
     constexpr int MAX_TILES = MT;
@@ -4233,9 +4234,32 @@ static int wk_iq_warps(int rows) {
     return 8;
 }
 
+// 验证恰好占一个 16 行分块，只保留一组累加器，不分配第二个激活分块。
+template<class T>
+static __global__ void wk_iq_single_tile(const unsigned char *w, const unsigned char *x,
+                                         float *out, int rows, int cols) {
+    wk_iq_panel<T, 4, true, false, 1>(w, x, out, rows, cols, 16, 1);
+}
+
+template<class T>
+static cudaError_t launch_single_tile(const unsigned char *w, const unsigned char *x, float *out,
+                                      int rows, int cols, int type, cudaStream_t stream) {
+    constexpr int bytes = (64 + 16) * 272 + 64 * 16;
+    wk_iq_single_tile<T><<<rows / 64, 128, bytes + wk_iq_grid_bytes(type), stream>>>(w, x, out, rows, cols);
+    return cudaGetLastError();
+}
+
 static cudaError_t mmq_mma_iq_launch(const unsigned char *d_w, const unsigned char *d_xq,
                                      float *d_out, int rows, int cols, int tokens, int ttype,
                                      cudaStream_t stream) {
+    if (tokens == 16 && rows % 64 == 0 && wk_gpu_cc() == 809) {
+        switch (ttype) {
+            case WK_TT_IQ3_S:   return launch_single_tile<WKIq3S>(d_w, d_xq, d_out, rows, cols, ttype, stream);
+            case WK_TT_IQ3_XXS: return launch_single_tile<WKIq3Xxs>(d_w, d_xq, d_out, rows, cols, ttype, stream);
+            case WK_TT_IQ2_S:   return launch_single_tile<WKIq2S>(d_w, d_xq, d_out, rows, cols, ttype, stream);
+            default: break;
+        }
+    }
     const int nw = wk_iq_warps(rows);
     const int rowtile = nw * 16;
     // grid.x is one row tile (NWARPS*16 rows) per block; grid.y is the token

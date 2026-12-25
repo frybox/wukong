@@ -133,6 +133,7 @@ pub const Model = struct {
     host_logits: []f32,
     host_gate: []f32,
     host_arg: []usize,
+    confidence: [64]f32 = @splat(0),
 
     fn initExec(m: *Model, a: A, loaded: *const model_source.ModelSource.Loaded, kind: backend.Kind, device: i32, threads: usize, widest: usize, chunk: usize) !void {
         if (kind == .cpu) {
@@ -569,6 +570,7 @@ pub const Model = struct {
             for (0..rank) |j| {
                 prev_scaled[j] = readScalar(m.sel_prev, @as(usize, prev_token) * rank + j) * gate[j];
             }
+            var scores: [64]f32 = undefined;
             var best: usize = 0;
             var best_score: f32 = -std.math.inf(f32);
             for (0..count) |ci| {
@@ -577,11 +579,16 @@ pub const Model = struct {
                 const off = @as(usize, tok) * rank;
                 for (0..rank) |j| sc += readScalar(m.sel_next, off + j) * prev_scaled[j];
                 sc += cand_scores[ci];
+                scores[ci] = sc;
                 if (sc > best_score) {
                     best_score = sc;
                     best = ci;
                 }
             }
+            // 只用候选格点内的相对分数估计置信度，主模型仍逐位置判定。
+            var mass: f32 = 0;
+            for (scores[0..count]) |score| mass += @exp(score - best_score);
+            m.confidence[pos_i] = 1 / mass;
             const chosen = cand_ids[best];
             chain[produced] = chosen;
             produced += 1;

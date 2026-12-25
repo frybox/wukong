@@ -434,6 +434,42 @@ extern "C" __global__ void k_argmax_batch(const float *__restrict__ d_x, int n, 
     if (tid == 0) d_out[blockIdx.y] = s_idx[0];
 }
 
+// 验证批的每行同时求主模型最优项和候选与最优项的分差。候选按值传参，
+// 最后一行只取最优项。主机仅回读每行 8 字节，复用验证结束后的临时区。
+struct VerifyCandidates { unsigned id[64]; };
+struct VerifyResult { unsigned id; float gap; };
+
+static __global__ void verify_gaps(const float *logits, int n, VerifyCandidates candidates,
+                                  VerifyResult *out) {
+    __shared__ float values[kArgmaxThreads];
+    __shared__ int ids[kArgmaxThreads];
+    const int tid = threadIdx.x, row = blockIdx.x;
+    const float *x = logits + (size_t)row * n;
+    float best = -CUDART_INF_F;
+    int index = 0;
+    for (int i = tid; i < n; i += blockDim.x)
+        argmax_combine(best, index, x[i], i);
+    values[tid] = best;
+    ids[tid] = index;
+    argmax_block_reduce(values, ids, tid);
+    if (tid == 0) {
+        const unsigned c = candidates.id[row];
+        out[row] = {unsigned(ids[0]), c < unsigned(n) ? values[0] - x[c] : CUDART_INF_F};
+    }
+}
+
+extern "C" int wk_verify_gaps(const float *x, int n, int rows, const unsigned *ids,
+                              VerifyResult *scratch, VerifyResult *host) {
+    if (rows < 1 || rows > 64 || n < 1) return cudaErrorInvalidValue;
+    VerifyCandidates candidates = {};
+    for (int i = 0; i < rows - 1; ++i) candidates.id[i] = ids[i];
+    candidates.id[rows - 1] = unsigned(n);
+    verify_gaps<<<rows, kArgmaxThreads>>>(x, n, candidates, scratch);
+    const auto rc = cudaGetLastError();
+    if (rc != cudaSuccess) return rc;
+    return cudaMemcpy(host, scratch, rows * sizeof(VerifyResult), cudaMemcpyDeviceToHost);
+}
+
 // 每个 warp 取 512 项中的前 16 个。分区外的第 17 名不可能进入全局前 16，
 // 所以可逐级归并。保留原词表下标，分数相同优先较小的下标。
 struct RankedValue { float score; int id; };

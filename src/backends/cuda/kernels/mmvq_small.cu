@@ -429,6 +429,10 @@ static int launch_tokens(const unsigned char *w, const unsigned char *x, float *
         if (tokens == 7) return launch_rows<TYPE, 7, 1>(w, x, out, rows, cols, stream);
         if (tokens == 8) return launch_rows<TYPE, 8, 1>(w, x, out, rows, cols, stream);
     } else if constexpr (TYPE == WK_TT_IQ2_S || TYPE == WK_TT_IQ2_XXS || TYPE == WK_TT_IQ2_XS) {
+        if constexpr (TYPE == WK_TT_IQ2_S) {
+            if (tokens == 5) return launch_rows<TYPE, 5, 2>(w, x, out, rows, cols, stream);
+            if (tokens == 6) return launch_rows<TYPE, 6, 2>(w, x, out, rows, cols, stream);
+        }
         if (tokens == 2) return launch_rows<TYPE, 2, 2>(w, x, out, rows, cols, stream);
         if (tokens == 3) return launch_rows<TYPE, 3, 4>(w, x, out, rows, cols, stream);
         if (tokens == 4) return launch_rows<TYPE, 4, 4>(w, x, out, rows, cols, stream);

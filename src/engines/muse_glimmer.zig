@@ -1444,7 +1444,7 @@ pub const Engine = struct {
 
     /// 提交一个验证批（rows 行、位置 pos0..pos0+rows-1），全部行的 argmax
     /// 写回 `y[0..rows]`。只有单 stage、ads 在设备上的草稿路径会调用。
-    fn verifyBatch(e: *Engine, tokens: []const u32, pos0: usize, y: []u32) !void {
+    fn verifyBatch(e: *Engine, tokens: []const u32, pos0: usize, y: []u32, gaps: ?[]f32) !void {
         const st = e.stages[0];
         const rows = tokens.len;
         if (rows == 0 or rows > st.verify_rows or rows > y.len) return error.InvalidBatchSize;
@@ -1459,7 +1459,17 @@ pub const Engine = struct {
         st.in_q.push(j);
         const done = e.done_q.pop() orelse return error.JobPoolExhausted;
         e.free_q.push(done);
-        st.exec.argmaxRows(backend.StepCtx{}, st.logits_rows.span(0, rows * e.cfg.vocab), rows, y[0..rows]);
+        const logits = st.logits_rows.span(0, rows * e.cfg.vocab);
+        if (gaps) |out| {
+            const gpu = @import("../backends/cuda/backend.zig");
+            var results: [64]gpu.VerifyResult = undefined;
+            if (rows > results.len or out.len < rows or
+                !gpu.CudaBackend.verifyGaps(logits, tokens[1..], st.norm_rows, results[0..rows])) return error.CudaLaunchFailed;
+            for (results[0..rows], 0..) |r, i| {
+                y[i] = r.id;
+                out[i] = r.gap;
+            }
+        } else st.exec.argmaxRows(backend.StepCtx{}, logits, rows, y[0..rows]);
     }
 
     // 复用上下文中的连续片段。只读已经提交的 token，所有候选仍经主模型逐位置验证。
@@ -1481,8 +1491,35 @@ pub const Engine = struct {
         return 0;
     }
 
-    /// DFlash2 草稿的贪心推测解码：prefill 之后每轮草稿提议 + target 批量验证，
-    /// 输出与普通贪心解码逐 token 一致（草稿只省时间，不改变序列）。
+    // 只在连续命中有希望抵消额外验证行耗时时保留后续草稿，至少检查前两项。
+    fn confidenceWidth(confidence: []const f32) usize {
+        var mass: f32 = 1;
+        for (confidence, 0..) |p, i| {
+            mass *= p;
+            if (i >= 2 and !(mass >= 0.15)) return i;
+        }
+        return confidence.len;
+    }
+
+    // 仅用作近似模式的退回条件，不从历史提取候选。三个连续相同的短周期
+    // 至少覆盖六个 token 时暂时恢复严格验证，防止错误循环被宽松阈值放大。
+    fn repeatedTail(history: []const u32) bool {
+        for (1..17) |period| {
+            const n = @max(6, 3 * period);
+            if (history.len < n) return false;
+            const tail = history[history.len - n ..];
+            if (std.mem.eql(u32, tail[0 .. n - period], tail[period..])) return true;
+        }
+        return false;
+    }
+
+    fn withinGap(cfg: Config, target: u32, candidate: u32, gap: f32, margin: f32, deviations: usize) bool {
+        // ATEM 控制符及停止符严格由主模型决定。每个验证块至多接受三次分歧。
+        return deviations < 3 and target < 200000 and candidate < 200000 and
+            !cfg.isStop(target) and !cfg.isStop(candidate) and gap >= 0 and gap <= margin;
+    }
+
+    /// 默认使用主模型贪心判定。近似判定必须显式开启，且禁用历史提议。
     fn generateDraft(
         e: *Engine,
         a: std.mem.Allocator,
@@ -1514,10 +1551,22 @@ pub const Engine = struct {
         var proposed: usize = 0;
         var accepted: usize = 0;
         var pos_reached: [64]usize = @splat(0);
+        var attempts: [64]usize = @splat(0);
         var chain: [64]u32 = undefined;
         var inputs: [64]u32 = undefined;
         var y: [64]u32 = undefined;
         const spec_prof = process_env.get("WUKONG_MUSE_SPEC_PROF") != null;
+        const margin = std.fmt.parseFloat(f32, process_env.get("WUKONG_MUSE_DRAFT_GAP") orelse "0") catch return error.InvalidDraftGap;
+        if (!std.math.isFinite(margin) or margin < 0 or margin > 6) return error.InvalidDraftGap;
+        const relaxed = e.kind == .cuda and margin > 0;
+        var strict_until: usize = 0;
+        var recent_changes: [10]usize = @splat(0);
+        var gaps: [64]f32 = undefined;
+        var changed: usize = 0;
+        var regret: f64 = 0;
+        if (relaxed) std.debug.print("[muse-glimmer] 近似验证，最大分差 {d}，关闭上下文提议\n", .{margin});
+        const use_lookup = !relaxed and e.draft_max == null and e.kind == .cuda and
+            !std.mem.eql(u8, process_env.get("WUKONG_MUSE_LOOKUP") orelse "1", "0");
         var ns_prop: i96 = 0;
         var ns_verify: i96 = 0;
         var ns_ingest: i96 = 0;
@@ -1538,6 +1587,13 @@ pub const Engine = struct {
             if (gen.items.len == n) break;
             if (halt != null and halt.?.*) break;
 
+            // 近 64 个位置内十次偏离或检测到短周期时，至少 32 个位置使用严格验证。
+            if (relaxed and gen.items.len >= strict_until and
+                (repeatedTail(gen.items) or (changed >= recent_changes.len and
+                gen.items.len - recent_changes[changed % recent_changes.len] <= 64)))
+                strict_until = gen.items.len + 32;
+            const allow_gap = relaxed and gen.items.len >= strict_until;
+            const draft_width: usize = if (allow_gap) 15 else 4;
             const avail = e.limit - pos0;
             const max_rows = @min(st.verify_rows, avail);
             const room = max_rows -| 1;
@@ -1552,15 +1608,17 @@ pub const Engine = struct {
             }
             const t_prop = if (spec_prof) Io.Clock.Timestamp.now(io, .awake) else undefined;
             const k = blk: {
-                if (e.draft_max == null and e.kind == .cuda) {
+                if (use_lookup) {
                     const matches = lookupContinuation(prompt, gen.items, chain[0..max_chain]);
                     if (matches > 0) break :blk matches;
                 }
-                const width = @min(max_chain, dr.cfg.block_size - 1, e.draft_max orelse 4);
+                const width = @min(max_chain, dr.cfg.block_size - 1, e.draft_max orelse draft_width);
                 const kk = dr.propose(st.exec, backend.StepCtx{}, st.embed.?, st.output_weight.?, pos0, next, chain[0..width]) catch |err| {
                     std.debug.print("[muse-glimmer] draft propose 失败：{s}\\n", .{@errorName(err)});
                     break :blk 0;
                 };
+                if (!allow_gap and e.kind == .cuda and e.draft_max == null)
+                    break :blk confidenceWidth(dr.confidence[0..kk]);
                 break :blk kk;
             };
             if (spec_prof) ns_prop += t_prop.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
@@ -1574,16 +1632,28 @@ pub const Engine = struct {
             inputs[0] = next;
             @memcpy(inputs[1 .. k + 1], chain[0..k]);
             const t_ver = if (spec_prof) Io.Clock.Timestamp.now(io, .awake) else undefined;
-            try e.verifyBatch(inputs[0 .. k + 1], pos0, y[0 .. k + 1]);
+            try e.verifyBatch(inputs[0 .. k + 1], pos0, y[0 .. k + 1], if (allow_gap) &gaps else null);
             if (spec_prof) ns_verify += t_ver.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             var m: usize = 0;
-            while (m < k and y[m] == chain[m]) : (m += 1) {}
+            var deviations: usize = 0;
+            while (m < k) : (m += 1) {
+                if (y[m] == chain[m]) {
+                    if (e.cfg.isStop(y[m])) break;
+                    continue;
+                }
+                if (!allow_gap or !withinGap(e.cfg, y[m], chain[m], gaps[m], margin, deviations)) break;
+                deviations += 1;
+                recent_changes[changed % recent_changes.len] = gen.items.len + m;
+                changed += 1;
+                regret += gaps[m];
+            }
             lookup_limit = if (m == k and k >= 31) 63 else 31;
             const next_after: u32 = y[m];
             rounds += 1;
             proposed += k;
             accepted += m;
             if (m < pos_reached.len) pos_reached[m] += 1;
+            if (spec_prof) attempts[k] += 1;
             // 已提交 = 本轮处理的 next（pos0）加上接受的 m 个草稿，共 m+1 行特征。
             const t_ing = if (spec_prof) Io.Clock.Timestamp.now(io, .awake) else undefined;
             dr.ingest(pos0, 0, m + 1) catch |err| {
@@ -1606,7 +1676,19 @@ pub const Engine = struct {
         const end_ts = Io.Clock.Timestamp.now(io, .awake);
         const prefill_ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6;
         const decode_ms: f64 = @as(f64, @floatFromInt(mid_ts.durationTo(end_ts).raw.nanoseconds)) / 1e6;
+        if (relaxed) std.debug.print("[muse-gap] changed={d} generated={d} total_gap={d:.2}\n", .{changed, gen.items.len, regret});
         if (spec_prof) {
+            var tried: usize = 0;
+            var hit: usize = 0;
+            var i: usize = attempts.len;
+            while (i > 1) {
+                i -= 1;
+                tried += attempts[i];
+                hit += pos_reached[i];
+                if (tried != 0) std.debug.print("[muse-hit] position={d} matched={d}/{d} ({d:.1}%)\n", .{
+                    i, hit, tried, 100.0 * @as(f64, @floatFromInt(hit)) / @as(f64, @floatFromInt(tried)),
+                });
+            }
             std.debug.print("[muse-spec] rounds={d} propose_ms={d:.1} verify_ms={d:.1} ingest_ms={d:.1}\n", .{
                 rounds,
                 @as(f64, @floatFromInt(ns_prop)) / 1e6,
@@ -2082,6 +2164,25 @@ fn hostRmsNormNoscale(x: []f32, eps: f32) void {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "muse_glimmer: 草稿置信度截断和近似验证保护" {
+    try testing.expectEqual(0, Engine.confidenceWidth(&.{}));
+    try testing.expectEqual(1, Engine.confidenceWidth(&.{0.01}));
+    try testing.expectEqual(2, Engine.confidenceWidth(&.{ 0.8, 0.4, 0.3, 0.9 }));
+    try testing.expectEqual(4, Engine.confidenceWidth(&.{ 0.9, 0.9, 0.8, 0.7 }));
+    try testing.expect(Engine.repeatedTail(&.{ 0, 1, 2, 1, 2, 1, 2 }));
+    try testing.expect(Engine.repeatedTail(&.{ 1, 1, 1, 1, 1, 1 }));
+    try testing.expect(!Engine.repeatedTail(&.{ 0, 1, 2, 1, 2, 1, 3 }));
+    const cfg = Config{ .eos_token_id = 55, .eot_token_id = 56 };
+    try testing.expect(Engine.withinGap(cfg, 1, 2, 1, 1, 2));
+    try testing.expect(!Engine.withinGap(cfg, 1, 2, 1, 1, 3));
+    try testing.expect(!Engine.withinGap(cfg, 1, 2, 1.1, 1, 0));
+    try testing.expect(!Engine.withinGap(cfg, 1, 2, std.math.nan(f32), 1, 0));
+    for ([_]u32{ 55, 56, 200000, 200008 }) |id| {
+        try testing.expect(!Engine.withinGap(cfg, id, 2, 0.1, 1, 0));
+        try testing.expect(!Engine.withinGap(cfg, 1, id, 0.1, 1, 0));
+    }
+}
 
 test "muse_glimmer: 仅从已提交历史提议，按剩余预算截断" {
     const prompt = [_]u32{ 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 };

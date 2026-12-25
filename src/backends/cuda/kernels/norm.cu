@@ -261,11 +261,35 @@ extern "C" int wk_launch_rmsnorm_sigmoid128(float *x, const float *gate, const f
     return (int)cudaGetLastError();
 }
 
+// 短批量宽行先发出全部读取，平方和维持原来的线程分工与累加顺序。
+// 独立编译以免影响通用内核的寄存器占用。
+static __global__ void rmsnorm_wide(float *out, const float *x, const float *w, float eps) {
+    const float *xr = x + (size_t)blockIdx.x * 6656;
+    float *orow = out + (size_t)blockIdx.x * 6656;
+    float values[26], weights[26];
+#pragma unroll
+    for (int j = 0; j < 26; ++j) {
+        values[j] = xr[threadIdx.x + 256 * j];
+        weights[j] = w[threadIdx.x + 256 * j];
+    }
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < 26; ++j)
+        sum = __fadd_rn(sum, __fmul_rn(values[j], values[j]));
+    const float s = 1.f / sqrtf(block_reduce(sum) / 6656.f + eps);
+#pragma unroll
+    for (int j = 0; j < 26; ++j)
+        orow[threadIdx.x + 256 * j] = __fmul_rn(__fmul_rn(values[j], s), weights[j]);
+}
+
 extern "C" int wk_launch_rmsnorm(float *d_out, const float *d_x, const float *d_w,
                                   int rows, int n, float eps, void *stream_v) {
     if (n <= 0 || rows <= 0) return (int)cudaSuccess;
     cudaStream_t stream = (cudaStream_t)stream_v;
-    k_rmsnorm<<<rows, kThreads, 0, stream>>>(d_out, d_x, d_w, n, eps);
+    if (n == 6656 && rows <= 16 && d_w)
+        rmsnorm_wide<<<rows, 256, 0, stream>>>(d_out, d_x, d_w, eps);
+    else
+        k_rmsnorm<<<rows, kThreads, 0, stream>>>(d_out, d_x, d_w, n, eps);
     return (int)cudaGetLastError();
 }
 

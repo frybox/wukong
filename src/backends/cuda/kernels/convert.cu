@@ -920,7 +920,8 @@ static __global__ void ring_store(const float *x,unsigned char *out,const int *p
 static __global__ void ring_plain(const float *x,unsigned char *out,const int *pos,int n,int kind,int cap){
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n)return;
-    size_t index=(size_t)((*pos+int(blockIdx.y))%cap)*n+i;
+    const size_t row = (size_t)*pos + blockIdx.y;
+    size_t index = (cap > 0 ? row % cap : row) * n + i;
     x+=blockIdx.y*n;
     if(kind<0)((float *)out)[index]=x[i];else ((unsigned short *)out)[index]=wk_st_scale_bits(x[i]);
 }
@@ -935,6 +936,13 @@ extern "C" int wk_launch_kv_quant_dslot(const float *d_x, void *d_out_base,
                                          void *stream_v)
 {
     if (nblocks_per_row <= 0 || rows_this <= 0) return (int)cudaSuccess;
+    // 连续半精度 KV 按元素搬运。继续从设备控制块读起始行，兼容图重放。
+    if (kind == 0 && row_bytes == nblocks_per_row * 64 && rows_this <= 64) {
+        const int n = nblocks_per_row * 32;
+        ring_plain<<<dim3((n + 255) / 256, rows_this), 256, 0, (cudaStream_t)stream_v>>>(
+            d_x, (unsigned char *)d_out_base, d_slot + XD_CTL_KV_SLOT, n, kind, 0);
+        return cudaGetLastError();
+    }
     const int total = nblocks_per_row * rows_this;
     const int threads = 128;
     const int blocks = (total + threads - 1) / threads;

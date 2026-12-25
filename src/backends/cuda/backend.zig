@@ -70,9 +70,11 @@ const Io = std.Io;
 //
 // 调用点统一走下面的 `Kernels` 命名空间（`const kern = Launch;`），纯粹是为了
 // 让发射点读起来仍是 `kern.mul_mat_vec(...)`；它不持有状态，编译成直接调用。
+pub const VerifyResult = extern struct { id: u32, gap: f32 };
 pub const RankedValue = extern struct { score: f32, id: u32 };
 
 const Kernels = struct {
+    extern fn wk_verify_gaps(x: [*]const f32, n: c_int, rows: c_int, ids: [*]const u32, scratch: [*]f32, host: [*]VerifyResult) callconv(.c) c_int;
     extern fn wk_top16_rows(logits: [*]const f32, width: c_int, rows: c_int, a: [*]f32, b: [*]f32, host: [*]RankedValue) callconv(.c) c_int;
     extern fn wk_launch_weighted_sum_rows(x: [*]const f32, y: [*]f32, width: c_int, top: c_int, tokens: c_int, scales: RowScales) c_int;
     extern fn wk_launch_situ_rows(pair: [*]const f32, y: [*]f32, width: c_int, count: c_int, scales: RowScales, beta: f32, limit: f32) c_int;
@@ -356,6 +358,7 @@ const Launch = if (cuda_linked) struct {
     const mul_mat_vec_f32 = Kernels.wk_launch_mul_mat_vec_f32;
     const lora_apply = Kernels.wk_launch_lora_apply;
     const mul_mat_vec_w16 = Kernels.wk_launch_mul_mat_vec_w16;
+    const verify_gaps = Kernels.wk_verify_gaps;
     const top16_rows = Kernels.wk_top16_rows;
     const half_project = Kernels.wk_half_project;
     const half_swiglu_project = Kernels.wk_half_swiglu_project;
@@ -498,6 +501,9 @@ const Launch = if (cuda_linked) struct {
     fn mul_mat_vec_w16(d_w: ?*const anyopaque, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_w, d_x, d_out, rows, cols, tokens, ttype, stream };
         return stubNoCudaKernels();
+    }
+    fn verify_gaps(_: [*]const f32, _: c_int, _: c_int, _: [*]const u32, _: [*]f32, _: [*]VerifyResult) c_int {
+        return -1;
     }
     fn top16_rows(logits: [*]const f32, width: c_int, rows: c_int, a: [*]f32, b: [*]f32, host: [*]RankedValue) c_int {
         _ = .{ logits, width, rows, a, b, host };
@@ -5205,6 +5211,14 @@ pub const CudaBackend = struct {
         for (0..rows) |r| out[r] = @intCast(host[r]);
     }
 
+    pub fn verifyGaps(logits: backend.Buf, ids: []const u32, scratch: backend.Buf, results: []VerifyResult) bool {
+        const rows = results.len;
+        if (!cuda_linked or rows == 0 or rows > 64 or ids.len != rows - 1 or scratch.len < 2 * rows or
+            logits.len % rows != 0 or logits.len / rows > std.math.maxInt(c_int)) return false;
+        return Launch.verify_gaps(dBufPtr(logits) orelse return false, @intCast(logits.len / rows), @intCast(rows),
+            ids.ptr, dBufPtr(scratch) orelse return false, results.ptr) == 0;
+    }
+
     /// 每行仅回传排序后的前 16 项。调用方复用两个空闲的设备缓冲做归并。
     pub fn top16Rows(logits: backend.Buf, rows: usize, a: backend.Buf, b: backend.Buf, host: []RankedValue) bool {
         if (!cuda_linked or rows == 0 or rows > 65535 or logits.len % rows != 0 or host.len < rows * 16) return false;
@@ -9180,6 +9194,129 @@ test "CUDA 窗口与全注意力: 分片异步加载的尾块与空分片" {
             try std.testing.expectEqual(0, Launch.attn_flash_full(dq, dg, dk, dv, dst, part, pos0, rows, window, heads, 1, hd, hd, scale, splits, null));
             try MatvecContext.copyFromDevice(std.mem.asBytes(&got), out);
             for (ref, got) |a, b| try std.testing.expectApproxEqAbs(a, b, 0.002);
+        }
+    }
+}
+
+test "CUDA 短批量验证: 候选分差、相同分数和末行" {
+    if (!cuda_linked or deviceCount() == 0) return;
+    const width = 1027;
+    const rows = 16;
+    var ctx = try MatvecContext.init(std.testing.allocator, width, rows);
+    defer ctx.deinit();
+    var x: [width * rows]f32 = @splat(-2);
+    var ids: [rows - 1]u32 = undefined;
+    for (0..rows) |r| {
+        x[r * width + r + 1] = 4;
+        x[r * width + width - 1] = 4;
+        if (r < rows - 1) ids[r] = if (r % 2 == 0) @intCast(r + 1) else 0;
+    }
+    const logits = backend.Buf{ .ptr = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&x)))), .len = x.len };
+    const tmp = backend.Buf{ .ptr = @ptrCast(@alignCast(try ctx.allocDevice(rows * 8))), .len = rows * 2 };
+    var result: [rows]VerifyResult = undefined;
+    try std.testing.expect(CudaBackend.verifyGaps(logits, &ids, tmp, &result));
+    for (result, 0..) |item, r| {
+        try std.testing.expectEqual(r + 1, item.id);
+        if (r == rows - 1) {
+            try std.testing.expect(std.math.isInf(item.gap));
+        } else try std.testing.expectEqual(@as(f32, if (r % 2 == 0) 0 else 6), item.gap);
+    }
+}
+
+test "CUDA 短批量验证: 宽行归一化与设备行号的半精度 KV 追加" {
+    if (!cuda_linked or deviceCount() == 0) return;
+    const n = 6656;
+    const rows = 5;
+    const dim = 512;
+    const slot = 3;
+    var ctx = try MatvecContext.init(std.testing.allocator, n, rows);
+    defer ctx.deinit();
+    var x: [n * rows]f32 = undefined;
+    var w: [n]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(446);
+    for (&x) |*v| v.* = rng.random().float(f32) * 2 - 1;
+    for (&w) |*v| v.* = rng.random().float(f32) + 0.5;
+    const px: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&x))));
+    const pw: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&w))));
+    const dst = try ctx.allocDevice(4 * x.len);
+    var y: [n * rows]f32 = undefined;
+    try std.testing.expectEqual(0, Launch.rmsnorm(@ptrCast(@alignCast(dst)), px, pw, rows, n, 1e-5, null));
+    try MatvecContext.copyFromDevice(std.mem.asBytes(&y), dst);
+    for (0..rows) |r| {
+        const xr = x[r * n ..][0..n];
+        var sum: f64 = 0;
+        for (xr) |v| sum += @as(f64, v) * v;
+        const scale: f32 = @floatCast(1.0 / @sqrt(sum / n + 1e-5));
+        for (xr, w, y[r * n ..][0..n]) |a, b, actual| {
+            try std.testing.expectApproxEqAbs(a * scale * b, actual, 0.000003);
+        }
+    }
+    const ctl = backend.GraphCtl{ .kv_slot = slot };
+    const pc: *c_int = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&ctl))));
+    var cache: [(slot + rows + 1) * dim]f16 = @splat(42);
+    const kv = try ctx.upload(std.mem.asBytes(&cache));
+    try std.testing.expectEqual(0, Launch.kv_quant_dslot(px, kv, pc, dim / 32, rows, dim * 2, 0, null));
+    try MatvecContext.copyFromDevice(std.mem.asBytes(&cache), kv);
+    for (cache, 0..) |actual, i| {
+        const expected: f16 = if (i >= slot * dim and i < (slot + rows) * dim) @floatCast(x[i - slot * dim]) else 42;
+        try std.testing.expectEqual(expected, actual);
+    }
+}
+
+test "CUDA 短批量验证: IQ2、IQ3 和 Q4_K 的短链与完整分块对拍" {
+    if (!cuda_linked or deviceCount() == 0) return;
+    const quant = @import("../../quant_dequant.zig");
+    const nb = 5;
+    const rows = 64;
+    const tokens = 16;
+    var ctx = try MatvecContext.init(std.testing.allocator, nb * 256, rows);
+    defer ctx.deinit();
+    inline for ([_]gguf.TensorType{ .iq2_s, .iq3_s, .iq3_xxs, .q4_k }) |kind| {
+        const bytes = comptime gguf.blockBytes(kind);
+        var weight: [rows * nb * bytes]u8 = undefined;
+        var input: [tokens * nb * 292]u8 = @splat(0);
+        var rng = std.Random.DefaultPrng.init(347);
+        rng.random().bytes(&weight);
+        for (0..nb * rows) |i| {
+            std.mem.writeInt(u16, weight[i * bytes ..][0..2], @bitCast(@as(f16, 0.0009765625)), .little);
+            if (kind == .q4_k) std.mem.writeInt(u16, weight[i * bytes ..][2..4], @bitCast(@as(f16, 0.00048828125)), .little);
+        }
+        for (0..tokens * nb) |i| {
+            const block = input[i * 292 ..][0..292];
+            std.mem.writeInt(u32, block[0..4], @bitCast(@as(f32, 0.0078125)), .little);
+            rng.random().bytes(block[4..260]);
+            for (0..16) |j| {
+                var sum: i16 = 0;
+                for (block[4 + 16 * j ..][0..16]) |q| sum += @as(i8, @bitCast(q));
+                std.mem.writeInt(i16, block[260 + 2 * j ..][0..2], sum, .little);
+            }
+        }
+        const w = try ctx.upload(&weight);
+        const x = try ctx.upload(&input);
+        const out = try ctx.allocDevice(rows * tokens * 4);
+        for ([_]usize{ 5, 6, 15, 16 }) |k| {
+            try std.testing.expectEqual(0, Launch.mul_mat_vec(w, x, @ptrCast(@alignCast(out)), rows, 256 * nb,
+                @intCast(k), @intCast(@backingInt(kind)), null));
+            var actual: [rows * tokens]f32 = undefined;
+            try MatvecContext.copyFromDevice(std.mem.sliceAsBytes(actual[0 .. rows * k]), out);
+            for (actual[0 .. rows * k], 0..) |value, i| {
+                var sum: f64 = 0;
+                for (0..nb) |b| {
+                    var f: [256]f32 = undefined;
+                    const block = weight[(i % rows * nb + b) * bytes ..][0..bytes];
+                    switch (kind) {
+                        .iq2_s => quant.dequantIQ2S(block, &f),
+                        .iq3_s => quant.dequantIQ3S(block, &f),
+                        .iq3_xxs => quant.dequantIQ3XXS(block, &f),
+                        .q4_k => quant.dequantQ4K(block, &f),
+                        else => unreachable,
+                    }
+                    for (input[(i / rows * nb + b) * 292 + 4 ..][0..256], f) |q, v| {
+                        sum += @as(f64, @floatFromInt(@as(i8, @bitCast(q)))) * v / 128;
+                    }
+                }
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(sum)), value, 0.00001);
+            }
         }
     }
 }
