@@ -98,7 +98,7 @@ zig-out/bin/wukong serve /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
   --model qwen --host 127.0.0.1 --port 8080 --backend cpu --threads 4
 ```
 
-服务支持 `POST /v1/chat/completions`，模型、tokenizer 和模板常驻内存，请求串行执行。默认监听 `127.0.0.1:8080`，模型名默认是 GGUF 文件名。三个协议入口均支持 Qwen3.5 和 Inkling 2 Mini 文本推理。配置 OpenAI 客户端时使用 `base_url="http://127.0.0.1:8080/v1"` 和启动时的模型名。服务当前无需认证。
+服务支持 `POST /v1/chat/completions`，模型、tokenizer 和模板常驻内存，请求串行执行。默认监听 `127.0.0.1:8080`，模型名默认是 GGUF 文件名。`GET /v1/models` 返回 OpenAI 格式的模型列表，仅包含启动时指定的当前模型。三个协议入口均支持 Qwen3.5 和 Inkling 2 Mini 文本推理。配置 OpenAI 客户端时使用 `base_url="http://127.0.0.1:8080/v1"` 和启动时的模型名。服务当前无需认证。
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \

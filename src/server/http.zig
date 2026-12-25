@@ -110,10 +110,15 @@ const Service = struct {
     muse: bool = false,
     muse_bos: Bytes = "",
     model: Bytes,
+    created: i64,
     io: Io,
     store: responses.Store = .{},
     fn handle(s: *Service, e: anytype, req: *Request, a: Allocator) !void {
         const target = req.head.target;
+        if (eq(u8, target, "/v1/models")) {
+            if (req.head.method != .GET) return problem(req, a, .method_not_allowed, "expected GET", false);
+            return jsonReply(req, a, .ok, .{ .object = "list", .data = .{.{ .id = s.model, .object = "model", .created = s.created, .owned_by = "wukong" }} });
+        }
         const anthropic = eq(u8, target, "/v1/messages");
         const route_prefix = "/v1/responses/";
         if (std.mem.startsWith(u8, target, route_prefix)) {
@@ -252,7 +257,7 @@ pub fn serve(a: Allocator, io: Io, e: anytype, tok: *Tokenizer, model: Bytes, ho
         e.g.getString("tokenizer.chat_template");
     const template: ?wk.chat_template.Template = if (is_ds41 or is_muse) null else try wk.chat_template.Template.compile(a, template_source orelse return error.MissingChatTemplate, &diag);
     const muse_bos: Bytes = if (is_muse) (e.loaded.tokenizer_bos_token orelse "") else "";
-    var service: Service = .{ .encoder = encoder, .io = io, .tok = tok, .model = model, .template = template, .deepseek41 = is_ds41, .muse = is_muse, .muse_bos = muse_bos };
+    var service: Service = .{ .encoder = encoder, .io = io, .tok = tok, .model = model, .created = Io.Timestamp.now(io, .real).toSeconds(), .template = template, .deepseek41 = is_ds41, .muse = is_muse, .muse_bos = muse_bos };
     defer service.store.deinit();
     const addr = try Io.net.IpAddress.parse(host, port);
     var listener = try addr.listen(io, .{ .reuse_address = true });
