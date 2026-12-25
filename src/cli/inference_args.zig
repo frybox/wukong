@@ -44,7 +44,7 @@ pub fn run(
                 "  --ctx-size N  context size (KV capacity; default: VRAM-adaptive for Muse-Glimmer, 4096 otherwise)\n" ++
                 "  --tokens-file FILE  comma or whitespace separated token IDs (run only)\n" ++
                 "  --dspark FILE  DSpark / DFlash2 draft GGUF（Muse-Glimmer 贪心推测解码；同目录 dflash*.gguf 自动发现）\n" ++
-                "  --draft-max N  maximum DSpark proposals per round (Muse default 4)\n" ++
+                "  --draft-max N  maximum DSpark proposals per round (Muse auto: 4 DFlash, up to 63 with CUDA context matches)\n" ++
                 "  --mmproj FILE  vision projector GGUF for serve (Muse 同目录 mmproj*.gguf 自动发现)\n" ++
                 "  --max-vram SIZE  Qwen4exp CUDA VRAM limit, e.g. 6GB or 6GiB\n" ++
                 "  --no-stage  Qwen4exp: disable multi-GPU pipeline parallelism\n" ++

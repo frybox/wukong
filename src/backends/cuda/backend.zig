@@ -70,7 +70,10 @@ const Io = std.Io;
 //
 // 调用点统一走下面的 `Kernels` 命名空间（`const kern = Launch;`），纯粹是为了
 // 让发射点读起来仍是 `kern.mul_mat_vec(...)`；它不持有状态，编译成直接调用。
+pub const RankedValue = extern struct { score: f32, id: u32 };
+
 const Kernels = struct {
+    extern fn wk_top16_rows(logits: [*]const f32, width: c_int, rows: c_int, a: [*]f32, b: [*]f32, host: [*]RankedValue) callconv(.c) c_int;
     extern fn wk_launch_weighted_sum_rows(x: [*]const f32, y: [*]f32, width: c_int, top: c_int, tokens: c_int, scales: RowScales) c_int;
     extern fn wk_launch_situ_rows(pair: [*]const f32, y: [*]f32, width: c_int, count: c_int, scales: RowScales, beta: f32, limit: f32) c_int;
     extern fn wk_launch_mul_mat_vec_id(w: [*]const u8, stride: usize, x: [*]const f32, q: [*]u8, y: [*]f32, cols: c_int, rows: c_int, kind: c_int, ids: RowIndices, count: c_int, repeat: c_int) c_int;
@@ -114,6 +117,8 @@ const Kernels = struct {
     /// 相乘；`handle` 为 null 时走内置的 `short_bf16_gemm`（wmma tile）。输出布局
     /// `out[t*rows + r]`（`split = rows`，`tile >= rows` 时单段）。
     extern fn wk_dense_create(handle: *?*anyopaque, stream: ?*anyopaque, work: ?*anyopaque, bytes: usize) callconv(.c) c_int;
+    extern fn wk_half_swiglu_project(handle: ?*anyopaque, w: *const [3]*anyopaque, kinds: *const [3]c_int, x: [*]const f32, out: [*]f32, cols: c_int, hidden: c_int, tokens: c_int, work: ?*anyopaque, gate: [*]f32, up: [*]f32) callconv(.c) c_int;
+    extern fn wk_half_project(handle: ?*anyopaque, w: *const anyopaque, x: [*]const f32, out: [*]f32, cols: c_int, rows: c_int, tokens: c_int, kind: c_int, work: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_dense_destroy(handle: ?*anyopaque) callconv(.c) void;
     extern fn wk_dense_project(handle: ?*anyopaque, w: ?[*]const u8, x: ?[*]const f32, out: ?[*]f32, cols: c_int, rows: c_int, tokens: c_int, kind: c_int, tile: c_int, split: c_int, input: ?*anyopaque, weights: ?*anyopaque, stream: ?*anyopaque) callconv(.c) c_int;
 
@@ -265,6 +270,10 @@ const Kernels = struct {
 /// `attn.cu` 的 `WK_ATTN_MAX_ROWS`：原 decode/split kernel 可见行数上限。
 const attn_max_rows: usize = 8192;
 
+pub fn halfPrefillEnabled() bool {
+    return std.mem.eql(u8, cudart.getenv("WUKONG_CUDA_FP16_PREFILL") orelse "", "1");
+}
+
 fn attnSplitFromEnv() usize {
     const v = cudart.getenv("WUKONG_CUDA_ATTN_SPLIT") orelse return 16;
     const n = std.fmt.parseInt(usize, std.mem.trim(u8, v, " \t"), 10) catch return 16;
@@ -347,6 +356,9 @@ const Launch = if (cuda_linked) struct {
     const mul_mat_vec_f32 = Kernels.wk_launch_mul_mat_vec_f32;
     const lora_apply = Kernels.wk_launch_lora_apply;
     const mul_mat_vec_w16 = Kernels.wk_launch_mul_mat_vec_w16;
+    const top16_rows = Kernels.wk_top16_rows;
+    const half_project = Kernels.wk_half_project;
+    const half_swiglu_project = Kernels.wk_half_swiglu_project;
     const dense_create = Kernels.wk_dense_create;
     const dense_destroy = Kernels.wk_dense_destroy;
     const dense_project = Kernels.wk_dense_project;
@@ -485,6 +497,18 @@ const Launch = if (cuda_linked) struct {
     }
     fn mul_mat_vec_w16(d_w: ?*const anyopaque, d_x: ?[*]const f32, d_out: ?[*]f32, rows: c_int, cols: c_int, tokens: c_int, ttype: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_w, d_x, d_out, rows, cols, tokens, ttype, stream };
+        return stubNoCudaKernels();
+    }
+    fn top16_rows(logits: [*]const f32, width: c_int, rows: c_int, a: [*]f32, b: [*]f32, host: [*]RankedValue) c_int {
+        _ = .{ logits, width, rows, a, b, host };
+        return stubNoCudaKernels();
+    }
+    fn half_project(handle: ?*anyopaque, w: *const anyopaque, x: [*]const f32, out: [*]f32, cols: c_int, rows: c_int, tokens: c_int, kind: c_int, work: ?*anyopaque) c_int {
+        _ = .{ handle, w, x, out, cols, rows, tokens, kind, work };
+        return stubNoCudaKernels();
+    }
+    fn half_swiglu_project(handle: ?*anyopaque, w: *const [3]*anyopaque, kinds: *const [3]c_int, x: [*]const f32, out: [*]f32, cols: c_int, hidden: c_int, tokens: c_int, work: ?*anyopaque, gate: [*]f32, up: [*]f32) c_int {
+        _ = .{ handle, w, kinds, x, out, cols, hidden, tokens, work, gate, up };
         return stubNoCudaKernels();
     }
     fn dense_create(handle: *?*anyopaque, stream: ?*anyopaque, work: ?*anyopaque, bytes: usize) c_int {
@@ -2081,6 +2105,58 @@ pub const CudaBackend = struct {
         cur.* = want;
     }
 
+    fn prepareDense(self: *CudaBackend) bool {
+        if (self.dense_handle != null) return true;
+        const cu = &(self.cu orelse return false);
+        ensureBuf(&cu.lib, &self.d_dense_ws, &self.d_dense_ws_bytes, 4 << 20) catch return false;
+        var h: ?*anyopaque = null;
+        if (Launch.dense_create(&h, null, self.d_dense_ws, self.d_dense_ws_bytes) != 0) return false;
+        self.dense_handle = h;
+        return true;
+    }
+
+    pub fn tryHalfSwiGlu(self: *CudaBackend, weights: [3]backend.LinearW, x: backend.Buf, out: backend.Buf, gate: backend.Buf, up: backend.Buf, tokens: usize) bool {
+        if (!cuda_linked or tokens < 512 or self.dense_handle == null or self.launchStream() != null or
+            !halfPrefillEnabled()) return false;
+        const cols = x.len / tokens;
+        const hidden = gate.len / tokens;
+        if (cols % 256 != 0 or hidden % 256 != 0 or up.len != gate.len or out.len != x.len) return false;
+        var w: [3]*anyopaque = undefined;
+        var kinds: [3]c_int = undefined;
+        for (weights, 0..) |weight, i| {
+            if (weight != .quant) return false;
+            const q = weight.quant;
+            if (q.cols() != (if (i == 2) hidden else cols) or q.rows != (if (i == 2) cols else hidden)) return false;
+            const entry = self.findDev(q.data.ptr) orelse return false;
+            if (@intFromPtr(entry.dev) % 8 != 0) return false;
+            w[i] = entry.dev;
+            kinds[i] = @intCast(@backingInt(q.ttype));
+        }
+        const src = dBufPtr(x) orelse return false;
+        const dst = dBufPtr(out) orelse return false;
+        if (@intFromPtr(src) % 16 != 0 or @intFromPtr(dst) % 8 != 0) return false;
+        const bytes = (cols * hidden + x.len) * @sizeOf(u16);
+        const cu = &(self.cu orelse return false);
+        ensureBuf(&cu.lib, &self.d_bf16_in, &self.d_bf16_in_bytes, bytes) catch return false;
+        return Launch.half_swiglu_project(self.dense_handle, &w, &kinds, src, dst, @intCast(cols), @intCast(hidden),
+            @intCast(tokens), self.d_bf16_in, dBufPtr(gate) orelse return false, dBufPtr(up) orelse return false) == 0;
+    }
+
+    // 显式选择半精度累加。仅直通大批量投影复用 BF16 临时区，分配失败回退 MMQ。
+    fn tryHalfProject(self: *CudaBackend, kind: gguf.TensorType, w: *anyopaque, x: [*]const f32, out: [*]f32, rows: usize, cols: usize, tokens: usize) bool {
+        if (!cuda_linked or self.dense_handle == null or rows % 8 != 0 or cols % 256 != 0 or
+            @intFromPtr(x) % 16 != 0 or @intFromPtr(out) % 8 != 0 or @intFromPtr(w) % 8 != 0) return false;
+        switch (kind) {
+            .q4_k, .q5_k, .iq3_s, .iq2_s, .iq3_xxs => {},
+            else => return false,
+        }
+        const bytes = (rows * cols + tokens * (rows + cols)) * @sizeOf(u16);
+        const cu = &(self.cu orelse return false);
+        ensureBuf(&cu.lib, &self.d_bf16_in, &self.d_bf16_in_bytes, bytes) catch return false;
+        return Launch.half_project(self.dense_handle, w, x, out, @intCast(cols), @intCast(rows), @intCast(tokens),
+            @intCast(@backingInt(kind)), self.d_bf16_in) == 0;
+    }
+
     /// BF16 批量投影的 cuBLAS/wmma 路径。成功返回 true（已写 `d_out`）；任何
     /// 条件不满足（句柄不可用、对齐等）返回 false，由调用方退回标量 w16 核。
     fn tryDenseBf16(self: *CudaBackend, w_dev: *anyopaque, d_x: [*]const f32, d_out: [*]f32, rows: usize, cols: usize, tokens: usize) bool {
@@ -2090,15 +2166,7 @@ pub const CudaBackend = struct {
         if ((tokens * cols) % 4 != 0) return false;
         const cu = &(self.cu orelse return false);
         ensureBuf(&cu.lib, &self.d_bf16_in, &self.d_bf16_in_bytes, tokens * cols * @sizeOf(u16)) catch return false;
-        if (self.dense_handle == null) {
-            ensureBuf(&cu.lib, &self.d_dense_ws, &self.d_dense_ws_bytes, 4 << 20) catch return false;
-            var h: ?*anyopaque = null;
-            if (Launch.dense_create(&h, null, self.d_dense_ws, self.d_dense_ws_bytes) == 0) {
-                self.dense_handle = h;
-            } else {
-                self.dense_handle = null; // 没有 cuBLAS：wk_dense_project 会走 short_bf16_gemm
-            }
-        }
+        _ = self.prepareDense();
         const rc = Launch.dense_project(
             self.dense_handle,
             @ptrCast(@alignCast(w_dev)),
@@ -3895,6 +3963,17 @@ pub const CudaBackend = struct {
                     d_out = @ptrCast(@alignCast(self.d_out.?));
                 }
 
+                if (k >= 512 and g.phase == .direct and self.launchStream() == null and
+                    halfPrefillEnabled() and
+                    self.tryHalfProject(q.ttype, e.dev, base_act, d_out, rows, cols, k))
+                {
+                    if (out_dev == null) self.downloadOut(outBuf.slice()[0 .. k * rows]);
+                    self.stat_ns_batchk += durNs(t0, self.io);
+                    self.stat_n_batchk += 1;
+                    if (self.gpuTimingOn()) self.batchKTimingEnd();
+                    return;
+                }
+
                 // Quantize ALL k tokens in ONE launch.
                 //
                 // The k activation rows are contiguous in `base_act` (k*cols
@@ -4076,6 +4155,7 @@ pub const CudaBackend = struct {
         try ensureBuf(&cu.lib, &self.d_act, &self.d_act_bytes, k * max_cols * @sizeOf(f32));
         try ensureBuf(&cu.lib, &self.d_xq, &self.d_xq_bytes, k * actBytes(.q8_k, max_cols));
         try ensureBuf(&cu.lib, &self.d_out, &self.d_out_bytes, k * max_cols * @sizeOf(f32));
+        if (k >= 512 and halfPrefillEnabled()) _ = self.prepareDense();
         // The decode-graph path runs after prefill, so THIS call is where the
         // scratch reaches its final size.  Re-assert the reservation for the
         // non-K sizes too: a decode step needs `max_cols`-sized `d_deq`/`d_idx`,
@@ -5074,10 +5154,8 @@ pub const CudaBackend = struct {
     // (temperature, top-k/p, RNG) whose reference implementation must not be
     // duplicated, and it needs the whole distribution.
 
-    /// Rows `dArgmaxRows` will accept in one call (the spec verify block).
-    /// Bounds the stack array the read-back lands in; the engine's own block
-    /// size is 16 for both DSpine and MTP.
-    const spec_argmax_rows: usize = 16;
+    /// 验证块最多 64 行，设备索引缓冲与主机回读区使用相同上限。
+    const spec_argmax_rows: usize = 64;
 
     /// `rows` argmaxes in ONE launch and ONE read-back.
     ///
@@ -5125,6 +5203,18 @@ pub const CudaBackend = struct {
             return;
         }
         for (0..rows) |r| out[r] = @intCast(host[r]);
+    }
+
+    /// 每行仅回传排序后的前 16 项。调用方复用两个空闲的设备缓冲做归并。
+    pub fn top16Rows(logits: backend.Buf, rows: usize, a: backend.Buf, b: backend.Buf, host: []RankedValue) bool {
+        if (!cuda_linked or rows == 0 or rows > 65535 or logits.len % rows != 0 or host.len < rows * 16) return false;
+        const width = logits.len / rows;
+        if (width < 16 or width > std.math.maxInt(c_int) - 511) return false;
+        const required = rows * ((width + 511) / 512) * 32;
+        if (a.len < required or b.len < required) return false;
+        const rc = Launch.top16_rows(dBufPtr(logits) orelse return false, @intCast(width), @intCast(rows),
+            dBufPtr(a) orelse return false, dBufPtr(b) orelse return false, host.ptr);
+        return rc == 0;
     }
 
     /// `Exec.argmaxConf`: argmax plus the top-1 softmax probability.
@@ -8394,7 +8484,7 @@ pub const CudaBackend = struct {
     fn launchAttnFlash(self: *CudaBackend, g: backend.StepCtx, pq: ?[*]const f32, pgate: ?[*]const f32,
         pk: ?[*]const f32, pv: ?[*]const f32, pgout: ?[*]f32, pos0: usize, rows: usize, window: usize,
         heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) bool {
-        if (self.kvKind() != 0 or hd != 128 or gqa == 0 or heads % gqa != 0 or (gqa % 8) != 0) return false;
+        if (build_options.cuda_turing or self.kvKind() != 0 or hd != 128 or gqa == 0 or heads % gqa != 0 or (gqa % 8) != 0) return false;
         const kv = heads / gqa;
         if (kv == 0 or kv_dim != kv * hd) return false;
         if (self.capturing(g)) self.graphAbandon(g, "attn flash partial buffer is not capture-safe");
@@ -8414,7 +8504,7 @@ pub const CudaBackend = struct {
     /// 滑动窗口 decode 注意力：只观看最近 `window` 行。窗口在主机端按
     /// `first = max(0, slot+1-window)` 换算出可见行数，kernel 直接吃标量
     /// `slot`/`window`（不参与 CUDA graph 捕获，捕获时需另做 dyn 版本）。
-    /// 可见行数超过 `attn_max_rows`（全注意力长上下文）时改走 flash 路径。
+    /// 可见行达到 128 时优先复用同一 KV 头的缓存。
     fn dAttnDecodeWindow(g: backend.StepCtx, ctx: *anyopaque, q: backend.Buf, gate: backend.Buf, kcache: backend.Buf,
                          vcache: backend.Buf, att: backend.Buf, gout: backend.Buf, slot: usize, window: usize,
                          heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) void {
@@ -8432,7 +8522,7 @@ pub const CudaBackend = struct {
                             if (dBufPtr(att)) |patt| {
                                 if (dBufPtr(gout)) |pgout| {
                                     const visible = if (window == 0 or window >= nrows) nrows else window;
-                                    if (visible > attn_max_rows and
+                                    if (visible >= 128 and
                                         self.launchAttnFlash(g, pq, pgate, pk, pv, pgout, slot, 1, window, heads, gqa, hd, kv_dim, scale)) return;
                                     const rc = Launch.attn_decode_window(pq, pgate, pk, pv, patt, pgout,
                                         @intCast(slot), @intCast(window), @intCast(heads), @intCast(gqa),
@@ -8468,15 +8558,8 @@ pub const CudaBackend = struct {
                     if (dBufPtr(kcache)) |pk| {
                         if (dBufPtr(vcache)) |pv| {
                             if (dBufPtr(gout)) |pgout| {
-                                // 长上下文走 flash（旧 chunk 内核无 GQA 共享且受 48 KB
-                                // 共享内存限制；可见行数超过上限时必然走）。短上下文
-                                // 保持旧内核，避免改变小 prompt 的数值路径。
-                                const first = if (window == 0 or window >= n_tot) 0 else n_tot - window;
-                                const visible_max = n_tot - first;
-                                const long_ctx = visible_max > attn_max_rows or visible_max + 2 > 12288 or
-                                    rows >= 16;
-                                if (long_ctx and
-                                    self.launchAttnFlash(g, pq, pgate, pk, pv, pgout, slot0, rows, window, heads, gqa, hd, kv_dim, scale)) return;
+                                // 小批验证也复用同组查询的 KV，避免逐头串行遍历历史。
+                                if (self.launchAttnFlash(g, pq, pgate, pk, pv, pgout, slot0, rows, window, heads, gqa, hd, kv_dim, scale)) return;
                                 const rc = Launch.attn_chunk_window(pq, pgate, pk, pv, pgout,
                                     @intCast(slot0), @intCast(rows), @intCast(window), @intCast(heads),
                                     @intCast(gqa), @intCast(hd), @intCast(kv_dim), scale, self.kvKind(), self.launchStream());
@@ -8955,3 +9038,148 @@ pub const MatvecContext = struct {
         o.device.deinit(o.a);
     }
 };
+
+test "CUDA Top16: 跨分块合并与相等分数的词表顺序" {
+    if (!cuda_linked or deviceCount() == 0) return;
+    const width = 202048;
+    const rows = 3;
+    var ctx = try MatvecContext.init(std.testing.allocator, width, rows);
+    defer ctx.deinit();
+    const scores = try std.testing.allocator.alloc(f32, width * rows);
+    defer std.testing.allocator.free(scores);
+    @memset(scores, -1);
+    for (0..rows) |r| {
+        for (0..8) |j| scores[(r + 1) * width - 1 - j * 17331] = @floatFromInt(j + 1 + r);
+    }
+    const logits = backend.Buf{ .ptr = @ptrCast(@alignCast(try ctx.upload(std.mem.sliceAsBytes(scores)))), .len = scores.len };
+    const size = rows * ((width + 511) / 512) * 32;
+    const a = backend.Buf{ .ptr = @ptrCast(@alignCast(try ctx.allocDevice(size * 4))), .len = size };
+    const b = backend.Buf{ .ptr = @ptrCast(@alignCast(try ctx.allocDevice(size * 4))), .len = size };
+    var ranked: [rows * 16]RankedValue = undefined;
+    try std.testing.expect(CudaBackend.top16Rows(logits, rows, a, b, &ranked));
+    for (0..rows) |r| {
+        for (ranked[r * 16 ..][0..16], 0..) |entry, j| {
+            const id = if (j < 8) width - 1 - (7 - j) * 17331 else j - 8;
+            try std.testing.expectEqual(id, entry.id);
+            try std.testing.expectEqual(scores[r * width + id], entry.score);
+        }
+    }
+}
+
+test "CUDA 半精度批量投影: GGUF 五种块格式与 Zig 逐项解码对拍" {
+    if (!cuda_linked or deviceCount() == 0) return;
+    const quant = @import("../../quant_dequant.zig");
+    const cols = 256;
+    const rows = 256;
+    const tokens = 17;
+    var ctx = try MatvecContext.init(std.testing.allocator, cols, rows);
+    defer ctx.deinit();
+    var handle: ?*anyopaque = null;
+    const ws = try ctx.allocDevice(4 << 20);
+    try std.testing.expectEqual(0, Launch.dense_create(&handle, null, ws, 4 << 20));
+    defer Launch.dense_destroy(handle);
+    const scratch = try ctx.allocDevice(2 * (cols * rows + tokens * (cols + rows)));
+    var rng = std.Random.DefaultPrng.init(1701);
+    var input: [cols * tokens]f32 = undefined;
+    for (&input) |*v| v.* = rng.random().float(f32) * 2 - 1;
+    const x: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&input))));
+    const out = try ctx.allocDevice(4 * rows * tokens);
+    var got: [rows * tokens]f32 = undefined;
+    var weights: [176 * rows]u8 = undefined;
+    var matrices: [3]*anyopaque = undefined;
+    var kinds: [3]c_int = undefined;
+    var refs: [3][rows][cols]f32 = undefined;
+    inline for (.{ .q4_k, .iq3_s, .iq2_s, .iq3_xxs, .q5_k }, 0..) |ty, idx| {
+        const bytes = gguf.blockBytes(ty);
+        rng.random().bytes(&weights);
+        const matrix = &refs[@min(idx, 2)];
+        for (matrix, 0..) |*row, i| {
+            const block = weights[i * bytes ..][0..bytes];
+            std.mem.writeInt(u16, block[0..2], @bitCast(@as(f16, 0.0001220703125)), .little);
+            if (ty == .q4_k or ty == .q5_k) std.mem.writeInt(u16, block[2..4], @bitCast(@as(f16, 0.001)), .little);
+            switch (ty) {
+                .q4_k => quant.dequantQ4K(block, row),
+                .q5_k => quant.dequantQ5K(block, row),
+                .iq3_s => quant.dequantIQ3S(block, row),
+                .iq3_xxs => quant.dequantIQ3XXS(block, row),
+                .iq2_s => quant.dequantIQ2S(block, row),
+                else => unreachable,
+            }
+        }
+        const w = try ctx.upload(weights[0 .. bytes * rows]);
+        const kind: c_int = @intCast(@backingInt(@as(gguf.TensorType, ty)));
+        matrices[@min(idx, 2)] = w;
+        kinds[@min(idx, 2)] = kind;
+        try std.testing.expectEqual(0, Launch.half_project(handle, w, x, @ptrCast(@alignCast(out)), cols, rows, tokens, kind, scratch));
+        try MatvecContext.copyFromDevice(std.mem.asBytes(&got), out);
+        for (got, 0..) |value, i| {
+            var expected: f32 = 0;
+            for (matrix[i % rows], input[i / rows * cols ..][0..cols]) |a, b| expected += a * b;
+            try std.testing.expectApproxEqAbs(expected, value, 0.004 + 0.01 * @abs(expected));
+        }
+    }
+    const gate = try ctx.allocDevice(4 * rows * tokens);
+    const up = try ctx.allocDevice(4 * rows * tokens);
+    try std.testing.expectEqual(0, Launch.half_swiglu_project(handle, &matrices, &kinds, x, @ptrCast(@alignCast(out)), cols, rows, tokens, scratch, @ptrCast(@alignCast(gate)), @ptrCast(@alignCast(up))));
+    try MatvecContext.copyFromDevice(std.mem.asBytes(&got), out);
+    for (0..tokens) |t| {
+        var mid: [rows]f32 = undefined;
+        for (&mid, 0..) |*v, r| {
+            var g: f32 = 0;
+            var u: f32 = 0;
+            for (input[t * cols ..][0..cols], 0..) |a, j| {
+                g += a * refs[0][r][j];
+                u += a * refs[1][r][j];
+            }
+            v.* = g * u / (1 + @exp(-g));
+        }
+        for (refs[2], 0..) |row, r| {
+            var expected: f32 = 0;
+            for (row, mid) |w, a| expected += w * a;
+            try std.testing.expectApproxEqAbs(expected, got[t * rows + r], 0.004 + 0.01 * @abs(expected));
+        }
+    }
+}
+
+test "CUDA 窗口与全注意力: 分片异步加载的尾块与空分片" {
+    if (!cuda_linked or build_options.cuda_turing or deviceCount() == 0) return;
+    const rows = 5;
+    const heads = 16;
+    const hd = 128;
+    const pos0 = 124;
+    const n = rows * heads * hd;
+    var ctx = try MatvecContext.init(std.testing.allocator, hd, heads);
+    defer ctx.deinit();
+    var rng = std.Random.DefaultPrng.init(1903);
+    var q: [n]f32 = undefined;
+    var gate: [n]f32 = undefined;
+    var k: [(pos0 + rows) * hd]f16 = undefined;
+    var v: [(pos0 + rows) * hd]f16 = undefined;
+    for (&q, &gate) |*a, *b| {
+        a.* = rng.random().float(f32) * 2 - 1;
+        b.* = rng.random().float(f32) * 4 - 2;
+    }
+    for (&k, &v) |*a, *b| {
+        a.* = @floatCast(rng.random().float(f32) * 2 - 1);
+        b.* = @floatCast(rng.random().float(f32) * 2 - 1);
+    }
+    const dq: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&q))));
+    const dg: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&gate))));
+    const dk: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&k))));
+    const dv: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&v))));
+    const out = try ctx.allocDevice(n * 4);
+    const dst: [*]f32 = @ptrCast(@alignCast(out));
+    const part: [*]f32 = @ptrCast(@alignCast(try ctx.allocDevice(rows * heads * 32 * (hd + 2) * 4)));
+    var ref: [n]f32 = undefined;
+    var got: [n]f32 = undefined;
+    const scale = 1.0 / @sqrt(@as(f32, hd));
+    for ([_]c_int{ 0, 53 }) |window| {
+        try std.testing.expectEqual(0, Launch.attn_chunk_window(dq, dg, dk, dv, dst, pos0, rows, window, heads, heads, hd, hd, scale, 0, null));
+        try MatvecContext.copyFromDevice(std.mem.asBytes(&ref), out);
+        for ([_]c_int{ 1, 8, 32 }) |splits| {
+            try std.testing.expectEqual(0, Launch.attn_flash_full(dq, dg, dk, dv, dst, part, pos0, rows, window, heads, 1, hd, hd, scale, splits, null));
+            try MatvecContext.copyFromDevice(std.mem.asBytes(&got), out);
+            for (ref, got) |a, b| try std.testing.expectApproxEqAbs(a, b, 0.002);
+        }
+    }
+}

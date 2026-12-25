@@ -2996,17 +2996,6 @@ static int launch_indexed_mma(const float *q, const half2 *k, const half2 *v, fl
 // sigmoid gate（与 `attnDecodeWindow` / `attnChunkWindow` 的输出契约一致）。
 // ---------------------------------------------------------------------------
 template <int DIM>
-static __device__ __forceinline__ void stage_kv_row_d(half *tile, const void *src, int row, int kv,
-                                                      int kv_head, int p, int lane) {
-    // 每行 DIM 个 half = DIM/8 个 16 字节块；只有前 DIM/8 个 lane 参与搬运。
-    if (lane >= DIM / 8) return;
-    const auto *in = reinterpret_cast<const uint4 *>(
-        reinterpret_cast<const half2 *>(src) + ((size_t)row * kv + kv_head) * (DIM / 2));
-    const uint4 val = in[lane];
-    reinterpret_cast<uint4 *>(tile + (size_t)p * DIM)[lane ^ (p & 7)] = val;
-}
-
-template <int DIM>
 static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
     const float *__restrict__ q, const void *__restrict__ k, const void *__restrict__ v,
     float *__restrict__ partial, int pos0, int rows, int window,
@@ -3045,7 +3034,32 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
         return;
     }
 
-    __shared__ __align__(16) half tile_k[16 * DIM], tile_v[16 * DIM];
+    // 每线程搬 16 字节，64 个线程一起搬四行；双缓冲让下块的读取与当前 MMA 重叠。
+    __shared__ __align__(16) half keys[2][16 * DIM], values[2][16 * DIM];
+    auto prefetch = [&](int j, int bank) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int p = i * 4 + tid / 16, chunk = tid % 16;
+            const int row = min(j + p, end - 1);
+            const size_t off = ((size_t)row * kv + kh) * (DIM / 8) + chunk;
+            const int dst = p * DIM + (chunk ^ (p & 7)) * 8;
+            const auto *ks = static_cast<const uint4 *>(k) + off;
+            const auto *vs = static_cast<const uint4 *>(v) + off;
+#if __CUDA_ARCH__ >= 800
+            const unsigned kd = __cvta_generic_to_shared(keys[bank] + dst);
+            const unsigned vd = __cvta_generic_to_shared(values[bank] + dst);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(kd), "l"(ks) : "memory");
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(vd), "l"(vs) : "memory");
+#else
+            *reinterpret_cast<uint4 *>(keys[bank] + dst) = *ks;
+            *reinterpret_cast<uint4 *>(values[bank] + dst) = *vs;
+#endif
+        }
+#if __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+    };
+    prefetch(begin, 0);
     __shared__ half prob[2][8][16];
     q += ((size_t)t * heads + base + (group < valid ? group : 0)) * DIM;
     unsigned query[DIM / 16][2];
@@ -3062,19 +3076,13 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
     float peak[2] = { -CUDART_INF_F, -CUDART_INF_F }, mass[2] = { 0.f, 0.f };
     for (int j = begin; j < end; j += 16) {
         const int count = min(16, end - j);
-        int phys_lane = 0;
-        if (lane < 16 && lane < count) phys_lane = j + lane;
-        auto stage = [&](const void *src, half *tile) {
-#pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const int p = warp * 8 + r;
-                const int row = __shfl_sync(~0u, phys_lane, p);
-                stage_kv_row_d<DIM>(tile, src, row, kv, kh, p, lane);
-            }
-        };
-        stage(k, tile_k);
-        stage(v, tile_v);
+        const int bank = ((j - begin) / 16) & 1;
+        const half *tile_k = keys[bank], *tile_v = values[bank];
+#if __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
         __syncthreads();
+        if (j + 16 < end) prefetch(j + 16, 1 - bank);
         float score[4] = {};
         const int p = lane % 16;
 #pragma unroll

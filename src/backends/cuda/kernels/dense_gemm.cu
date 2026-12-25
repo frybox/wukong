@@ -39,6 +39,134 @@ extern "C" int wk_dense_project_f32(cublasHandle_t handle, const float *weights,
                         output, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT);
 }
 
+// 大批量投影按 GGUF 超块解包，每个线程连续写 8 个 half，整行只解一次。
+// 位布局与 convert.cu 中同名反量化逐项对应。
+template<int Kind>
+static __global__ void expand_half(const unsigned char *w, uint4 *out, size_t groups) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= groups) return;
+    constexpr int bytes = Kind == WK_TT_Q4_K ? 144 : Kind == WK_TT_Q5_K ? 176 :
+                          Kind == WK_TT_IQ3_S ? 110 : Kind == WK_TT_IQ3_XXS ? 98 : 82;
+    const auto *b = w + (i / 32) * bytes;
+    const int g = (i / 4) % 8, l = i % 4;
+    float d = wk_f16_at(b, 0), bias = 0;
+    unsigned long long values;
+    unsigned signs = 0;
+    if constexpr (Kind == WK_TT_Q4_K || Kind == WK_TT_Q5_K) {
+        unsigned char sc, mn;
+        wk_get_scale_min_k4(g, b + 4, &sc, &mn);
+        d *= sc;
+        bias = wk_f16_at(b, 2) * mn;
+        const auto *q = b + (Kind == WK_TT_Q4_K ? 16 : 48) + (g / 2) * 32 + l * 8;
+        values = (*reinterpret_cast<const unsigned long long *>(q) >> (4 * (g % 2))) & 0x0f0f0f0f0f0f0f0full;
+        if constexpr (Kind == WK_TT_Q5_K) {
+            const auto high = *reinterpret_cast<const unsigned long long *>(b + 16 + l * 8);
+            values |= ((high >> g) & 0x0101010101010101ull) << 4;
+        }
+    } else if constexpr (Kind == WK_TT_IQ2_S) {
+        const unsigned index = b[2 + g*4 + l] | ((b[66 + g] >> (2*l) & 3) << 8);
+        values = iq2s_grid[index];
+        signs = b[34 + g*4 + l];
+        d *= (0.5f + ((b[74 + g] >> (4*(l/2))) & 15)) * 0.25f;
+    } else {
+        const unsigned pair = wk_ld_u16(b + 2 + 8*g + 2*l);
+        unsigned lo, hi;
+        if constexpr (Kind == WK_TT_IQ3_S) {
+            const unsigned high = b[66 + g] >> (2*l);
+            lo = iq3s_grid[(pair & 255) | ((high & 1) << 8)];
+            hi = iq3s_grid[(pair >> 8) | ((high & 2) << 7)];
+            signs = b[74 + 4*g + l];
+            d *= 1 + 2 * ((b[106 + g/2] >> (4*(g%2))) & 15);
+        } else {
+            const unsigned aux = wk_ld_u32(b + 66 + g*4);
+            lo = iq3xxs_grid[pair & 255];
+            hi = iq3xxs_grid[pair >> 8];
+            signs = wk_iq_signs8((aux >> (7*l)) & 127);
+            d *= (1 + 2 * (aux >> 28)) * 0.25f;
+        }
+        values = lo | ((unsigned long long)hi << 32);
+    }
+    struct alignas(16) Packed { half2 pairs[4]; } packed;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int a = (values >> (j * 16)) & 255, c = (values >> (j * 16 + 8)) & 255;
+        packed.pairs[j] = __floats2half2_rn(d * ((signs >> (2*j)) & 1 ? -a : a) - bias,
+                                     d * ((signs >> (2*j+1)) & 1 ? -c : c) - bias);
+    }
+    out[i] = *reinterpret_cast<const uint4 *>(&packed);
+}
+
+static __global__ void pack_half(const float4 *src, half2 *dst, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float4 v = src[i];
+    dst[2*i] = __floats2half2_rn(v.x, v.y);
+    dst[2*i+1] = __floats2half2_rn(v.z, v.w);
+}
+
+static __global__ void unpack_half(const half2 *src, float2 *dst, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __half22float2(src[i]);
+}
+
+static int half_gemm(cublasHandle_t handle, const unsigned char *w, const half *input, half *result,
+                     int cols, int rows, int tokens, int kind, half *work) {
+    const size_t groups = (size_t)rows * cols / 8;
+    const int blocks = (groups + 255) / 256;
+    auto *matrix = reinterpret_cast<uint4 *>(work);
+    switch (kind) {
+        case WK_TT_Q4_K: expand_half<WK_TT_Q4_K><<<blocks,256>>>(w, matrix, groups); break;
+        case WK_TT_Q5_K: expand_half<WK_TT_Q5_K><<<blocks,256>>>(w, matrix, groups); break;
+        case WK_TT_IQ3_S: expand_half<WK_TT_IQ3_S><<<blocks,256>>>(w, matrix, groups); break;
+        case WK_TT_IQ3_XXS: expand_half<WK_TT_IQ3_XXS><<<blocks,256>>>(w, matrix, groups); break;
+        case WK_TT_IQ2_S: expand_half<WK_TT_IQ2_S><<<blocks,256>>>(w, matrix, groups); break;
+        default: return cudaErrorInvalidValue;
+    }
+    if (cudaGetLastError() != cudaSuccess) return -1;
+    const half alpha = __float2half(1.f), beta = __float2half(0.f);
+    const auto rc = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, cols, &alpha,
+        work, CUDA_R_16F, cols, input, CUDA_R_16F, cols, &beta, result, CUDA_R_16F, rows,
+        CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT);
+    return rc;
+}
+
+extern "C" int wk_half_project(cublasHandle_t handle, const unsigned char *w, const float *x, float *out,
+                               int cols, int rows, int tokens, int kind, half *work) {
+    const size_t n = (size_t)tokens * cols, m = (size_t)tokens * rows;
+    half *input = work + (size_t)rows * cols, *result = input + n;
+    pack_half<<<(n + 1023)/1024,256>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<half2 *>(input), n/4);
+    const int rc = half_gemm(handle, w, input, result, cols, rows, tokens, kind, work);
+    if (rc != 0) return rc;
+    unpack_half<<<(m + 511)/512,256>>>(reinterpret_cast<const half2 *>(result), reinterpret_cast<float2 *>(out), m/2);
+    return cudaGetLastError();
+}
+
+// 门控计算保留 float 精度，写回值直接作为下投影的半精度输入。
+static __global__ void swiglu_half(half2 *gate, const half2 *up, size_t pairs) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    const float2 g = __half22float2(gate[i]), u = __half22float2(up[i]);
+    gate[i] = __floats2half2_rn(g.x * u.x / (1.f + __expf(-g.x)), g.y * u.y / (1.f + __expf(-g.y)));
+}
+
+// 三次投影复用同一份解包空间，门与上投影共享输入。下投影可覆写已用完的输入。
+extern "C" int wk_half_swiglu_project(cublasHandle_t handle, const unsigned char *const *w, const int *kinds,
+                                      const float *x, float *out, int cols, int hidden, int tokens,
+                                      half *work, half *gate, half *up) {
+    half *input = work + (size_t)cols * hidden;
+    const size_t n = (size_t)tokens * cols, m = (size_t)tokens * hidden;
+    pack_half<<<(n + 1023)/1024,256>>>(reinterpret_cast<const float4 *>(x), reinterpret_cast<half2 *>(input), n/4);
+    int rc = half_gemm(handle, w[0], input, gate, cols, hidden, tokens, kinds[0], work);
+    if (rc != 0) return rc;
+    rc = half_gemm(handle, w[1], input, up, cols, hidden, tokens, kinds[1], work);
+    if (rc != 0) return rc;
+    swiglu_half<<<(m + 511)/512,256>>>(reinterpret_cast<half2 *>(gate), reinterpret_cast<const half2 *>(up), m/2);
+    rc = half_gemm(handle, w[2], gate, input, hidden, cols, tokens, kinds[2], work);
+    if (rc != 0) return rc;
+    unpack_half<<<(n + 511)/512,256>>>(reinterpret_cast<const half2 *>(input), reinterpret_cast<float2 *>(out), n/2);
+    return cudaGetLastError();
+}
+
 static __global__ void dense_input(const float *x, __nv_bfloat16 *dst, size_t n) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2bfloat16_rn(x[i]);

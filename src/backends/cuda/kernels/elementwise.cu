@@ -434,6 +434,62 @@ extern "C" __global__ void k_argmax_batch(const float *__restrict__ d_x, int n, 
     if (tid == 0) d_out[blockIdx.y] = s_idx[0];
 }
 
+// 每个 warp 取 512 项中的前 16 个。分区外的第 17 名不可能进入全局前 16，
+// 所以可逐级归并。保留原词表下标，分数相同优先较小的下标。
+struct RankedValue { float score; int id; };
+
+template<bool First>
+static __global__ void top16_tiles(const float *logits, const RankedValue *src,
+                                  RankedValue *dst, int width, int tiles) {
+    const int tile = blockIdx.x * 4 + threadIdx.x / 32;
+    if (tile >= tiles) return;
+    const int row = blockIdx.y, lane = threadIdx.x % 32;
+    RankedValue local[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int col = tile * 512 + j * 32 + lane;
+        const size_t offset = (size_t)row * width + col;
+        if (col >= width) local[j] = {-CUDART_INF_F, INT_MAX};
+        else if constexpr (First) local[j] = {logits[offset], col};
+        else local[j] = src[offset];
+    }
+    for (int i = 0; i < 16; ++i) {
+        RankedValue best = {-CUDART_INF_F, INT_MAX};
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const auto v = local[j];
+            if (v.score > best.score || (v.score == best.score && v.id < best.id)) best = v;
+        }
+#pragma unroll
+        for (int step = 16; step; step >>= 1) {
+            const float score = __shfl_xor_sync(~0u, best.score, step);
+            const int id = __shfl_xor_sync(~0u, best.id, step);
+            if (score > best.score || (score == best.score && id < best.id)) best = {score, id};
+        }
+        if (!lane) dst[((size_t)row * tiles + tile) * 16 + i] = best;
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            if (local[j].id == best.id) local[j] = {-CUDART_INF_F, INT_MAX};
+    }
+}
+
+extern "C" int wk_top16_rows(const float *logits, int width, int rows, RankedValue *a,
+                             RankedValue *b, RankedValue *host) {
+    int tiles = (width + 511) / 512;
+    top16_tiles<true><<<dim3((tiles + 3) / 4, rows), 128>>>(logits, nullptr, a, width, tiles);
+    while (tiles > 1) {
+        width = tiles * 16;
+        tiles = (width + 511) / 512;
+        top16_tiles<false><<<dim3((tiles + 3) / 4, rows), 128>>>(nullptr, a, b, width, tiles);
+        RankedValue *prev = a;
+        a = b;
+        b = prev;
+    }
+    const auto rc = cudaGetLastError();
+    if (rc != cudaSuccess) return rc;
+    return cudaMemcpy(host, a, (size_t)rows * 16 * sizeof(RankedValue), cudaMemcpyDeviceToHost);
+}
+
 extern "C" int wk_launch_argmax_batch(const float *d_x, int n, int rows,
                                        int *d_out, void *stream_v) {
     // `rows` independent argmaxes over `n` contiguous floats each, written to

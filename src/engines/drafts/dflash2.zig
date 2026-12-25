@@ -515,7 +515,12 @@ pub const Model = struct {
         } else {
             target_ex.matvecBatchK(gt, m.p_logits.span(0, n_draft * cfg.vocab), output_weight, normed, n_draft);
         }
-        target_ex.copyOut(gt, m.host_logits[0 .. n_draft * cfg.vocab], m.p_logits.span(0, n_draft * cfg.vocab));
+        // FFN 临时区在输出头之后空闲，用于分块筛选，避免把整个词表传回主机。
+        var ranked: [64 * 16]backend_cuda.RankedValue = undefined;
+        const logits = m.p_logits.span(0, n_draft * cfg.vocab);
+        const compact = m.cuda != null and cfg.top_k == 16 and
+            backend_cuda.CudaBackend.top16Rows(logits, n_draft, m.p_ff1, m.p_ff2, &ranked);
+        if (!compact) target_ex.copyOut(gt, m.host_logits[0 .. n_draft * cfg.vocab], logits);
         ex.copyOut(gd, m.host_gate[0 .. n_draft * cfg.rank], m.p_gate.span(0, n_draft * cfg.rank));
 
         // ---- 主机 selector 格点（贪心路径） ----
@@ -532,7 +537,14 @@ pub const Model = struct {
             const gate = m.host_gate[pos_i * rank ..][0..rank];
             // top-k（降序，稳定按较小 id 优先）
             var count: usize = 0;
-            for (lg, 0..) |v, id| {
+            if (compact) {
+                for (ranked[pos_i * 16 ..][0..16], 0..) |entry, i| {
+                    if (entry.id >= cfg.vocab) return error.InvalidDraftLogits;
+                    cand_scores[i] = entry.score;
+                    cand_ids[i] = entry.id;
+                }
+                count = 16;
+            } else for (lg, 0..) |v, id| {
                 if (count < top_k) {
                     var j = count;
                     while (j > 0 and cand_scores[j - 1] < v) : (j -= 1) {

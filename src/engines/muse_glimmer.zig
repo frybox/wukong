@@ -620,7 +620,8 @@ pub const Engine = struct {
     stages: []*Stage = &.{},
     /// DFlash2 草稿（`--dspark`）；仅单 stage 且 embed/head 都在设备上时可用。
     draft: ?*dflash2.Model = null,
-    draft_max: usize = 4,
+    // 未指定时短链使用 DFlash，连续命中原文的区段可用满整个验证块。
+    draft_max: ?usize = null,
 
     jobs: []*Job = &.{},
     free_q: JobQueue = undefined,
@@ -712,7 +713,12 @@ pub const Engine = struct {
         const q8k_per_256 = 292;
         const xq = chunk * (widest / 256 + 1) * q8k_per_256;
         const backend_k = chunk * widest * f32b * 2 + xq + widest * f32b + (3 << 20);
-        return dec + ch + backend_k;
+        // 半精度投影逐矩阵解包，工作区复用，按最宽的投影预留。
+        const half_bytes = if (chunk >= 512 and @import("../backends/cuda/backend.zig").halfPrefillEnabled())
+            (widest * hidden + chunk * (widest + hidden)) * @sizeOf(f16) + (4 << 20)
+        else
+            0;
+        return dec + ch + backend_k + half_bytes;
     }
 
     /// 加载期的设备预留：CUDA context（512 MiB）+ 本 stage 的 scratch + 64 MiB 余量。
@@ -788,12 +794,17 @@ pub const Engine = struct {
         e.cfg = try parseConfig(alloc, loaded_ptr);
         const cfg = &e.cfg;
 
+        const half_prefill = kind == .cuda and @import("../backends/cuda/backend.zig").halfPrefillEnabled();
+        if (half_prefill) e.chunk = 2048;
         if (process_env.get("WUKONG_MUSE_CHUNK")) |v| {
             const n = std.fmt.parseInt(usize, v, 10) catch 0;
             if (n >= 1) e.chunk = n;
         }
-        // CUDA 256 元素块 MMQ 的输入上限是 1024 token；更大的块会退回慢路径。
-        if (kind == .cuda and e.chunk > 1024) e.chunk = 1024;
+        // 半精度投影可跨越 MMQ 的 1024 行限制，大块需显式选择以控制显存。
+        if (kind == .cuda) {
+            const chunk_limit: usize = if (half_prefill) 2048 else 1024;
+            e.chunk = @min(e.chunk, chunk_limit);
+        }
         if (e.chunk > cfg.max_pos) e.chunk = cfg.max_pos;
         e.prof = process_env.get("WUKONG_PROF") != null;
 
@@ -1103,7 +1114,8 @@ pub const Engine = struct {
             m.deinit();
             e.alloc.destroy(m);
         }
-        const max_rows = @min(m.cfg.block_size, e.chunk);
+        // 上下文提议不需要草稿网络，验证可独立于草稿块宽，受目标缓冲与 chunk 限制。
+        const max_rows = @min(if (e.kind == .cuda) @as(usize, 64) else m.cfg.block_size, e.chunk);
         if (max_rows < 2) return error.UnsupportedDraftLayout;
         st.logits_rows = try st.exec.allocBuf(max_rows * e.cfg.vocab);
         st.norm_rows = try st.exec.allocBuf(max_rows * e.cfg.hidden);
@@ -1435,7 +1447,7 @@ pub const Engine = struct {
     fn verifyBatch(e: *Engine, tokens: []const u32, pos0: usize, y: []u32) !void {
         const st = e.stages[0];
         const rows = tokens.len;
-        if (rows == 0 or rows > st.verify_rows or rows > st.verify_rows) return error.InvalidBatchSize;
+        if (rows == 0 or rows > st.verify_rows or rows > y.len) return error.InvalidBatchSize;
         const j = e.free_q.pop() orelse return error.JobPoolExhausted;
         j.n = rows;
         j.pos0 = @intCast(pos0);
@@ -1448,6 +1460,25 @@ pub const Engine = struct {
         const done = e.done_q.pop() orelse return error.JobPoolExhausted;
         e.free_q.push(done);
         st.exec.argmaxRows(backend.StepCtx{}, st.logits_rows.span(0, rows * e.cfg.vocab), rows, y[0..rows]);
+    }
+
+    // 复用上下文中的连续片段。只读已经提交的 token，所有候选仍经主模型逐位置验证。
+    fn lookupContinuation(prompt: []const u32, generated: []const u32, dest: []u32) usize {
+        const suffix_len = 6;
+        if (generated.len < suffix_len or dest.len == 0) return 0;
+        const suffix = generated[generated.len - suffix_len ..];
+        for ([_][]const u32{ prompt, generated[0 .. generated.len - suffix_len] }) |history| {
+            if (history.len <= suffix_len) continue;
+            // 限制逐轮扫描量，长文档只查最近 32K。
+            const recent = history[history.len -| 32768 ..];
+            const i = std.mem.findLast(u32, recent[0 .. recent.len - 1], suffix) orelse continue;
+            const following = recent[i + suffix_len ..];
+            const take = @min(dest.len, following.len);
+            if (take < @min(5, dest.len)) continue;
+            @memcpy(dest[0..take], following[0..take]);
+            return take;
+        }
+        return 0;
     }
 
     /// DFlash2 草稿的贪心推测解码：prefill 之后每轮草稿提议 + target 批量验证，
@@ -1490,6 +1521,8 @@ pub const Engine = struct {
         var ns_prop: i96 = 0;
         var ns_verify: i96 = 0;
         var ns_ingest: i96 = 0;
+        // 完整接受一次长匹配后才扩到 64 行，遇到分歧立即缩短。
+        var lookup_limit: usize = 31;
 
         outer: while (gen.items.len < n) {
             if (pos0 >= e.limit) {
@@ -1507,7 +1540,8 @@ pub const Engine = struct {
 
             const avail = e.limit - pos0;
             const max_rows = @min(st.verify_rows, avail);
-            const max_chain = if (max_rows >= 2) @min(e.draft_max, @min(max_rows, dr.cfg.block_size) - 1) else 0;
+            const room = max_rows -| 1;
+            const max_chain = @min(room, n - gen.items.len, e.draft_max orelse lookup_limit);
             if (max_chain == 0) {
                 // 上下文只剩最后一个位置：退化为单 token step（仍要更新草稿上下文）。
                 e.step(next, @intCast(pos0));
@@ -1518,7 +1552,12 @@ pub const Engine = struct {
             }
             const t_prop = if (spec_prof) Io.Clock.Timestamp.now(io, .awake) else undefined;
             const k = blk: {
-                const kk = dr.propose(st.exec, backend.StepCtx{}, st.embed.?, st.output_weight.?, pos0, next, chain[0..max_chain]) catch |err| {
+                if (e.draft_max == null and e.kind == .cuda) {
+                    const matches = lookupContinuation(prompt, gen.items, chain[0..max_chain]);
+                    if (matches > 0) break :blk matches;
+                }
+                const width = @min(max_chain, dr.cfg.block_size - 1, e.draft_max orelse 4);
+                const kk = dr.propose(st.exec, backend.StepCtx{}, st.embed.?, st.output_weight.?, pos0, next, chain[0..width]) catch |err| {
                     std.debug.print("[muse-glimmer] draft propose 失败：{s}\\n", .{@errorName(err)});
                     break :blk 0;
                 };
@@ -1539,7 +1578,8 @@ pub const Engine = struct {
             if (spec_prof) ns_verify += t_ver.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             var m: usize = 0;
             while (m < k and y[m] == chain[m]) : (m += 1) {}
-            const next_after: u32 = if (m == k) y[k] else y[m];
+            lookup_limit = if (m == k and k >= 31) 63 else 31;
+            const next_after: u32 = y[m];
             rounds += 1;
             proposed += k;
             accepted += m;
@@ -1844,10 +1884,16 @@ fn layerChunk(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, pos0
     ex.addResid(g, x1, x);
 
     ex.rmsnormRows(g, x2, x1, lw.ffn_norm, k, c.rms_eps);
-    ex.matvecBatchK(g, mh, lw.ffn_gate, x2, k);
-    ex.matvecBatchK(g, mh1, lw.ffn_up, x2, k);
-    ex.swiglu(g, mh, mh1);
-    ex.matvecBatchK(g, x, lw.ffn_down, mh, k);
+    const fused = if (st.cuda) |cuda|
+        cuda.tryHalfSwiGlu(.{ lw.ffn_gate, lw.ffn_up, lw.ffn_down }, x2, x, mh, mh1, k)
+    else
+        false;
+    if (!fused) {
+        ex.matvecBatchK(g, mh, lw.ffn_gate, x2, k);
+        ex.matvecBatchK(g, mh1, lw.ffn_up, x2, k);
+        ex.swiglu(g, mh, mh1);
+        ex.matvecBatchK(g, x, lw.ffn_down, mh, k);
+    }
     ex.rmsnormRows(g, x, x, lw.ffn_post_norm, k, c.post_eps);
     ex.addResid(g, x, x1);
 }
@@ -2036,6 +2082,27 @@ fn hostRmsNormNoscale(x: []f32, eps: f32) void {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "muse_glimmer: 仅从已提交历史提议，按剩余预算截断" {
+    const prompt = [_]u32{ 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 };
+    var chain: [5]u32 = undefined;
+    try testing.expectEqual(0, Engine.lookupContinuation(&prompt, prompt[0..5], &chain));
+    try testing.expectEqual(0, Engine.lookupContinuation(&prompt, prompt[6..], &chain));
+    try testing.expectEqual(5, Engine.lookupContinuation(&prompt, prompt[0..6], &chain));
+    try testing.expectEqualSlices(u32, prompt[6..11], &chain);
+    const history = prompt ++ prompt[0..6].*;
+    try testing.expectEqual(2, Engine.lookupContinuation(&.{}, &history, chain[0..2]));
+    try testing.expectEqualSlices(u32, prompt[6..8], chain[0..2]);
+
+    var long: [69]u32 = undefined;
+    for (&long, 0..) |*v, i| v.* = @intCast(i);
+    var full: [63]u32 = undefined;
+    try testing.expectEqual(31, Engine.lookupContinuation(&long, long[0..6], full[0..31]));
+    try testing.expectEqualSlices(u32, long[6..37], full[0..31]);
+    try testing.expectEqual(63, Engine.lookupContinuation(&long, long[0..6], &full));
+    try testing.expectEqualSlices(u32, long[6..], &full);
+    try testing.expectEqual(0, Engine.lookupContinuation(&long, long[0..6], full[0..0]));
+}
 
 test "planner: 4 张等容量卡把 52 层均匀划分并把 embed/head 放到两端" {
     const a = testing.allocator;
