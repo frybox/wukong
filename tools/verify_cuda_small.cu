@@ -37,8 +37,8 @@ static double compare(int type, int blocks, int rows, std::mt19937 &rng) {
     constexpr int max_tokens = 129;
     const int widths[] = {7, 32, 33, 128, 129};
 #else
-    constexpr int max_tokens = 4;
-    const int widths[] = {1, 2, 3, 4};
+    constexpr int max_tokens = 8;
+    const int widths[] = {1, 2, 3, 4, 5, 6, 7, 8};
 #endif
     std::vector<unsigned char> weights(rows * blocks * info.block_bytes),
         acts(max_tokens * blocks * info.act_bytes);
@@ -131,7 +131,7 @@ int main() {
         for (int rows : {127, 128})
             worst = std::max(worst, compare(type, 3, rows, rng));
 #else
-        for (int blocks : {1, 20, 68})
+        for (int blocks : {1, 20, 26, 68, 72})
             worst = std::max(worst, compare(type, blocks, 127, rng));
 #endif
         std::printf("type %2d  maximum NMSE %.3g\n", type, worst);

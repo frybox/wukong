@@ -307,9 +307,17 @@ __global__ void wk_small_matvec_rows(const unsigned char *__restrict__ w, const 
     for (int b = b0; b < blocks_per_row; b += 4) {
         const unsigned char *act0 = x + (size_t)b * WK_BYTES_Q8_K + 4 + 32 * slice;
         int qv[TOKENS][8];
+        // 量化块的缩放系数与权重行无关。只在实测有收益的形状上常驻寄存器，
+        // 避免其他形状因活跃寄存器增加而降低占用率。
+        constexpr bool reuse_scale = (TYPE == WK_TT_IQ2_S && TOKENS >= 4) ||
+            (TYPE == WK_TT_IQ3_S && TOKENS == 5) ||
+            (TYPE == WK_TT_IQ3_XXS && TOKENS >= 6);
+        float dy[TOKENS];
 #pragma unroll
         for (int t = 0; t < TOKENS; ++t) {
             const int *q = (const int *)(act0 + (size_t)t * act_stride);
+            if constexpr (reuse_scale)
+                dy[t] = *(const float *)(act0 - 4 - 32 * slice + (size_t)t * act_stride);
 #pragma unroll
             for (int j = 0; j < 8; ++j) qv[t][j] = q[j];
         }
@@ -327,7 +335,8 @@ __global__ void wk_small_matvec_rows(const unsigned char *__restrict__ w, const 
                     int val = 0;
 #pragma unroll
                     for (int j = 0; j < 8; ++j) val = wk_dp4a(s.v[j], qv[t][j], val);
-                    acc[r][t] += __fmul_rn(__fmul_rn(dw, *(const float *)a), float(val * s.ls)) *
+                    const float scale = reuse_scale ? dy[t] : *(const float *)a;
+                    acc[r][t] += __fmul_rn(__fmul_rn(dw, scale), float(val * s.ls)) *
                                  (TYPE == WK_TT_IQ3_XXS ? .25f : 1.f);
                 }
             } else if constexpr (TYPE == WK_TT_IQ1_S || TYPE == WK_TT_IQ2_XXS ||
@@ -350,7 +359,8 @@ __global__ void wk_small_matvec_rows(const unsigned char *__restrict__ w, const 
                     } else {
                         dot *= .125f;
                     }
-                    acc[r][t] += __fmul_rn(__fmul_rn(dw, *(const float *)a), dot);
+                    const float scale = reuse_scale ? dy[t] : *(const float *)a;
+                    acc[r][t] += __fmul_rn(__fmul_rn(dw, scale), dot);
                 }
             } else if constexpr (TYPE == WK_TT_IQ1_M) {
                 const SmallIq1M32 m = unpack_iq1m_group(weight, slice);
@@ -426,12 +436,14 @@ static int launch_tokens(const unsigned char *w, const unsigned char *x, float *
         // 激活复用：旧 small 内核在此宽度约 700 GB/s，行复用路径可到 850+ GB/s。
         if (tokens == 5) return launch_rows<TYPE, 5, 2>(w, x, out, rows, cols, stream);
         if (tokens == 6) return launch_rows<TYPE, 6, 2>(w, x, out, rows, cols, stream);
-        if (tokens == 7) return launch_rows<TYPE, 7, 1>(w, x, out, rows, cols, stream);
-        if (tokens == 8) return launch_rows<TYPE, 8, 1>(w, x, out, rows, cols, stream);
+        if (tokens == 7) return launch_rows<TYPE, 7, 2>(w, x, out, rows, cols, stream);
+        if (tokens == 8) return launch_rows<TYPE, 8, 2>(w, x, out, rows, cols, stream);
     } else if constexpr (TYPE == WK_TT_IQ2_S || TYPE == WK_TT_IQ2_XXS || TYPE == WK_TT_IQ2_XS) {
         if constexpr (TYPE == WK_TT_IQ2_S) {
             if (tokens == 5) return launch_rows<TYPE, 5, 2>(w, x, out, rows, cols, stream);
             if (tokens == 6) return launch_rows<TYPE, 6, 2>(w, x, out, rows, cols, stream);
+            if (tokens == 7) return launch_rows<TYPE, 7, 2>(w, x, out, rows, cols, stream);
+            if (tokens == 8) return launch_rows<TYPE, 8, 2>(w, x, out, rows, cols, stream);
         }
         if (tokens == 2) return launch_rows<TYPE, 2, 2>(w, x, out, rows, cols, stream);
         if (tokens == 3) return launch_rows<TYPE, 3, 4>(w, x, out, rows, cols, stream);
