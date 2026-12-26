@@ -21,6 +21,11 @@ pub fn main(init: std.process.Init) !void {
     inference.configure(init.environ_map);
     const arena: std.mem.Allocator = init.arena.allocator();
     const io = init.io;
+    // 初始化处理日志（~/.wukong/logs/wukong-*.log，按时间与大小轮转）。
+    // 失败时只影响日志，继续运行。
+    if (wk.logger.Logger.init(io, init.arena, init.arena.allocator())) |l| {
+        wk.logger.g_logger = l;
+    } else |_| {}
 
     var stdout_buffer: [1 << 16]u8 = undefined;
     var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);

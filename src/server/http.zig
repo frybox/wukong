@@ -115,6 +115,7 @@ const Service = struct {
     store: responses.Store = .{},
     fn handle(s: *Service, e: anytype, req: *Request, a: Allocator) !void {
         const target = req.head.target;
+        wk.logger.info("请求开始：{s} {s} model={s}", .{ @tagName(req.head.method), target, s.model });
         if (eq(u8, target, "/v1/models")) {
             if (req.head.method != .GET) return problem(req, a, .method_not_allowed, "expected GET", false);
             return jsonReply(req, a, .ok, .{ .object = "list", .data = .{.{ .id = s.model, .object = "model", .created = s.created, .owned_by = "wukong" }} });
@@ -173,6 +174,7 @@ const Service = struct {
         var nonce: [16]u8 = undefined;
         s.io.random(&nonce);
         const id = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "msg_") else if (is_response) @as(Bytes, "resp_") else @as(Bytes, "chatcmpl-"), &nonce });
+        wk.logger.info("生成开始：id={s} prompt_tokens={d} max_tokens={d} stream={} images={d} stops={d} temp={d:.3} top_p={d:.3}", .{ id, prompt.len, input.limit, input.stream, input.images.len, input.stops.len, input.temperature, input.top_p });
         e.sampler = wk.engine.Sampler.init(.{ .temperature = input.temperature, .top_p = input.top_p, .seed = if (get(input.context, "seed") == .null) std.mem.readInt(u64, nonce[0..8], .little) else input.seed, .top_k = if (anthropic) anth.top_k else 0 });
         const prefix = try std.fmt.allocPrint(a, "{s}{x}", .{ if (anthropic) @as(Bytes, "toolu_") else @as(Bytes, "call_"), &nonce });
         const family: wk.chat_output.Family = if (@TypeOf(e.*) == wk.engines.inkling2_loop.Engine)
@@ -223,6 +225,13 @@ const Service = struct {
     fn generate(e: anytype, req: *Request, a: Allocator, input: Input, prepared: vision.Prompt, run: *Run) !void {
         const prompt = prepared.ids;
         const res = try e.generateRows(a, prompt, prepared.rows, prepared.next, input.limit, Run.consume, run, &run.halt);
+        {
+            const pre_tps: f64 = if (res.prefill_ms > 0) @as(f64, @floatFromInt(prompt.len)) * 1000.0 / res.prefill_ms else 0;
+            const dec_tps: f64 = if (res.decode_ms > 0) @as(f64, @floatFromInt(res.tokens.len)) * 1000.0 / res.decode_ms else 0;
+            wk.logger.info("生成完成：id={s} prompt_tokens={d} generated_tokens={d} prefill_ms={d:.1} prefill_tok_s={d:.1} decode_ms={d:.1} decode_tok_s={d:.1} ms_per_token={d:.2} hit_eos={} hit_context_limit={} prefix_hit={d} prefix_saved={d} spec_rounds={d} spec_accepted={d}/{d}", .{
+                run.id, prompt.len, res.tokens.len, res.prefill_ms, pre_tps, res.decode_ms, dec_tps, res.ms_per_token, res.hit_eos, res.hit_context_limit, res.prefix_hit, res.prefix_saved, res.spec_rounds, res.spec_accepted, res.spec_proposed,
+            });
+        }
         if (@TypeOf(e.*) == wk.engines.qwen35.Engine and wk.engines.qwen35.prefix_stat) {
             std.debug.print("PREFIX hit={d} saved={d} prompt={d}\n", .{ e.last_prefix_hit, e.last_prefix_len, prompt.len });
         }
@@ -262,7 +271,7 @@ pub fn serve(a: Allocator, io: Io, e: anytype, tok: *Tokenizer, model: Bytes, ho
     const addr = try Io.net.IpAddress.parse(host, port);
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
-    std.debug.print("Serving {s} on {s}:{d}\n", .{ model, host, port });
+    wk.logger.info("服务启动：{s} on {s}:{d}", .{ model, host, port });
     while (true) {
         const conn = try listener.accept(io);
         defer conn.close(io);
@@ -275,7 +284,7 @@ pub fn serve(a: Allocator, io: Io, e: anytype, tok: *Tokenizer, model: Bytes, ho
         var http = std.http.Server.init(&r.interface, &w.interface);
         var req = http.receiveHead() catch continue;
         service.handle(e, &req, arena.allocator()) catch |err| {
-            if (err != error.WriteFailed) std.debug.print("HTTP: {s}\n", .{@errorName(err)});
+            if (err != error.WriteFailed) wk.logger.errLog("HTTP 处理失败：{s}", .{@errorName(err)});
         };
     }
 }

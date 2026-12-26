@@ -6,6 +6,7 @@ const std = @import("std");
 
 pub const vision = @import("vision/encoder.zig");
 pub const process_env = @import("process_env.zig");
+pub const logger = @import("log.zig");
 pub const gguf = @import("gguf.zig");
 pub const safetensors = @import("safetensors.zig");
 pub const model_source = @import("model_source.zig");
@@ -58,6 +59,10 @@ test {
 
 test {
     _ = @import("tui/root.zig");
+}
+
+test {
+    _ = @import("log.zig");
 }
 
 test {

@@ -1106,6 +1106,7 @@ const App = struct {
         }
         if (content_owned.len > 0) {
             try self.messages.append(a, .{ .role = "assistant", .content = content_owned });
+            wk.logger.info("TUI 助手消息：{s}", .{content_owned});
         } else if (self.messages.items.len > 0 and std.mem.eql(u8, self.messages.items[self.messages.items.len - 1].role, "user")) {
             // 取消/失败且没有产出：撤回本轮用户消息，下一轮不会出现连续 user 消息。
             _ = self.messages.pop();
@@ -1404,6 +1405,7 @@ const App = struct {
 
         // 先把本轮用户消息放进对话，再按上下文上限必要时裁剪最早轮次。
         try self.messages.append(self.allocator, .{ .role = "user", .content = user_text });
+        wk.logger.info("TUI 用户消息：{s}", .{user_text});
         var prompt: PromptResult = undefined;
         var trimmed_any = false;
         while (true) {
@@ -2169,6 +2171,8 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: inference.Options, out: *Io.W
         return err;
     };
     defer term.leave(io);
+    // 全屏 TUI 运行时只写日志文件，避免控制台回显打断界面。
+    wk.logger.console_echo = false;
 
     // 加载阶段：工作线程读模型，主线程画旋转指示符并响应退出。
     app.model_path = opts.path;
