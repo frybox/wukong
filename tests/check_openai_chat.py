@@ -44,12 +44,14 @@ assert stream[-1]['usage'] == first['usage'] and stream[-1]['choices'] == []
 assert stream[-2]['choices'][0]['finish_reason'] == 'tool_calls'
 stream_call, = [c for evt in stream[:-1] for c in evt['choices'][0]['delta'].get('tool_calls', [])]
 assert stream_call['index'] == 0 and stream_call['function'] == call['function']
+assert ''.join(e['choices'][0]['delta'].get('reasoning_content', '') for e in stream) == message['reasoning_content']
 base['messages'].extend([message, {'role': 'tool', 'tool_call_id': call['id'], 'content': '杭州当前晴，18°C。'}])
 answer = request(base)['choices'][0]
 assert answer['finish_reason'] == 'stop' and '18' in answer['message']['content']
 stream = request(dict(base, stream=True))
 assert stream[-1]['choices'][0]['finish_reason'] == 'stop'
 assert ''.join(e['choices'][0]['delta'].get('content', '') for e in stream) == answer['message']['content']
+assert ''.join(e['choices'][0]['delta'].get('reasoning_content', '') for e in stream) == answer['message']['reasoning_content']
 assert request(dict(base, max_completion_tokens=1))['choices'][0]['finish_reason'] == 'length'
 stop = answer['message']['content'][:3]
 assert request(dict(base, stop=stop))['choices'][0]['message']['content'] == ''

@@ -49,6 +49,10 @@ fn stopBoundary(text: Bytes, stops: []const Bytes) struct { visible: usize, stop
     }
     return if (match < text.len) .{ .visible = match, .stop = true, .sequence = sequence } else .{ .visible = text.len - hold, .stop = false };
 }
+/// 当前 HTTP 接口实际使用的上下文窗口（输入 + 输出）。
+fn contextLimit(e: anytype) usize {
+    return if (@TypeOf(e.*) == Engine) Engine.max_seq else e.limit;
+}
 const Run = struct {
     arena: Allocator,
     model: Bytes,
@@ -62,6 +66,7 @@ const Run = struct {
     anthropic: ?*messages_api.Session = null,
     matched_stop: ?Bytes = null,
     sent: usize = 0,
+    reasoning_sent: usize = 0,
     call_count: usize = 0,
     failure: ?anyerror = null,
     halt: bool = false,
@@ -77,6 +82,14 @@ const Run = struct {
     }
     fn push(self: *Run, id: u32) !void {
         try self.parser.feedToken(self.tok, id);
+        // Chat Completions 的思考内容单独通过 reasoning_content 增量下发。
+        if (self.body != null and self.anthropic == null and self.response == null) {
+            const pending_reasoning = self.parser.reasoning.items[self.reasoning_sent..];
+            if (pending_reasoning.len != 0 and std.unicode.utf8ValidateSlice(pending_reasoning)) {
+                try self.chatResponse().event(self.body.?, .{ .reasoning_content = pending_reasoning }, null);
+                self.reasoning_sent += pending_reasoning.len;
+            }
+        }
         const pending = self.parser.content.items[self.sent..];
         const boundary = stopBoundary(pending, self.stops);
         if (boundary.stop) {
@@ -118,7 +131,19 @@ const Service = struct {
         wk.logger.info("请求开始：{s} {s} model={s}", .{ @tagName(req.head.method), target, s.model });
         if (eq(u8, target, "/v1/models")) {
             if (req.head.method != .GET) return problem(req, a, .method_not_allowed, "expected GET", false);
-            return jsonReply(req, a, .ok, .{ .object = "list", .data = .{.{ .id = s.model, .object = "model", .created = s.created, .owned_by = "wukong" }} });
+            // 不同 OpenAI 兼容客户端读取的上下文字段名不一致，同时给出常见别名；
+            // Grok 读取 context_window / contextWindow 并据此设置自动压缩阈值。
+            const limit = contextLimit(e);
+            return jsonReply(req, a, .ok, .{ .object = "list", .data = .{.{
+                .id = s.model,
+                .object = "model",
+                .created = s.created,
+                .owned_by = "wukong",
+                .context_window = limit,
+                .contextWindow = limit,
+                .context_length = limit,
+                .max_model_len = limit,
+            }} });
         }
         const anthropic = eq(u8, target, "/v1/messages");
         const route_prefix = "/v1/responses/";
@@ -153,6 +178,8 @@ const Service = struct {
         if (is_response) session = responses.Session.init(a, &s.store, data) catch |err| return problem(req, a, if (err == error.ResponseNotFound) .not_found else .bad_request, @errorName(err), anthropic);
         var input = (if (anthropic) Input.fromValue(a, anth.chat, s.model) else if (is_response) Input.fromValue(a, session.chat, s.model) else Input.parse(a, data, s.model)) catch |err| return problem(req, a, if (err == error.ModelNotFound) .not_found else .bad_request, @errorName(err), anthropic);
         if (@TypeOf(e.*) == Engine and input.context.object.contains("reasoning_effort")) return problem(req, a, .bad_request, "UnsupportedRequestField", anthropic);
+        // Responses 与 Anthropic Messages 暂不输出思考块，沿用关闭思考的请求语义。
+        if (anthropic or is_response) try input.context.object.put(a, "enable_thinking", .{ .bool = false });
         if (@TypeOf(e.*) == wk.engines.qwen4exp.Engine) {
             // Qwen4 的模板自行协调 effort 与 enable_thinking，包括默认的 high。
             _ = input.context.object.swapRemove("enable_thinking");
@@ -166,7 +193,7 @@ const Service = struct {
             break :blk fallback;
         };
         const ids = try s.tok.encodeParts(a, parts);
-        const context_limit: usize = if (@TypeOf(e.*) == Engine) Engine.max_seq else e.limit;
+        const context_limit: usize = contextLimit(e);
         if (input.limit == 0) input.limit = context_limit;
         const prepared = vision.prepare(a, s.encoder, ids, input.images, s.tok, context_limit) catch |err| return problem(req, a, .bad_request, @errorName(err), anthropic);
         const prompt = prepared.ids;
@@ -252,7 +279,7 @@ const Service = struct {
             if (run.body) |body| try body.end() else try jsonReply(req, a, .ok, result);
             return;
         }
-        try run.chatResponse().finish(a, req, run.body, run.sent, msg, reason, usage, input.include_usage);
+        try run.chatResponse().finish(a, req, run.body, run.sent, run.reasoning_sent, msg, reason, usage, input.include_usage);
     }
 };
 

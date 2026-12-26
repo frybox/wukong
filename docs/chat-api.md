@@ -98,7 +98,7 @@ zig-out/bin/wukong serve /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
   --model qwen --host 127.0.0.1 --port 8080 --backend cpu --threads 4
 ```
 
-服务支持 `POST /v1/chat/completions`，模型、tokenizer 和模板常驻内存，请求串行执行。默认监听 `127.0.0.1:8080`，模型名默认是 GGUF 文件名。`GET /v1/models` 返回 OpenAI 格式的模型列表，仅包含启动时指定的当前模型。三个协议入口均支持 Qwen3.5 和 Inkling 2 Mini 文本推理。配置 OpenAI 客户端时使用 `base_url="http://127.0.0.1:8080/v1"` 和启动时的模型名。服务当前无需认证。
+服务支持 `POST /v1/chat/completions`，模型、tokenizer 和模板常驻内存，请求串行执行。默认监听 `127.0.0.1:8080`，模型名默认是 GGUF 文件名。`GET /v1/models` 返回 OpenAI 格式的模型列表，仅包含启动时指定的当前模型，并附带当前有效上下文窗口（输入加输出，随显存自适应或 `--ctx-size` 确定）：`context_window`、`contextWindow`、`context_length` 和 `max_model_len` 四个字段值相同，便于不同 OpenAI 兼容客户端读取。三个协议入口均支持 Qwen3.5 和 Inkling 2 Mini 文本推理。配置 OpenAI 客户端时使用 `base_url="http://127.0.0.1:8080/v1"` 和启动时的模型名。服务当前无需认证。
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -109,6 +109,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - 支持 `system`、`user`、`assistant`、`tool`，文本内容可用字符串或有序 `text` 块。工具调用历史和响应使用 OpenAI 的 JSON 字符串 `function.arguments`。服务按 `tool_call_id` 匹配工具结果。
 - 支持 `temperature`、`top_p`、`seed`、`max_completion_tokens`（兼容 `max_tokens`）、最多四个 `stop` 字符串以及单个 choice。`tool_choice` 接受 `auto` 和 `none`。强制调用和其他尚未实现的顶层参数会返回请求错误。
 - `stream=true` 返回 SSE。正文随生成发送，工具调用闭合并通过解析后发送带 `index` 的结构化 delta。最后一条 choice 携带 `finish_reason`；开启 `stream_options.include_usage` 后，还会收到 `choices: []` 的用量块，然后是 `[DONE]`。
+- 思考内容通过 `reasoning_content` 返回：流式响应使用 `delta.reasoning_content` 增量发送，非流式响应的 `message.reasoning_content` 给出完整文本。助手历史里的 `reasoning_content` 会随消息传给对话模板。思考开关和强度由模型模板默认值或请求中的 `reasoning_effort` 决定。
 - 服务的 HTTP 集成测试可用 `python3 tests/check_openai_chat.py --model qwen --port 8080` 运行，需加载上述模型。
 
 ## OpenAI Responses

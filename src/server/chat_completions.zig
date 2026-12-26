@@ -152,7 +152,6 @@ pub const Input = struct {
         }
         for (stops.items) |item| if (item.len == 0) return error.InvalidStopSequences;
         try obj.object.put(a, "add_generation_prompt", .{ .bool = true });
-        try obj.object.put(a, "enable_thinking", .{ .bool = false });
         return .{ .images = images.items, .stops = stops.items, .context = obj, .stream = stream, .include_usage = try flag(get(options, "include_usage")), .limit = if (new != .null) try positive(new) else if (old != .null) try positive(old) else 0, .temperature = try number(get(obj, "temperature"), 1, 2), .top_p = try number(get(obj, "top_p"), 1, 1), .seed = if (seed == .integer) @bitCast(seed.integer) else 0 };
     }
 };
@@ -162,6 +161,18 @@ pub fn wire(a: Allocator, c: wk.chat_output.Call) !WireCall {
     return .{ .id = c.id, .function = .{ .name = c.function.name, .arguments = try std.json.Stringify.valueAlloc(a, c.function.arguments, .{}) } };
 }
 pub const Usage = struct { prompt_tokens: usize, completion_tokens: usize, total_tokens: usize };
+test "助手历史的 reasoning_content 进入模板上下文且不强制关闭思考" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = try Input.parse(a,
+        \\{"model":"m","messages":[{"role":"user","content":"查天气"},{"role":"assistant","reasoning_content":"先想一下","content":"","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"ok"}]}
+    , "m");
+    const msgs = get(input.context, "messages").array.items;
+    try std.testing.expectEqualStrings("先想一下", get(msgs[1], "reasoning_content").string);
+    try std.testing.expect(!input.context.object.contains("enable_thinking"));
+}
+
 test "工具历史缺少配对结果或携带无效参数时返回请求错误" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -185,8 +196,9 @@ pub const Response = struct {
         try w.writeAll("\n\n");
         try body.flush();
     }
-    pub fn finish(self: Response, a: Allocator, req: *std.http.Server.Request, stream: ?*std.http.BodyWriter, sent: usize, msg: wk.chat_output.Message, reason: Bytes, usage: Usage, include_usage: bool) !void {
+    pub fn finish(self: Response, a: Allocator, req: *std.http.Server.Request, stream: ?*std.http.BodyWriter, sent: usize, reasoning_sent: usize, msg: wk.chat_output.Message, reason: Bytes, usage: Usage, include_usage: bool) !void {
         if (stream) |body| {
+            if (msg.reasoning_content.len > reasoning_sent) try self.event(body, .{ .reasoning_content = msg.reasoning_content[reasoning_sent..] }, null);
             if (msg.content.len > sent) try self.event(body, .{ .content = msg.content[sent..] }, null);
             try self.event(body, @as(struct {}, .{}), reason);
             if (include_usage) {
@@ -200,7 +212,7 @@ pub const Response = struct {
         }
         const calls = try a.alloc(WireCall, msg.tool_calls.len);
         for (msg.tool_calls, calls) |c, *out| out.* = try wire(a, c);
-        const message = .{ .role = "assistant", .content = if (msg.content.len == 0 and calls.len > 0) @as(?Bytes, null) else msg.content, .tool_calls = if (calls.len > 0) @as(?[]const WireCall, calls) else null };
+        const message = .{ .role = "assistant", .content = if (msg.content.len == 0 and calls.len > 0) @as(?Bytes, null) else msg.content, .reasoning_content = msg.reasoning_content, .tool_calls = if (calls.len > 0) @as(?[]const WireCall, calls) else null };
         const result = .{ .id = self.id, .object = "chat.completion", .created = self.created, .model = self.model, .choices = .{.{ .index = 0, .message = message, .finish_reason = reason }}, .usage = usage };
         try req.respond(try std.json.Stringify.valueAlloc(a, result, .{}), .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
     }
