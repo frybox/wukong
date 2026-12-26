@@ -121,3 +121,8 @@ fn badArgs() error{BadArguments} {
 fn isHelp(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "help");
 }
+
+test {
+    // 汇总 HTTP 协议入口与输出解析的单元测试。
+    _ = @import("server/http.zig");
+}

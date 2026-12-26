@@ -98,7 +98,7 @@ zig-out/bin/wukong serve /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
   --model qwen --host 127.0.0.1 --port 8080 --backend cpu --threads 4
 ```
 
-服务支持 `POST /v1/chat/completions`，模型、tokenizer 和模板常驻内存，请求串行执行。默认监听 `127.0.0.1:8080`，模型名默认是 GGUF 文件名。`GET /v1/models` 返回 OpenAI 格式的模型列表，仅包含启动时指定的当前模型，并附带当前有效上下文窗口（输入加输出，随显存自适应或 `--ctx-size` 确定）：`context_window`、`contextWindow`、`context_length` 和 `max_model_len` 四个字段值相同，便于不同 OpenAI 兼容客户端读取。三个协议入口均支持 Qwen3.5 和 Inkling 2 Mini 文本推理。配置 OpenAI 客户端时使用 `base_url="http://127.0.0.1:8080/v1"` 和启动时的模型名。服务当前无需认证。
+服务支持 `POST /v1/chat/completions`，模型、tokenizer 和模板常驻内存，请求串行执行。默认监听 `127.0.0.1:8080`，模型名默认是 GGUF 文件名。`GET /v1/models` 返回 OpenAI 格式的模型列表，仅包含启动时指定的当前模型，并附带当前有效上下文窗口（输入加输出，随显存自适应或 `--ctx-size` 确定）：`context_window`、`contextWindow`、`context_length` 和 `max_model_len` 四个字段值相同，便于不同 OpenAI 兼容客户端读取。三个协议入口均支持 Qwen3.5 和 Inkling 2 Mini 文本推理，且不校验请求中的 `model` 名称：服务只运行一个模型，任意模型名字符串都会路由到当前模型。配置 OpenAI 客户端时使用 `base_url="http://127.0.0.1:8080/v1"`，模型名可填任意字符串。服务当前无需认证。
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \

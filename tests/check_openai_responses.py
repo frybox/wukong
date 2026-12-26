@@ -60,7 +60,7 @@ replay = request(dict(base, input=[user,*first['output'],result], tools=[tool], 
 assert answer == ''.join(i['content'][0]['text'] for i in replay['output'] if i['type']=='message')
 assert replay['usage'] == second['usage']
 print('previous_response_id 续轮和显式历史重放的正文与用量一致。', flush=True)
-short = request(dict(base, input=[{'role':'user','content':[{'type':'input_text','text':'写一首长诗。'}]}], max_output_tokens=1, stream=True, store=False))
+short = request(dict(base, model='any-other-name', input=[{'role':'user','content':[{'type':'input_text','text':'写一首长诗。'}]}], max_output_tokens=1, stream=True, store=False))
 assert short['status']=='incomplete' and short['incomplete_details']['reason']=='max_output_tokens'
 for bad in [{'input':[result]}, {'input':[{'role':'user','content':[{'type':'input_image'}]}]}, {'input':'test','tools':[{'type':'web_search'}]}]:
     assert 'error' in request(dict(base,**bad),status=400)

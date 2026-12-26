@@ -52,13 +52,13 @@ stream = request(dict(base, stream=True))
 assert stream[-1]['choices'][0]['finish_reason'] == 'stop'
 assert ''.join(e['choices'][0]['delta'].get('content', '') for e in stream) == answer['message']['content']
 assert ''.join(e['choices'][0]['delta'].get('reasoning_content', '') for e in stream) == answer['message']['reasoning_content']
-assert request(dict(base, max_completion_tokens=1))['choices'][0]['finish_reason'] == 'length'
+assert request(dict(base, model='any-other-name', max_completion_tokens=1))['choices'][0]['finish_reason'] == 'length'
 stop = answer['message']['content'][:3]
 assert request(dict(base, stop=stop))['choices'][0]['message']['content'] == ''
 stopped = request(dict(base, stop=[stop], stream=True))
 assert stopped[-1]['choices'][0]['finish_reason'] == 'stop'
 assert ''.join(e['choices'][0]['delta'].get('content','') for e in stopped) == ''
-for invalid, status in [(dict(base, model='absent'),404), (dict(base, messages=[]),400),
+for invalid, status in [(dict(base, messages=[]),400),
                         (dict(base, tool_choice='required'),400), (dict(base, messages=[{'role':'user','content':[{'type':'image_url'}]}]),400)]:
     assert 'error' in request(invalid, status)
 assert 'error' in request(base, 404, '/v1/absent')

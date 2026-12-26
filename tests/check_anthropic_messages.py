@@ -88,9 +88,8 @@ for stream in (True,False):
     stopped = request(dict(base, stream=stream, stop_sequences=[stop]))
     assert stopped['stop_reason']=='stop_sequence' and stopped['stop_sequence']==stop
     assert not any(b.get('text') for b in stopped['content'])
-assert request(dict(base, max_tokens=1))['stop_reason']=='max_tokens'
-for bad in [dict(base, model='unknown'),dict(base,messages=[{'role':'user','content':[{'type':'image'}]}]),dict(base,max_tokens=0),dict(base,tool_choice={'type':'any'})]:
-    status=404 if bad['model']=='unknown' else 400
-    assert request(bad,status)['error']['type']==('not_found_error' if status==404 else 'invalid_request_error')
+assert request(dict(base, model='any-other-name', max_tokens=1))['stop_reason']=='max_tokens'
+for bad in [dict(base,messages=[{'role':'user','content':[{'type':'image'}]}]),dict(base,max_tokens=0),dict(base,tool_choice={'type':'any'})]:
+    assert request(bad,400)['error']['type']=='invalid_request_error'
 assert request(base,400,version=None)['error']['type']=='invalid_request_error'
 print('停止序列、截断、版本头和错误格式通过。')

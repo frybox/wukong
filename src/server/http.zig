@@ -176,7 +176,7 @@ const Service = struct {
         if (anthropic) anth = messages_api.Session.init(a, data) catch |err| return problem(req, a, .bad_request, @errorName(err), true);
         var session: responses.Session = undefined;
         if (is_response) session = responses.Session.init(a, &s.store, data) catch |err| return problem(req, a, if (err == error.ResponseNotFound) .not_found else .bad_request, @errorName(err), anthropic);
-        var input = (if (anthropic) Input.fromValue(a, anth.chat, s.model) else if (is_response) Input.fromValue(a, session.chat, s.model) else Input.parse(a, data, s.model)) catch |err| return problem(req, a, if (err == error.ModelNotFound) .not_found else .bad_request, @errorName(err), anthropic);
+        var input = (if (anthropic) Input.fromValue(a, anth.chat) else if (is_response) Input.fromValue(a, session.chat) else Input.parse(a, data)) catch |err| return problem(req, a, .bad_request, @errorName(err), anthropic);
         if (@TypeOf(e.*) == Engine and input.context.object.contains("reasoning_effort")) return problem(req, a, .bad_request, "UnsupportedRequestField", anthropic);
         // Responses 与 Anthropic Messages 暂不输出思考块，沿用关闭思考的请求语义。
         if (anthropic or is_response) try input.context.object.put(a, "enable_thinking", .{ .bool = false });

@@ -47,10 +47,10 @@ pub const Input = struct {
     temperature: f32,
     top_p: f32,
     seed: u64,
-    pub fn parse(a: Allocator, raw: Bytes, model: Bytes) !Input {
-        return fromValue(a, try std.json.parseFromSliceLeaky(Value, a, raw, .{}), model);
+    pub fn parse(a: Allocator, raw: Bytes) !Input {
+        return fromValue(a, try std.json.parseFromSliceLeaky(Value, a, raw, .{}));
     }
-    pub fn fromValue(a: Allocator, value: Value, model: Bytes) !Input {
+    pub fn fromValue(a: Allocator, value: Value) !Input {
         var obj = value;
         if (obj != .object) return error.ExpectedRequestObject;
         for (obj.object.keys()) |key| {
@@ -58,7 +58,8 @@ pub const Input = struct {
                 if (eq(u8, key, allowed)) break;
             } else return error.UnsupportedRequestField;
         }
-        if (!eq(u8, try string(get(obj, "model")), model)) return error.ModelNotFound;
+        // 服务只运行一个模型，任意模型名都路由到当前模型，仅校验字段类型。
+        _ = try string(get(obj, "model"));
         const stream = try flag(get(obj, "stream"));
         const options = get(obj, "stream_options");
         if (options != .null and (!stream or options != .object or options.object.count() > 1 or (options.object.count() == 1 and !options.object.contains("include_usage")))) return error.InvalidStreamOptions;
@@ -161,13 +162,26 @@ pub fn wire(a: Allocator, c: wk.chat_output.Call) !WireCall {
     return .{ .id = c.id, .function = .{ .name = c.function.name, .arguments = try std.json.Stringify.valueAlloc(a, c.function.arguments, .{}) } };
 }
 pub const Usage = struct { prompt_tokens: usize, completion_tokens: usize, total_tokens: usize };
+test "任意模型名都路由到当前服务模型" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = try Input.parse(a,
+        \\{"model":"any-other-model","messages":[{"role":"user","content":"hi"}]}
+    );
+    try std.testing.expectEqualStrings("any-other-model", get(input.context, "model").string);
+    try std.testing.expectError(error.ExpectedString, Input.parse(a,
+        \\{"model":123,"messages":[{"role":"user","content":"hi"}]}
+    ));
+}
+
 test "助手历史的 reasoning_content 进入模板上下文且不强制关闭思考" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const input = try Input.parse(a,
         \\{"model":"m","messages":[{"role":"user","content":"查天气"},{"role":"assistant","reasoning_content":"先想一下","content":"","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"ok"}]}
-    , "m");
+    );
     const msgs = get(input.context, "messages").array.items;
     try std.testing.expectEqualStrings("先想一下", get(msgs[1], "reasoning_content").string);
     try std.testing.expect(!input.context.object.contains("enable_thinking"));
@@ -179,10 +193,10 @@ test "工具历史缺少配对结果或携带无效参数时返回请求错误" 
     const a = arena.allocator();
     try std.testing.expectError(error.UnknownToolCallId, Input.parse(a,
         \\{"model":"q","messages":[{"role":"tool","tool_call_id":"missing","content":"ok"}]}
-    , "q"));
+    ));
     try std.testing.expectError(error.ExpectedArgumentObject, Input.parse(a,
         \\{"model":"q","messages":[{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"[]"}}]}]}
-    , "q"));
+    ));
 }
 
 pub const Response = struct {
