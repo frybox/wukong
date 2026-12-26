@@ -58,7 +58,7 @@ pub const Options = struct {
     no_stage: bool = false,
     /// 预填充批宽上限（token 数，1..32768）；对应 `--batch-k`，null 按引擎默认。
     batch_k: ?usize = null,
-    kv_type: backend.KvType = .f16,
+    kv_type: backend.KvType = .q8_0,
     sampling: Sampler.Config = .{ .seed = 12345 },
     mtp: bool = false,
     draft_path: ?[]const u8 = null,

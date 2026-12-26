@@ -614,7 +614,7 @@ pub const Engine = struct {
     limit: usize = 0,
     max_seq: usize = 0,
     kind: backend.Kind = .cpu,
-    kv_type: backend.KvType = .f16,
+    kv_type: backend.KvType = .q8_0,
     chunk: usize = default_chunk,
     plan: StagePlan = .{ .devices = &.{}, .begin = &.{}, .end = &.{}, .embed_stage = null, .head_stage = null, .usage = &.{} },
     stages: []*Stage = &.{},

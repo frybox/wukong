@@ -1165,7 +1165,7 @@ pub const Engine = struct {
             },
         };
 
-        // KV cache format for this run (CLI `--kv-type`, default f16).  The
+        // KV cache format for this run (CLI `--kv-type`, default q8_0).  The
         // engine only forwards it: allocation, quantization and dequantization
         // all live in the backends, which own the cache bytes.
         exec.setKvType(kv_type);

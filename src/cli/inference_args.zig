@@ -52,7 +52,7 @@ pub fn run(
                 "  --backend cpu|cuda  default: cuda in CUDA builds (WUKONG_BACKEND)\n" ++
                 "  --no-spec  disable automatic DSpark/MTP (WUKONG_SPEC=0)\n" ++
                 "  --kv-type f32|f16|q8_0|q4_0  KV cache format for the\n" ++
-                "      full-attention layers (default: f16)\n" ++
+                "      full-attention layers (default: q8_0)\n" ++
                 "  --adapter FILE|active  LoRA adapter GGUF，或从活动指针目录解析 active（当前仅 qwen35）\n" ++
                 "  --tuning-root DIR  调推状态根目录（默认 $WUKONG_HOME/tuning 或平台状态目录）\n",
             .{args[0], args[0]},
