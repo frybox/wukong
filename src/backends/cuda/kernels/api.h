@@ -511,16 +511,17 @@ int wk_launch_attn_chunk(const float *d_q, const float *d_gate,
                           int gqa, int hd, int kv_dim, float scale,
                           int kv_kind, void *stream);
 
-// 长上下文全注意力 flash 路径（f16 KV、hd==128、heads/kv 为 8 的倍数）。
+// 长上下文全注意力 flash 路径（f16 / q8_0 / q4_0 KV、hd==128、heads/kv 为 8 的倍数）。
 // 每行 t（0..rows-1）的可见范围为 [max(0, pos0+t+1-window), pos0+t+1)，
-// window==0 表示整段因果前缀。部分结果写入 `d_partial`
-// （`rows * heads * splits * (hd + 2)` 个 float：未归一化输出 + peak + mass），
-// 内部再调用 merge 合并并乘 sigmoid gate 写入 `d_gout`。
+// window==0 表示整段因果前缀。kv_kind 为 -1/f32 时返回错误，0/1/2 对应
+// f16/q8_0/q4_0，量化 KV 在加载共享瓦片时反量化成 half。部分结果写入
+// `d_partial`（`rows * heads * splits * (hd + 2)` 个 float：未归一化输出 +
+// peak + mass），内部再调用 merge 合并并乘 sigmoid gate 写入 `d_gout`。
 int wk_launch_attn_flash_full(const float *d_q, const float *d_gate,
                               const float *d_kcache, const float *d_vcache,
                               float *d_gout, float *d_partial, int pos0, int rows,
                               int window, int heads, int kv, int hd, int kv_dim,
-                              float scale, int splits, void *stream);
+                              float scale, int splits, int kv_kind, void *stream);
 int wk_attn_chunk_max_rows(int slot0, int hd, int kv_kind);
 
 // `wk_launch_attn_chunk` 的 CUDA-graph 变体：起始行 `slot0` 从设备读

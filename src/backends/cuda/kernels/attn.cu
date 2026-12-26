@@ -2994,8 +2994,57 @@ static int launch_indexed_mma(const float *q, const half2 *k, const half2 *v, fl
 // 一个 split 段内的 key；部分结果写 `partial[t][head][split][DIM+2]`
 // （DIM 个未归一化和 + peak + mass），由 `relative_attention_merge` 合并并乘
 // sigmoid gate（与 `attnDecodeWindow` / `attnChunkWindow` 的输出契约一致）。
+//
+// KVKIND：0 直接异步搬 f16；1 / 2 在加载共享瓦片时把 q8_0 / q4_0 块反量化成
+// half，复用同一套 tensor-core QK/PV 计算（与 `stage_kv_row` 的做法一致）。
 // ---------------------------------------------------------------------------
-template <int DIM>
+template <int DIM, int KVKIND>
+static __device__ __forceinline__ uint4 flash_load_kv_chunk(const void *src, int row, int kv,
+                                                            int kv_head, int chunk) {
+    if constexpr (KVKIND == 0) {
+        const auto *in = static_cast<const uint4 *>(src) +
+                         ((size_t)row * kv + kv_head) * (DIM / 8);
+        return in[chunk];
+    } else if constexpr (KVKIND == 1) {
+        const int blocks = DIM / 32;
+        const unsigned char *base = reinterpret_cast<const unsigned char *>(src) +
+                                    ((size_t)row * kv + kv_head) * (size_t)blocks * 34;
+        const unsigned char *blk = base + (size_t)(chunk >> 2) * 34;
+        const float d = wk_kv_f16_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+        unsigned char qs[8];
+        memcpy(qs, blk + 2 + (chunk & 3) * 8, 8);
+        unsigned w[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const half2 h = __floats2half2_rn(d * (float)(signed char)qs[2 * j],
+                                              d * (float)(signed char)qs[2 * j + 1]);
+            w[j] = *reinterpret_cast<const unsigned *>(&h);
+        }
+        return make_uint4(w[0], w[1], w[2], w[3]);
+    } else {
+        const int blocks = DIM / 32;
+        const unsigned char *base = reinterpret_cast<const unsigned char *>(src) +
+                                    ((size_t)row * kv + kv_head) * (size_t)blocks * 18;
+        const int g = chunk & 3;
+        const unsigned char *blk = base + (size_t)(chunk >> 2) * 18;
+        const float d = wk_kv_f16_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+        const bool hi = g >= 2;
+        unsigned char qs[8];
+        memcpy(qs, blk + 2 + (hi ? (g - 2) * 8 : g * 8), 8);
+        unsigned w[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned b0 = qs[2 * j], b1 = qs[2 * j + 1];
+            const int q0 = (int)(hi ? ((b0 >> 4) & 0x0Fu) : (b0 & 0x0Fu)) - 8;
+            const int q1 = (int)(hi ? ((b1 >> 4) & 0x0Fu) : (b1 & 0x0Fu)) - 8;
+            const half2 h = __floats2half2_rn(d * (float)q0, d * (float)q1);
+            w[j] = *reinterpret_cast<const unsigned *>(&h);
+        }
+        return make_uint4(w[0], w[1], w[2], w[3]);
+    }
+}
+
+template <int DIM, int KVKIND>
 static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
     const float *__restrict__ q, const void *__restrict__ k, const void *__restrict__ v,
     float *__restrict__ partial, int pos0, int rows, int window,
@@ -3037,27 +3086,41 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
     // 每线程搬 16 字节，64 个线程一起搬四行；双缓冲让下块的读取与当前 MMA 重叠。
     __shared__ __align__(16) half keys[2][16 * DIM], values[2][16 * DIM];
     auto prefetch = [&](int j, int bank) {
+        if constexpr (KVKIND == 0) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int p = i * 4 + tid / 16, chunk = tid % 16;
-            const int row = min(j + p, end - 1);
-            const size_t off = ((size_t)row * kv + kh) * (DIM / 8) + chunk;
-            const int dst = p * DIM + (chunk ^ (p & 7)) * 8;
-            const auto *ks = static_cast<const uint4 *>(k) + off;
-            const auto *vs = static_cast<const uint4 *>(v) + off;
+            for (int i = 0; i < 4; ++i) {
+                const int p = i * 4 + tid / 16, chunk = tid % 16;
+                const int row = min(j + p, end - 1);
+                const size_t off = ((size_t)row * kv + kh) * (DIM / 8) + chunk;
+                const int dst = p * DIM + (chunk ^ (p & 7)) * 8;
+                const auto *ks = static_cast<const uint4 *>(k) + off;
+                const auto *vs = static_cast<const uint4 *>(v) + off;
 #if __CUDA_ARCH__ >= 800
-            const unsigned kd = __cvta_generic_to_shared(keys[bank] + dst);
-            const unsigned vd = __cvta_generic_to_shared(values[bank] + dst);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(kd), "l"(ks) : "memory");
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(vd), "l"(vs) : "memory");
+                const unsigned kd = __cvta_generic_to_shared(keys[bank] + dst);
+                const unsigned vd = __cvta_generic_to_shared(values[bank] + dst);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(kd), "l"(ks) : "memory");
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(vd), "l"(vs) : "memory");
 #else
-            *reinterpret_cast<uint4 *>(keys[bank] + dst) = *ks;
-            *reinterpret_cast<uint4 *>(values[bank] + dst) = *vs;
+                *reinterpret_cast<uint4 *>(keys[bank] + dst) = *ks;
+                *reinterpret_cast<uint4 *>(values[bank] + dst) = *vs;
 #endif
-        }
+            }
 #if __CUDA_ARCH__ >= 800
-        asm volatile("cp.async.commit_group;" ::: "memory");
+            asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
+        } else {
+            const int chunk = tid % 16;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int p = i * 4 + tid / 16;
+                const int row = min(j + p, end - 1);
+                const int dst = p * DIM + (chunk ^ (p & 7)) * 8;
+                *reinterpret_cast<uint4 *>(keys[bank] + dst) =
+                    flash_load_kv_chunk<DIM, KVKIND>(k, row, kv, kh, chunk);
+                *reinterpret_cast<uint4 *>(values[bank] + dst) =
+                    flash_load_kv_chunk<DIM, KVKIND>(v, row, kv, kh, chunk);
+            }
+        }
     };
     prefetch(begin, 0);
     __shared__ half prob[2][8][16];
@@ -3079,7 +3142,7 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
         const int bank = ((j - begin) / 16) & 1;
         const half *tile_k = keys[bank], *tile_v = values[bank];
 #if __CUDA_ARCH__ >= 800
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if constexpr (KVKIND == 0) asm volatile("cp.async.wait_group 0;" ::: "memory");
 #endif
         __syncthreads();
         if (j + 16 < end) prefetch(j + 16, 1 - bank);
@@ -3142,7 +3205,7 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
 extern "C" int wk_launch_attn_flash_full(
     const float *d_q, const float *d_gate, const float *d_kcache, const float *d_vcache,
     float *d_gout, float *d_partial, int pos0, int rows, int window,
-    int heads, int kv, int hd, int kv_dim, float scale, int splits, void *stream)
+    int heads, int kv, int hd, int kv_dim, float scale, int splits, int kv_kind, void *stream)
 {
     if (rows <= 0 || heads <= 0 || hd <= 0) return (int)cudaSuccess;
     if (d_q == nullptr || d_gate == nullptr || d_kcache == nullptr || d_vcache == nullptr ||
@@ -3150,12 +3213,25 @@ extern "C" int wk_launch_attn_flash_full(
         return (int)cudaErrorInvalidValue;
     if (hd != 128 || kv <= 0 || heads % kv != 0 || ((heads / kv) % 8) != 0) return (int)cudaErrorInvalidValue;
     if (kv_dim != kv * hd) return (int)cudaErrorInvalidValue;
+    if (kv_kind < 0 || kv_kind > 2) return (int)cudaErrorInvalidValue;
     if (splits < 1) splits = 1;
     const int tiles_per_kv = (heads / kv + 7) / 8;
     const int pairs = (tiles_per_kv + 1) / 2;
     dim3 grid((unsigned)(kv * pairs), (unsigned)splits, (unsigned)rows);
-    attn_flash_pair_kernel<128><<<grid, 64, 0, (cudaStream_t)stream>>>(
-        d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale);
+    switch (kv_kind) {
+        case 0:
+            attn_flash_pair_kernel<128, 0><<<grid, 64, 0, (cudaStream_t)stream>>>(
+                d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale);
+            break;
+        case 1:
+            attn_flash_pair_kernel<128, 1><<<grid, 64, 0, (cudaStream_t)stream>>>(
+                d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale);
+            break;
+        default:
+            attn_flash_pair_kernel<128, 2><<<grid, 64, 0, (cudaStream_t)stream>>>(
+                d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale);
+            break;
+    }
     int rc = (int)cudaGetLastError();
     if (rc != (int)cudaSuccess) return rc;
     RelativeInputs inputs = { nullptr, nullptr, nullptr, d_gate, heads * hd, 0, 0 };
@@ -3378,11 +3454,11 @@ extern "C" int wk_launch_attn_block_flash(
 extern "C" int wk_launch_attn_flash_full(
     const float *d_q, const float *d_gate, const float *d_kcache, const float *d_vcache,
     float *d_gout, float *d_partial, int pos0, int rows, int window,
-    int heads, int kv, int hd, int kv_dim, float scale, int splits, void *stream)
+    int heads, int kv, int hd, int kv_dim, float scale, int splits, int kv_kind, void *stream)
 {
     (void)d_q; (void)d_gate; (void)d_kcache; (void)d_vcache; (void)d_gout; (void)d_partial;
     (void)pos0; (void)rows; (void)window; (void)heads; (void)kv; (void)hd; (void)kv_dim;
-    (void)scale; (void)splits; (void)stream;
+    (void)scale; (void)splits; (void)kv_kind; (void)stream;
     return (int)cudaErrorNotSupported;
 }
 #endif

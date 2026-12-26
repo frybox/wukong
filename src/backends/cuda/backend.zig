@@ -201,8 +201,8 @@ const Kernels = struct {
     extern fn wk_launch_attn_chunk(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_attn_decode_window(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, window: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_attn_chunk_window(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, window: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
-    /// 长上下文全注意力 flash 路径：f16 KV、hd==128、heads/kv 为 8 的倍数。
-    extern fn wk_launch_attn_flash_full(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_partial: ?[*]f32, pos0: c_int, rows: c_int, window: c_int, heads: c_int, kv: c_int, hd: c_int, kv_dim: c_int, scale: f32, splits: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    /// 长上下文全注意力 flash 路径：f16/q8_0/q4_0 KV、hd==128、heads/kv 为 8 的倍数。
+    extern fn wk_launch_attn_flash_full(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_partial: ?[*]f32, pos0: c_int, rows: c_int, window: c_int, heads: c_int, kv: c_int, hd: c_int, kv_dim: c_int, scale: f32, splits: c_int, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_copy_rows_strided(d_dst: ?[*]f32, d_src: ?[*]const f32, rows: c_int, width: c_int, dst_stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_ring_write(d_dst: ?[*]f32, d_src: ?[*]const f32, pos: c_int, rows: c_int, width: c_int, cap: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_token_conv(d_out: ?[*]f32, d_hidden: ?[*]const f32, d_coeff: ?[*]const f32, d_base: ?[*]const f32, rows: c_int, hidden_size: c_int, kernel: c_int, groups: c_int, side: c_int, stream: ?*anyopaque) callconv(.c) c_int;
@@ -795,8 +795,8 @@ const Launch = if (cuda_linked) struct {
         _ = .{ d_x, rows, heads, hd, pos0, base, rotary_dim, stream };
         return stubNoCudaKernels();
     }
-    fn attn_flash_full(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_partial: ?[*]f32, pos0: c_int, rows: c_int, window: c_int, heads: c_int, kv: c_int, hd: c_int, kv_dim: c_int, scale: f32, splits: c_int, stream: ?*anyopaque) c_int {
-        _ = .{ d_q, d_gate, d_kcache, d_vcache, d_gout, d_partial, pos0, rows, window, heads, kv, hd, kv_dim, scale, splits, stream };
+    fn attn_flash_full(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_partial: ?[*]f32, pos0: c_int, rows: c_int, window: c_int, heads: c_int, kv: c_int, hd: c_int, kv_dim: c_int, scale: f32, splits: c_int, kv_kind: c_int, stream: ?*anyopaque) c_int {
+        _ = .{ d_q, d_gate, d_kcache, d_vcache, d_gout, d_partial, pos0, rows, window, heads, kv, hd, kv_dim, scale, splits, kv_kind, stream };
         return stubNoCudaKernels();
     }
     fn copy_rows_strided(d_dst: ?[*]f32, d_src: ?[*]const f32, rows: c_int, width: c_int, dst_stride: c_int, stream: ?*anyopaque) c_int {
@@ -8492,13 +8492,15 @@ pub const CudaBackend = struct {
         }
     }
 
-    /// 长上下文全注意力的 flash 路径（仅 f16 KV、hd==128、gqa 为 8 的倍数）。
+    /// 长上下文全注意力的 flash 路径（f16/q8_0/q4_0 KV、hd==128、gqa 为 8 的倍数）。
     /// 适用于可见行数超出 `attn_max_rows`（decode）或 48 KB 共享内存预算
-    /// （chunk）的全注意力层；成功发射返回 true，否则调用方走原 kernel。
+    /// （chunk）的注意力层；量化 KV 在共享瓦片加载时反量化成 half 走 tensor core。
+    /// 成功发射返回 true，否则调用方走原 kernel。
     fn launchAttnFlash(self: *CudaBackend, g: backend.StepCtx, pq: ?[*]const f32, pgate: ?[*]const f32,
         pk: ?[*]const f32, pv: ?[*]const f32, pgout: ?[*]f32, pos0: usize, rows: usize, window: usize,
         heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) bool {
-        if (build_options.cuda_turing or self.kvKind() != 0 or hd != 128 or gqa == 0 or heads % gqa != 0 or (gqa % 8) != 0) return false;
+        const kvk = self.kvKind();
+        if (build_options.cuda_turing or kvk < 0 or hd != 128 or gqa == 0 or heads % gqa != 0 or (gqa % 8) != 0) return false;
         const kv = heads / gqa;
         if (kv == 0 or kv_dim != kv * hd) return false;
         if (self.capturing(g)) self.graphAbandon(g, "attn flash partial buffer is not capture-safe");
@@ -8509,7 +8511,7 @@ pub const CudaBackend = struct {
         ensureBuf(&cu.lib, &self.d_att_flash, &self.d_att_flash_bytes, part_floats * @sizeOf(f32)) catch return false;
         const ppart: [*]f32 = @ptrCast(@alignCast(self.d_att_flash.?));
         const rc = Launch.attn_flash_full(pq, pgate, pk, pv, pgout, ppart, @intCast(pos0), @intCast(rows),
-            @intCast(window), @intCast(heads), @intCast(kv), @intCast(hd), @intCast(kv_dim), scale, @intCast(splits), self.launchStream());
+            @intCast(window), @intCast(heads), @intCast(kv), @intCast(hd), @intCast(kv_dim), scale, @intCast(splits), @intCast(kvk), self.launchStream());
         if (rc == cudart.cudaSuccess) return true;
         self.ewLaunchFail("attn_flash_full", rc);
         return false;
@@ -9155,45 +9157,78 @@ test "CUDA 半精度批量投影: GGUF 五种块格式与 Zig 逐项解码对拍
     }
 }
 
-test "CUDA 窗口与全注意力: 分片异步加载的尾块与空分片" {
+test "CUDA 窗口与全注意力: f16/q8_0/q4_0 的分片加载、尾块与空分片" {
     if (!cuda_linked or build_options.cuda_turing or deviceCount() == 0) return;
+    const quant = @import("../../quant_dequant.zig");
     const rows = 5;
     const heads = 16;
     const hd = 128;
     const pos0 = 124;
+    const total_rows = pos0 + rows;
     const n = rows * heads * hd;
-    var ctx = try MatvecContext.init(std.testing.allocator, hd, heads);
+    const alloc = std.testing.allocator;
+    var ctx = try MatvecContext.init(alloc, hd, heads);
     defer ctx.deinit();
     var rng = std.Random.DefaultPrng.init(1903);
     var q: [n]f32 = undefined;
     var gate: [n]f32 = undefined;
-    var k: [(pos0 + rows) * hd]f16 = undefined;
-    var v: [(pos0 + rows) * hd]f16 = undefined;
+    var src_k: [total_rows * hd]f32 = undefined;
+    var src_v: [total_rows * hd]f32 = undefined;
     for (&q, &gate) |*a, *b| {
         a.* = rng.random().float(f32) * 2 - 1;
         b.* = rng.random().float(f32) * 4 - 2;
     }
-    for (&k, &v) |*a, *b| {
-        a.* = @floatCast(rng.random().float(f32) * 2 - 1);
-        b.* = @floatCast(rng.random().float(f32) * 2 - 1);
+    for (&src_k, &src_v) |*a, *b| {
+        a.* = rng.random().float(f32) * 2 - 1;
+        b.* = rng.random().float(f32) * 2 - 1;
     }
     const dq: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&q))));
     const dg: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&gate))));
-    const dk: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&k))));
-    const dv: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&v))));
     const out = try ctx.allocDevice(n * 4);
     const dst: [*]f32 = @ptrCast(@alignCast(out));
     const part: [*]f32 = @ptrCast(@alignCast(try ctx.allocDevice(rows * heads * 32 * (hd + 2) * 4)));
     var ref: [n]f32 = undefined;
     var got: [n]f32 = undefined;
     const scale = 1.0 / @sqrt(@as(f32, hd));
-    for ([_]c_int{ 0, 53 }) |window| {
-        try std.testing.expectEqual(0, Launch.attn_chunk_window(dq, dg, dk, dv, dst, pos0, rows, window, heads, heads, hd, hd, scale, 0, null));
-        try MatvecContext.copyFromDevice(std.mem.asBytes(&ref), out);
-        for ([_]c_int{ 1, 8, 32 }) |splits| {
-            try std.testing.expectEqual(0, Launch.attn_flash_full(dq, dg, dk, dv, dst, part, pos0, rows, window, heads, 1, hd, hd, scale, splits, null));
-            try MatvecContext.copyFromDevice(std.mem.asBytes(&got), out);
-            for (ref, got) |a, b| try std.testing.expectApproxEqAbs(a, b, 0.002);
+    const kinds = [_]c_int{ 0, 1, 2 };
+    for (kinds) |kind| {
+        const row_bytes: usize = switch (kind) {
+            0 => hd * 2,
+            1 => (hd / 32) * 34,
+            else => (hd / 32) * 18,
+        };
+        const kbytes = try alloc.alloc(u8, total_rows * row_bytes);
+        defer alloc.free(kbytes);
+        const vbytes = try alloc.alloc(u8, total_rows * row_bytes);
+        defer alloc.free(vbytes);
+        for (0..total_rows) |r| {
+            if (kind == 0) {
+                for (0..hd) |j| {
+                    const kh: f16 = @floatCast(src_k[r * hd + j]);
+                    const vh: f16 = @floatCast(src_v[r * hd + j]);
+                    std.mem.writeInt(u16, kbytes[r * row_bytes + 2 * j ..][0..2], @bitCast(kh), .little);
+                    std.mem.writeInt(u16, vbytes[r * row_bytes + 2 * j ..][0..2], @bitCast(vh), .little);
+                }
+            } else if (kind == 1) {
+                try quant.quantizeQ8_0(src_k[r * hd ..][0..hd], kbytes[r * row_bytes ..][0..row_bytes]);
+                try quant.quantizeQ8_0(src_v[r * hd ..][0..hd], vbytes[r * row_bytes ..][0..row_bytes]);
+            } else {
+                try quant.quantizeQ4_0(src_k[r * hd ..][0..hd], kbytes[r * row_bytes ..][0..row_bytes]);
+                try quant.quantizeQ4_0(src_v[r * hd ..][0..hd], vbytes[r * row_bytes ..][0..row_bytes]);
+            }
+        }
+        const dk: [*]const f32 = @ptrCast(@alignCast(try ctx.upload(kbytes)));
+        const dv: [*]const f32 = @ptrCast(@alignCast(try ctx.upload(vbytes)));
+        for ([_]c_int{ 0, 53 }) |window| {
+            try std.testing.expectEqual(0, Launch.attn_chunk_window(dq, dg, dk, dv, dst, pos0, rows, window, heads, heads, hd, hd, scale, kind, null));
+            try MatvecContext.copyFromDevice(std.mem.asBytes(&ref), out);
+            for ([_]c_int{ 1, 8, 32 }) |splits| {
+                try std.testing.expectEqual(0, Launch.attn_flash_full(dq, dg, dk, dv, dst, part, pos0, rows, window, heads, 1, hd, hd, scale, splits, kind, null));
+                try MatvecContext.copyFromDevice(std.mem.asBytes(&got), out);
+                // q8_0/q4_0 在共享瓦片加载时反量化成 half 再进 tensor core；
+                // 与逐元素 float 反量化的参照相比只差 half 舍入与归约顺序。
+                for (ref, got) |a, b| try std.testing.expectApproxEqAbs(a, b, 0.004);
+            }
         }
     }
 }
