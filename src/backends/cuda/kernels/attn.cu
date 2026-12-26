@@ -2995,39 +2995,32 @@ static int launch_indexed_mma(const float *q, const half2 *k, const half2 *v, fl
 // （DIM 个未归一化和 + peak + mass），由 `relative_attention_merge` 合并并乘
 // sigmoid gate（与 `attnDecodeWindow` / `attnChunkWindow` 的输出契约一致）。
 //
-// KVKIND：0 直接异步搬 f16；1 / 2 在加载共享瓦片时把 q8_0 / q4_0 块反量化成
-// half，复用同一套 tensor-core QK/PV 计算（与 `stage_kv_row` 的做法一致）。
+// KVKIND：0 直接异步搬 f16；1 / 2 先用 cp.async 把 q8_0 / q4_0 原始块异步搬进
+// 共享内存缓冲，再把块反量化成 half 瓦片，复用同一套 tensor-core QK/PV 计算。
+// 半精度乘法直接使用块内存里的 f16 缩放因子，避免 f32 往返转换。
 // ---------------------------------------------------------------------------
 template <int DIM, int KVKIND>
-static __device__ __forceinline__ uint4 flash_load_kv_chunk(const void *src, int row, int kv,
-                                                            int kv_head, int chunk) {
-    if constexpr (KVKIND == 0) {
-        const auto *in = static_cast<const uint4 *>(src) +
-                         ((size_t)row * kv + kv_head) * (DIM / 8);
-        return in[chunk];
-    } else if constexpr (KVKIND == 1) {
-        const int blocks = DIM / 32;
-        const unsigned char *base = reinterpret_cast<const unsigned char *>(src) +
-                                    ((size_t)row * kv + kv_head) * (size_t)blocks * 34;
-        const unsigned char *blk = base + (size_t)(chunk >> 2) * 34;
-        const float d = wk_kv_f16_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+static __device__ __forceinline__ uint4 flash_decode_kv_chunk(const unsigned char *row, int chunk) {
+    if constexpr (KVKIND == 1) {
+        const unsigned char *blk = row + (size_t)(chunk >> 2) * 34;
+        const __half dh = __ushort_as_half((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+        const __half2 d2 = __halves2half2(dh, dh);
         unsigned char qs[8];
         memcpy(qs, blk + 2 + (chunk & 3) * 8, 8);
         unsigned w[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const half2 h = __floats2half2_rn(d * (float)(signed char)qs[2 * j],
-                                              d * (float)(signed char)qs[2 * j + 1]);
+            const __half2 qh = __halves2half2(__int2half_rn((int)(signed char)qs[2 * j]),
+                                              __int2half_rn((int)(signed char)qs[2 * j + 1]));
+            const __half2 h = __hmul2(d2, qh);
             w[j] = *reinterpret_cast<const unsigned *>(&h);
         }
         return make_uint4(w[0], w[1], w[2], w[3]);
     } else {
-        const int blocks = DIM / 32;
-        const unsigned char *base = reinterpret_cast<const unsigned char *>(src) +
-                                    ((size_t)row * kv + kv_head) * (size_t)blocks * 18;
         const int g = chunk & 3;
-        const unsigned char *blk = base + (size_t)(chunk >> 2) * 18;
-        const float d = wk_kv_f16_to_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+        const unsigned char *blk = row + (size_t)(chunk >> 2) * 18;
+        const __half dh = __ushort_as_half((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+        const __half2 d2 = __halves2half2(dh, dh);
         const bool hi = g >= 2;
         unsigned char qs[8];
         memcpy(qs, blk + 2 + (hi ? (g - 2) * 8 : g * 8), 8);
@@ -3037,7 +3030,8 @@ static __device__ __forceinline__ uint4 flash_load_kv_chunk(const void *src, int
             const unsigned b0 = qs[2 * j], b1 = qs[2 * j + 1];
             const int q0 = (int)(hi ? ((b0 >> 4) & 0x0Fu) : (b0 & 0x0Fu)) - 8;
             const int q1 = (int)(hi ? ((b1 >> 4) & 0x0Fu) : (b1 & 0x0Fu)) - 8;
-            const half2 h = __floats2half2_rn(d * (float)q0, d * (float)q1);
+            const __half2 qh = __halves2half2(__int2half_rn(q0), __int2half_rn(q1));
+            const __half2 h = __hmul2(d2, qh);
             w[j] = *reinterpret_cast<const unsigned *>(&h);
         }
         return make_uint4(w[0], w[1], w[2], w[3]);
@@ -3084,45 +3078,81 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
     }
 
     // 每线程搬 16 字节，64 个线程一起搬四行；双缓冲让下块的读取与当前 MMA 重叠。
+    // 量化 KV 先把原始块异步搬进共享内存 raw 缓冲，再在共享内存内反量化成 half。
+    constexpr int FLASH_BLOCKS = DIM / 32;
+    constexpr int FLASH_RAW_ROW = KVKIND == 1 ? FLASH_BLOCKS * 34 : FLASH_BLOCKS * 18;
+    constexpr int FLASH_RAW_BYTES = KVKIND == 0 ? 1 : 2 * 16 * FLASH_RAW_ROW;
     __shared__ __align__(16) half keys[2][16 * DIM], values[2][16 * DIM];
-    auto prefetch = [&](int j, int bank) {
-        if constexpr (KVKIND == 0) {
+    __shared__ __align__(16) unsigned char raw_k[FLASH_RAW_BYTES];
+    __shared__ __align__(16) unsigned char raw_v[FLASH_RAW_BYTES];
+    auto prefetch_f16 = [&](int j, int bank) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int p = i * 4 + tid / 16, chunk = tid % 16;
-                const int row = min(j + p, end - 1);
-                const size_t off = ((size_t)row * kv + kh) * (DIM / 8) + chunk;
-                const int dst = p * DIM + (chunk ^ (p & 7)) * 8;
-                const auto *ks = static_cast<const uint4 *>(k) + off;
-                const auto *vs = static_cast<const uint4 *>(v) + off;
+        for (int i = 0; i < 4; ++i) {
+            const int p = i * 4 + tid / 16, chunk = tid % 16;
+            const int row = min(j + p, end - 1);
+            const size_t off = ((size_t)row * kv + kh) * (DIM / 8) + chunk;
+            const int dst = p * DIM + (chunk ^ (p & 7)) * 8;
+            const auto *ks = static_cast<const uint4 *>(k) + off;
+            const auto *vs = static_cast<const uint4 *>(v) + off;
 #if __CUDA_ARCH__ >= 800
-                const unsigned kd = __cvta_generic_to_shared(keys[bank] + dst);
-                const unsigned vd = __cvta_generic_to_shared(values[bank] + dst);
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(kd), "l"(ks) : "memory");
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(vd), "l"(vs) : "memory");
+            const unsigned kd = __cvta_generic_to_shared(keys[bank] + dst);
+            const unsigned vd = __cvta_generic_to_shared(values[bank] + dst);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(kd), "l"(ks) : "memory");
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(vd), "l"(vs) : "memory");
 #else
-                *reinterpret_cast<uint4 *>(keys[bank] + dst) = *ks;
-                *reinterpret_cast<uint4 *>(values[bank] + dst) = *vs;
+            *reinterpret_cast<uint4 *>(keys[bank] + dst) = *ks;
+            *reinterpret_cast<uint4 *>(values[bank] + dst) = *vs;
 #endif
-            }
+        }
 #if __CUDA_ARCH__ >= 800
-            asm volatile("cp.async.commit_group;" ::: "memory");
+        asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
-        } else {
-            const int chunk = tid % 16;
+    };
+    auto prefetch_raw = [&](int j, int bank) {
+        constexpr int chunks_per_row = FLASH_RAW_ROW / 8;
+        constexpr int total = 16 * 2 * chunks_per_row;
+        unsigned char *rk = raw_k + bank * 16 * FLASH_RAW_ROW;
+        unsigned char *rv = raw_v + bank * 16 * FLASH_RAW_ROW;
+        for (int idx = tid; idx < total; idx += 64) {
+            const int sel = idx / (16 * chunks_per_row);
+            const int rem = idx - sel * (16 * chunks_per_row);
+            const int p = rem / chunks_per_row;
+            const int c = rem - p * chunks_per_row;
+            const int row = min(j + p, end - 1);
+            const unsigned char *src = static_cast<const unsigned char *>(sel ? v : k) +
+                ((size_t)row * kv + kh) * (size_t)FLASH_BLOCKS * (KVKIND == 1 ? 34 : 18) +
+                (size_t)c * 8;
+            unsigned char *dst = (sel ? rv : rk) + (size_t)p * FLASH_RAW_ROW + (size_t)c * 8;
+#if __CUDA_ARCH__ >= 800
+            const unsigned sd = __cvta_generic_to_shared(dst);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(sd), "l"(src) : "memory");
+#else
+            memcpy(dst, src, 8);
+#endif
+        }
+#if __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+    };
+    auto convert_raw = [&](int bank) {
+        const int chunk = tid % 16;
+        const unsigned char *rk = raw_k + bank * 16 * FLASH_RAW_ROW;
+        const unsigned char *rv = raw_v + bank * 16 * FLASH_RAW_ROW;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int p = i * 4 + tid / 16;
-                const int row = min(j + p, end - 1);
-                const int dst = p * DIM + (chunk ^ (p & 7)) * 8;
-                *reinterpret_cast<uint4 *>(keys[bank] + dst) =
-                    flash_load_kv_chunk<DIM, KVKIND>(k, row, kv, kh, chunk);
-                *reinterpret_cast<uint4 *>(values[bank] + dst) =
-                    flash_load_kv_chunk<DIM, KVKIND>(v, row, kv, kh, chunk);
-            }
+        for (int i = 0; i < 4; ++i) {
+            const int p = i * 4 + tid / 16;
+            const int dst = p * DIM + (chunk ^ (p & 7)) * 8;
+            *reinterpret_cast<uint4 *>(keys[bank] + dst) =
+                flash_decode_kv_chunk<DIM, KVKIND>(rk + (size_t)p * FLASH_RAW_ROW, chunk);
+            *reinterpret_cast<uint4 *>(values[bank] + dst) =
+                flash_decode_kv_chunk<DIM, KVKIND>(rv + (size_t)p * FLASH_RAW_ROW, chunk);
         }
     };
-    prefetch(begin, 0);
+    if constexpr (KVKIND == 0) {
+        prefetch_f16(begin, 0);
+    } else {
+        prefetch_raw(begin, 0);
+    }
     __shared__ half prob[2][8][16];
     q += ((size_t)t * heads + base + (group < valid ? group : 0)) * DIM;
     unsigned query[DIM / 16][2];
@@ -3142,10 +3172,17 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
         const int bank = ((j - begin) / 16) & 1;
         const half *tile_k = keys[bank], *tile_v = values[bank];
 #if __CUDA_ARCH__ >= 800
-        if constexpr (KVKIND == 0) asm volatile("cp.async.wait_group 0;" ::: "memory");
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
 #endif
-        __syncthreads();
-        if (j + 16 < end) prefetch(j + 16, 1 - bank);
+        if constexpr (KVKIND == 0) {
+            __syncthreads();
+            if (j + 16 < end) prefetch_f16(j + 16, 1 - bank);
+        } else {
+            __syncthreads();
+            convert_raw(bank);
+            if (j + 16 < end) prefetch_raw(j + 16, 1 - bank);
+            __syncthreads();
+        }
         float score[4] = {};
         const int p = lane % 16;
 #pragma unroll
