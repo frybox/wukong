@@ -523,7 +523,7 @@ const Service = struct {
             });
             return req.respond(body, .{ .status = .ok, .keep_alive = true, .extra_headers = &.{.{ .name = "content-type", .value = "text/plain; version=0.0.4; charset=utf-8" }} });
         }
-        wk.logger.info("[请求开始] method: {s}, path: {s}, model: {s}", .{ @tagName(req.head.method), target, s.model });
+        wk.logger.info("请求开始：{s} {s} model={s}", .{ @tagName(req.head.method), target, s.model });
         if (eq(u8, target, "/v1/models")) {
             if (req.head.method != .GET) return problem(req, a, .method_not_allowed, "expected GET", false);
             // 不同 OpenAI 兼容客户端读取的上下文字段名不一致，同时给出常见别名；

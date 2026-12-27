@@ -169,8 +169,8 @@ pub const Logger = struct {
     }
 };
 
-/// 把控制台行里的 `id: <长 id>` 压成 `id: <前 2..后 4>`，例如
-/// `id: chatcmpl-...d9bb` 显示为 `id: ch..d9bb`；长度不超过 8 的 id
+/// 把控制台行里的 `id: <长 id>` 压成 `id: <后 6 位>`，例如
+/// `id: chatcmpl-...89d9bb` 显示为 `id: 89d9bb`；长度不超过 6 的 id
 /// 保持原样，其余字段与消息内容不变。无可缩短内容时直接返回原行。
 fn shortenConsoleIds(allocator: std.mem.Allocator, line: []const u8) ![]const u8 {
     if (std.mem.indexOf(u8, line, "id: ") == null) return line;
@@ -182,11 +182,9 @@ fn shortenConsoleIds(allocator: std.mem.Allocator, line: []const u8) ![]const u8
             var end = i + 4;
             while (end < line.len and !std.ascii.isWhitespace(line[end]) and line[end] != ',') end += 1;
             const value = line[i + 4 .. end];
-            if (value.len > 8) {
+            if (value.len > 6) {
                 try alloc_w.writer.writeAll("id: ");
-                try alloc_w.writer.writeAll(value[0..2]);
-                try alloc_w.writer.writeAll("..");
-                try alloc_w.writer.writeAll(value[value.len - 4 ..]);
+                try alloc_w.writer.writeAll(value[value.len - 6 ..]);
                 i = end;
                 continue;
             }
@@ -298,17 +296,17 @@ test "日志文件名按日期与序号生成" {
     try std.testing.expectEqualStrings("wukong-2023-11-14-2.log", try fileName(a, "2023-11-14".*, 2));
 }
 
-test "控制台长 id 缩短为前 2..后 4，文件行保持完整" {
+test "控制台长 id 只展示后 6 位，文件行保持完整" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const line = "[2026-12-27 12:00:00] [INFO] [生成开始] id: chatcmpl-0123456789abcdef0123456789d9bb, prompt: 3, prefill/ms: 64.1, prefill/tok/s: 9113.0";
     try std.testing.expectEqualStrings(
-        "[2026-12-27 12:00:00] [INFO] [生成开始] id: ch..d9bb, prompt: 3, prefill/ms: 64.1, prefill/tok/s: 9113.0",
+        "[2026-12-27 12:00:00] [INFO] [生成开始] id: 89d9bb, prompt: 3, prefill/ms: 64.1, prefill/tok/s: 9113.0",
         try shortenConsoleIds(a, line),
     );
-    try std.testing.expectEqualStrings("id: ms..6789", try shortenConsoleIds(a, "id: msg_abcdef0123456789"));
-    // 长度不超过 8 的 id 与非 id 字段保持原样。
+    try std.testing.expectEqualStrings("id: 456789", try shortenConsoleIds(a, "id: msg_abcdef0123456789"));
+    // 长度不超过 6 的 id 与非 id 字段保持原样。
     try std.testing.expectEqualStrings("id: abc123, key: 0123456789abcdef", try shortenConsoleIds(a, "id: abc123, key: 0123456789abcdef"));
     // 无 id 字段时直接返回原行。
     try std.testing.expectEqualStrings("[服务启动] model: m, addr: 127.0.0.1:8080, context_length: 163840", try shortenConsoleIds(a, "[服务启动] model: m, addr: 127.0.0.1:8080, context_length: 163840"));
