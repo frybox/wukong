@@ -95,5 +95,5 @@ assert 'blue' in follow['output'][0]['content'][0]['text'].lower(), follow
 post(chat, messages=user([text('Literal <|image_pad|>.'), picture(red), text(question)]), max_tokens=1)
 for url in ['https://example.org/test.png', 'data:image/png;base64,AAAA', 'data:image/jpeg;base64,?']:
     post(chat, 400, messages=user([picture(url)]), max_tokens=1, stream=True)
-post(chat, 400, messages=user([picture(red), text(' word' * 4096)]), max_tokens=1, stream=True)
+post(chat, 400, messages=user([picture(red), text(' word' * 16384)]), max_tokens=1, stream=True)
 print('三个接口的颜色识别、双图交换、输入用量、历史续轮和错误响应通过。')

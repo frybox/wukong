@@ -341,7 +341,7 @@ const Shared = struct {
     last_token_ns: ?i96 = null,
     tok_s: ?f64 = null,
     done: bool = false,
-    halt: bool = false,
+    halt: wk.engines.common.Cancel = .{},
 
     fn lock(self: *Shared) void {
         self.mutex.lockUncancelable(self.io);
@@ -516,7 +516,7 @@ fn turnThread(job: *TurnJob) void {
         job.finish_content = content_copy;
         job.finish_reasoning = reasoning_copy;
     }
-    job.cancelled = job.shared.halt;
+    job.cancelled = job.shared.halt.isRequested();
     job.shared.lock();
     job.shared.done = true;
     job.shared.phase = .idle;
@@ -757,7 +757,7 @@ const App = struct {
     fn deinit(self: *App) void {
         if (self.turn_thread) |t| {
             // 先请求停止再等待，避免留下孤儿线程。
-            self.shared.halt = true;
+            self.shared.halt.request();
             t.join();
             self.turn_thread = null;
         }
@@ -938,7 +938,7 @@ const App = struct {
     fn requestHalt(self: *App) void {
         if (self.state != .prefilling and self.state != .generating) return;
         self.shared.lock();
-        self.shared.halt = true;
+        self.shared.halt.request();
         self.shared.unlock();
         self.setStatus(false, self.tr("正在停止…", "stopping..."));
     }
@@ -1106,7 +1106,7 @@ const App = struct {
         }
         if (content_owned.len > 0) {
             try self.messages.append(a, .{ .role = "assistant", .content = content_owned });
-            wk.logger.info("TUI 助手消息：{s}", .{content_owned});
+            wk.logger.info("[TUI 助手消息] {s}", .{content_owned});
         } else if (self.messages.items.len > 0 and std.mem.eql(u8, self.messages.items[self.messages.items.len - 1].role, "user")) {
             // 取消/失败且没有产出：撤回本轮用户消息，下一轮不会出现连续 user 消息。
             _ = self.messages.pop();
@@ -1405,7 +1405,7 @@ const App = struct {
 
         // 先把本轮用户消息放进对话，再按上下文上限必要时裁剪最早轮次。
         try self.messages.append(self.allocator, .{ .role = "user", .content = user_text });
-        wk.logger.info("TUI 用户消息：{s}", .{user_text});
+        wk.logger.info("[TUI 用户消息] {s}", .{user_text});
         var prompt: PromptResult = undefined;
         var trimmed_any = false;
         while (true) {
@@ -1472,7 +1472,7 @@ const App = struct {
             self.shared.last_token_ns = null;
             self.shared.tok_s = null;
             self.shared.done = false;
-            self.shared.halt = false;
+            self.shared.halt.clear();
             self.turn_start_ns = nowNs(self.io);
             self.shared.start_ns = self.turn_start_ns;
             self.shared.unlock();
@@ -2280,7 +2280,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: inference.Options, out: *Io.W
     // 退出前等待正在进行的生成线程，避免 engine 在工作线程仍被使用时释放。
     if (app.turn_thread) |t| {
         app.shared.lock();
-        app.shared.halt = true;
+        app.shared.halt.request();
         app.shared.unlock();
         t.join();
         app.turn_thread = null;

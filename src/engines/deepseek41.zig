@@ -791,10 +791,13 @@ fn buildInvFreq(a: A, rd: usize, orig_ctx: usize, base: f32, factor: f32, beta_f
 }
 
 pub const Engine = struct {
-    pub const max_seq = common.default_context_limit;
+    pub const max_seq = common.default_model_context_limit;
 
     arena: std.heap.ArenaAllocator,
     io: Io,
+    /// HTTP 服务层登记的预填充完成回调（`Job.onPrefill`），其它入口保持 null。
+    prefill_cb: ?*const fn (?*anyopaque, f64) void = null,
+    prefill_ctx: ?*anyopaque = null,
     /// 统一模型源（GGUF 或 safetensors 目录），引擎不区分存储格式。
     loaded: *Model,
     o: backend.MatvecContext,
@@ -841,7 +844,29 @@ pub const Engine = struct {
             if (s == 0 or s > cfg.model_ctx) return error.ContextLengthExceeded;
             e.limit = s;
         } else {
-            e.limit = @min(common.default_context_limit, cfg.model_ctx);
+            e.limit = @min(common.default_model_context_limit, cfg.model_ctx);
+            // DeepSeek 的上下文状态在主机内存；按 MemAvailable 估算默认窗口，
+            // 并为主机专家页/页缓存预留余量。
+            var bytes_per_token: usize = 5; // hist u32 + candidate mask
+            for (0..cfg.n_layers) |li| {
+                if (!cfg.is_kv_src[li]) continue;
+                const r: usize = @max(@as(usize, cfg.ratios[li]), 1);
+                bytes_per_token += ((@as(usize, cfg.head_dim) + @as(usize, cfg.idim)) * @sizeOf(f32) + r - 1) / r;
+            }
+            if (availableMemBytes(io, a)) |avail| {
+                const reserve = @max(@as(u64, 4) << 30, avail / 4);
+                const usable = if (avail > reserve) avail - reserve else 0;
+                const floor = @min(@as(usize, common.default_context_limit), cfg.model_ctx);
+                const raw_u64 = usable / @as(u64, bytes_per_token);
+                const raw: usize = @intCast(@min(raw_u64, @as(u64, std.math.maxInt(usize))));
+                const alignment: usize = 32768;
+                const aligned = (raw / alignment) * alignment;
+                const chosen = @max(@min(@min(if (aligned == 0) raw else aligned, cfg.model_ctx), cfg.model_ctx), floor);
+                e.limit = chosen;
+                std.debug.print("[deepseek41] 自动上下文 {d} tokens（可用内存 {d} MiB，状态/token {d} B）\n", .{
+                    chosen, avail >> 20, bytes_per_token,
+                });
+            }
         }
         if (e.limit == 0) return error.InvalidConfig;
         e.eos = cfg.eos;
@@ -1569,7 +1594,12 @@ pub const Engine = struct {
         return e.generateRows(a, prompt, &.{}, 0, n, progress, ctx, null);
     }
 
-    pub fn generateRows(e: *Engine, a: A, prompt: []const u32, rows: []const common.InputRow, next: u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const bool) !common.GenResult {
+    /// 预填充完成、首 token 采样后通知 HTTP 服务层，打印“生成开始”日志。
+    fn reportPrefill(e: *Engine, ms: f64) void {
+        if (e.prefill_cb) |cb| cb(e.prefill_ctx, ms);
+    }
+
+    pub fn generateRows(e: *Engine, a: A, prompt: []const u32, rows: []const common.InputRow, next: u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const common.Cancel) !common.GenResult {
         _ = next;
         if (rows.len != 0) return error.UnsupportedImageInput;
         if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
@@ -1579,9 +1609,25 @@ pub const Engine = struct {
         errdefer out_list.deinit(a);
         const t0 = Io.Clock.Timestamp.now(e.io, .awake);
         var last_logits: []const f32 = &.{};
-        for (prompt, 0..) |tok, i| last_logits = try e.forwardToken(tok, i);
+        var prefill_cancelled = false;
+        for (prompt, 0..) |tok, i| {
+            if (common.cancelled(halt)) {
+                prefill_cancelled = true;
+                break;
+            }
+            last_logits = try e.forwardToken(tok, i);
+        }
         const t_pref = Io.Clock.Timestamp.now(e.io, .awake);
         const prefill_ms = @as(f64, @floatFromInt(t0.durationTo(t_pref).raw.nanoseconds)) / 1e6;
+        e.reportPrefill(prefill_ms);
+        if (prefill_cancelled) return .{
+            .tokens = try a.alloc(u32, 0),
+            .prefill_ms = prefill_ms,
+            .decode_ms = 0,
+            .ms_per_token = 0,
+            .hit_eos = false,
+            .hit_context_limit = false,
+        };
 
         var produced: usize = 0;
         var hit_eos = false;
@@ -1589,7 +1635,7 @@ pub const Engine = struct {
         var pos: usize = prompt.len;
         var next_tok = e.sampler.sample(last_logits, e.sample_scratch);
         var gen_ns: i96 = 0;
-        while (produced < count and (halt == null or !halt.?.*)) {
+        while (produced < count and !common.cancelled(halt)) {
             if (pos >= e.limit) {
                 hit_ctx = true;
                 break;

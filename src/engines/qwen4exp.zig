@@ -912,6 +912,9 @@ const ExpertHostRange = struct {
 pub const Engine = struct {
     arena: std.heap.ArenaAllocator,
     io: std.Io,
+    /// HTTP 服务层登记的预填充完成回调（`Job.onPrefill`），其它入口保持 null。
+    prefill_cb: ?*const fn (?*anyopaque, f64) void = null,
+    prefill_ctx: ?*anyopaque = null,
     /// 统一模型源（GGUF 或 safetensors 目录），引擎不区分存储格式。
     loaded: *model_source.ModelSource.Loaded = undefined,
     o: backend.MatvecContext,
@@ -956,6 +959,8 @@ pub const Engine = struct {
     /// 预解码 IQ3 主机权重区（`decodeHostIq3` 分配，随 unpin 释放）。
     decoded_iq3: ?[]u8 = null,
     prompt_cache: bool = false,
+    /// 用户显式指定了 --ctx-size；未指定时单卡自动上下文套用上限。
+    explicit_context: bool = false,
     suffix_ngram: usize = 0,
     /// 稠密 q8_0 权重是否已被原地重排为紧凑布局（下一次预填充前需恢复）。
     dense_packed: bool = false,
@@ -1134,6 +1139,7 @@ pub const Engine = struct {
         e.decoded_iq3 = null;
         e.dense_packed = false;
         e.prompt_cache = false;
+        e.explicit_context = false;
         e.suffix_ngram = 0;
         e.adapt_left = 0;
         e.tick = 0;
@@ -1191,6 +1197,7 @@ pub const Engine = struct {
         e.eos = M.stopTokenId() orelse return error.MissingConfig;
         const model_limit = try uint(M, "context_length");
         e.limit = model_limit;
+        e.explicit_context = context_size != null;
         if (context_size) |size| {
             if (size == 0 or size > model_limit) return error.ContextLengthExceeded;
             e.limit = size;
@@ -2262,6 +2269,18 @@ pub const Engine = struct {
         if (comptime !backend.cuda_built) return;
         if (e.o != .cuda) return;
         if (e.isStaged()) return; // 多卡路径按 stage 各自分配，不做整机会话预留
+        if (!e.explicit_context) {
+            // 默认按剩余显存自适应；只有显式设置 WUKONG_QWEN4_AUTO_CTX 时才
+            // 额外套用用户指定上限（0 或未设置表示不设上限）。
+            if (@import("../process_env.zig").get("WUKONG_QWEN4_AUTO_CTX")) |v| {
+                if (std.fmt.parseInt(usize, v, 10)) |cap| {
+                    if (cap != 0 and e.limit > cap) {
+                        e.limit = cap;
+                        std.debug.print("[qwen4exp] 自动上下文上限 {d} tokens（WUKONG_QWEN4_AUTO_CTX）\n", .{cap});
+                    }
+                } else |_| {}
+            }
+        }
         const verify = e.nextn != null or e.suffix_ngram != 0;
         // 卸载路径给热专家缓存与图临时区留 900 MiB：MTP 开启后线性层要保存
         // verify 快照、NextN 层要额外分配 KV，1200 MiB 会把 32K 上限压到 30K
@@ -3397,7 +3416,12 @@ pub const Engine = struct {
     pub fn generate(e: *Engine, a: A, prompt: []const u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque) !common.GenResult {
         return e.generateRows(a, prompt, &.{}, 0, n, progress, ctx, null);
     }
-    pub fn generateRows(e: *Engine, a: A, prompt: []const u32, rows: []const common.InputRow, next: u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const bool) !common.GenResult {
+    /// 预填充完成、首 token 采样后通知 HTTP 服务层，打印“生成开始”日志。
+    fn reportPrefill(e: *Engine, ms: f64) void {
+        if (e.prefill_cb) |cb| cb(e.prefill_ctx, ms);
+    }
+
+    pub fn generateRows(e: *Engine, a: A, prompt: []const u32, rows: []const common.InputRow, next: u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const common.Cancel) !common.GenResult {
         _ = next;
         if (rows.len != 0) return error.UnsupportedImageInput;
         if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
@@ -3435,11 +3459,23 @@ pub const Engine = struct {
         defer step.deinit();
         const start = std.Io.Clock.Timestamp.now(e.io, .awake);
         for (0..prompt.len) |i| {
+            if (common.cancelled(halt)) {
+                const ms = @as(f64, @floatFromInt(start.durationTo(std.Io.Clock.Timestamp.now(e.io, .awake)).raw.nanoseconds)) / 1e6;
+                return .{
+                    .tokens = try a.alloc(u32, 0),
+                    .prefill_ms = ms,
+                    .decode_ms = 0,
+                    .ms_per_token = 0,
+                    .hit_eos = false,
+                    .hit_context_limit = false,
+                };
+            }
             _ = step.reset(.retain_capacity);
             try e.forward(step.allocator(), state.layers, tokens[0 .. i + 1], state.ple_history, if (i + 1 == prompt.len) logits else null);
         }
         try e.fillCache(a, count, null);
         const mid = std.Io.Clock.Timestamp.now(e.io, .awake);
+        e.reportPrefill(@as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6);
         if (prof_on) std.debug.print("[qwen4exp-batch] get={d:.1}ms upload={d:.1}ms wave={d:.1}ms cpu={d:.1}ms merge={d:.1}ms hotfill={d:.1}ms fillcache={d:.1}ms q8pack={d:.1}ms prom(ring={d} direct={d} sync={d:.1}ms memcpy={d:.1}ms)\n", .{ @as(f64, @floatFromInt(cgw_get_ns)) / 1e6, @as(f64, @floatFromInt(cgw_upload_ns)) / 1e6, @as(f64, @floatFromInt(cgw_wave_ns)) / 1e6, @as(f64, @floatFromInt(cgw_cpu_ns)) / 1e6, @as(f64, @floatFromInt(cgw_merge_ns)) / 1e6, @as(f64, @floatFromInt(cg_hotfill_ns)) / 1e6, @as(f64, @floatFromInt(cg_fillcache_ns)) / 1e6, @as(f64, @floatFromInt(cg_q8pack_ns)) / 1e6, prom_ring_n, prom_direct_n, @as(f64, @floatFromInt(prom_sync_ns)) / 1e6, @as(f64, @floatFromInt(prom_memcpy_ns)) / 1e6 });
         if (prof_on) std.debug.print("[qwen4exp-gprefill] routes={d:.1}ms prep={d:.1}ms hot={d:.1}ms upload={d:.1}ms compute={d:.1}ms wave={d:.1}ms | layer pre={d:.1}ms mix={d:.1}ms post={d:.1}ms ffn={d:.1}ms\n", .{ @as(f64, @floatFromInt(cgp_routes_ns)) / 1e6, @as(f64, @floatFromInt(cgp_prep_ns)) / 1e6, @as(f64, @floatFromInt(cgp_hot_ns)) / 1e6, @as(f64, @floatFromInt(cgp_up_ns)) / 1e6, @as(f64, @floatFromInt(cgp_comp_ns)) / 1e6, @as(f64, @floatFromInt(cgp_wave_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lpre_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lmix_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lpost_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lffn_ns)) / 1e6 });
         if (prof_on) std.debug.print("[qwen4exp-gprefill2] lin in={d:.1}ms st={d:.1}ms delta={d:.1}ms out={d:.1}ms | attn qkv={d:.1}ms kv={d:.1}ms core={d:.1}ms (sel={d:.1} idx={d:.1}) out={d:.1}ms | ffn dense={d:.1}ms expert={d:.1}ms | input={d:.1}ms\n", .{ @as(f64, @floatFromInt(cgp_lin_in_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_st_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_delta_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_out_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_qkv_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_kv_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_core_ns)) / 1e6, @as(f64, @floatFromInt(cgp_sel_ns)) / 1e6, @as(f64, @floatFromInt(cgp_idx_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_out_ns)) / 1e6, @as(f64, @floatFromInt(cgp_ffn_dense_ns)) / 1e6, @as(f64, @floatFromInt(cgp_ffn_expert_ns)) / 1e6, @as(f64, @floatFromInt(cgp_input_ns)) / 1e6 });
@@ -3454,7 +3490,7 @@ pub const Engine = struct {
             tokens[prompt.len + produced] = id;
             produced += 1;
             if (progress) |cb| cb(ctx, id);
-            if (halt) |h| if (h.*) break;
+            if (common.cancelled(halt)) break;
             if (produced < count) {
                 _ = step.reset(.retain_capacity);
                 try e.forward(step.allocator(), state.layers, tokens[0 .. prompt.len + produced], state.ple_history, logits);
@@ -7123,7 +7159,7 @@ const CudaGraph = struct {
         }
     };
 
-    fn generate(e: *Engine, a: A, prompt: []const u32, count: usize, requested: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const bool) !common.GenResult {
+    fn generate(e: *Engine, a: A, prompt: []const u32, count: usize, requested: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const common.Cancel) !common.GenResult {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const mem = arena.allocator();
@@ -7339,11 +7375,17 @@ const CudaGraph = struct {
             s.pool_end = null;
         }
         const start = std.Io.Clock.Timestamp.now(e.io, .awake);
-        if (!use_group and batch >= 128 and prompt.len / batch >= 4) g.beginReadOnlyProjections();
+        const optim_proj = !use_group and batch >= 128 and prompt.len / batch >= 4;
+        if (optim_proj) g.beginReadOnlyProjections();
         var pos: usize = 0;
+        var prefill_cancelled = false;
         if (use_group) {
             var gpos: usize = 0;
-            while (gpos < prompt.len) {
+            while (gpos < prompt.len and !prefill_cancelled) {
+                if (common.cancelled(halt)) {
+                    prefill_cancelled = true;
+                    break;
+                }
                 const rem_chunks = (prompt.len - gpos + batch - 1) / batch;
                 const gc = @min(group_chunks_max, rem_chunks);
                 if (cache_suspended) try e.startPrefillChunk();
@@ -7358,6 +7400,10 @@ const CudaGraph = struct {
                 }
                 if (t_in != 0) { try g.sync(); cgp_input_ns += nowNs() - t_in; }
                 for (0..s.layers.len) |li| {
+                    if (common.cancelled(halt)) {
+                        prefill_cancelled = true;
+                        break;
+                    }
                     const last_layer = li + 1 == s.layers.len;
                     if (group_super > 1 and !last_layer) {
                         // 多个相邻 batch 分块合成一个超块后一次构建该层：专家路由
@@ -7433,6 +7479,7 @@ const CudaGraph = struct {
                         try g.runDirectCached(n_c, &group_ctx, Session.GroupLayerCtx.run);
                     }
                 }
+                if (prefill_cancelled) break;
                 if (s.nextn != null) {
                     // 主干该组全部层已算完：按 chunk 顺序补跑 MTP 层缓存，
                     // 用 group_res 的最终残差构造 shifted hidden（前一 token）。
@@ -7504,9 +7551,13 @@ const CudaGraph = struct {
                 }
                 gpos = @min(prompt.len, group_end);
             }
-            pos = prompt.len;
+            if (!prefill_cancelled) pos = prompt.len;
         } else {
-            while (pos < prompt.len) {
+            while (pos < prompt.len and !prefill_cancelled) {
+                if (common.cancelled(halt)) {
+                    prefill_cancelled = true;
+                    break;
+                }
                 const n = @min(batch, prompt.len - pos);
                 if (cache_suspended) try e.startPrefillChunk();
                 const in_prof = prof_on and @import("../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
@@ -7527,6 +7578,22 @@ const CudaGraph = struct {
                     if (e.cache) |ec| if (ec.calibrate) try e.fillCache(a, prompt.len, g.rawStream());
                 }
             }
+        }
+        if (prefill_cancelled) {
+            if (cache_suspended) {
+                g.sync() catch {};
+                e.resumeExpertCache(cache_bytes_limit) catch {};
+            }
+            if (optim_proj) g.endReadOnlyProjections();
+            const ms = @as(f64, @floatFromInt(start.durationTo(std.Io.Clock.Timestamp.now(e.io, .awake)).raw.nanoseconds)) / 1e6;
+            return .{
+                .tokens = try a.alloc(u32, 0),
+                .prefill_ms = ms,
+                .decode_ms = 0,
+                .ms_per_token = 0,
+                .hit_eos = false,
+                .hit_context_limit = false,
+            };
         }
         g.endReadOnlyProjections();
         // 长生成和小显存的混合模式在预填充后填入热专家，单词元基准默认跳过。
@@ -7590,6 +7657,7 @@ const CudaGraph = struct {
             break :blk @as(u32, 0);
         };
         const mid = std.Io.Clock.Timestamp.now(e.io, .awake);
+        e.reportPrefill(@as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6);
         if (prof_on) std.debug.print("[qwen4exp-batch] get={d:.1}ms upload={d:.1}ms wave={d:.1}ms cpu={d:.1}ms merge={d:.1}ms hotfill={d:.1}ms fillcache={d:.1}ms q8pack={d:.1}ms prom(ring={d} direct={d} sync={d:.1}ms memcpy={d:.1}ms)\n", .{ @as(f64, @floatFromInt(cgw_get_ns)) / 1e6, @as(f64, @floatFromInt(cgw_upload_ns)) / 1e6, @as(f64, @floatFromInt(cgw_wave_ns)) / 1e6, @as(f64, @floatFromInt(cgw_cpu_ns)) / 1e6, @as(f64, @floatFromInt(cgw_merge_ns)) / 1e6, @as(f64, @floatFromInt(cg_hotfill_ns)) / 1e6, @as(f64, @floatFromInt(cg_fillcache_ns)) / 1e6, @as(f64, @floatFromInt(cg_q8pack_ns)) / 1e6, prom_ring_n, prom_direct_n, @as(f64, @floatFromInt(prom_sync_ns)) / 1e6, @as(f64, @floatFromInt(prom_memcpy_ns)) / 1e6 });
         if (prof_on) std.debug.print("[qwen4exp-gprefill] routes={d:.1}ms prep={d:.1}ms hot={d:.1}ms upload={d:.1}ms compute={d:.1}ms wave={d:.1}ms | layer pre={d:.1}ms mix={d:.1}ms post={d:.1}ms ffn={d:.1}ms\n", .{ @as(f64, @floatFromInt(cgp_routes_ns)) / 1e6, @as(f64, @floatFromInt(cgp_prep_ns)) / 1e6, @as(f64, @floatFromInt(cgp_hot_ns)) / 1e6, @as(f64, @floatFromInt(cgp_up_ns)) / 1e6, @as(f64, @floatFromInt(cgp_comp_ns)) / 1e6, @as(f64, @floatFromInt(cgp_wave_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lpre_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lmix_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lpost_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lffn_ns)) / 1e6 });
         if (prof_on) std.debug.print("[qwen4exp-gprefill2] lin in={d:.1}ms st={d:.1}ms delta={d:.1}ms out={d:.1}ms | attn qkv={d:.1}ms kv={d:.1}ms core={d:.1}ms (sel={d:.1} idx={d:.1}) out={d:.1}ms | ffn dense={d:.1}ms expert={d:.1}ms | input={d:.1}ms\n", .{ @as(f64, @floatFromInt(cgp_lin_in_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_st_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_delta_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_out_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_qkv_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_kv_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_core_ns)) / 1e6, @as(f64, @floatFromInt(cgp_sel_ns)) / 1e6, @as(f64, @floatFromInt(cgp_idx_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_out_ns)) / 1e6, @as(f64, @floatFromInt(cgp_ffn_dense_ns)) / 1e6, @as(f64, @floatFromInt(cgp_ffn_expert_ns)) / 1e6, @as(f64, @floatFromInt(cgp_input_ns)) / 1e6 });
@@ -7635,7 +7703,7 @@ const CudaGraph = struct {
             tokens[pos] = next;
             produced += 1;
             if (progress) |cb| cb(ctx, next);
-            if (produced == count or (halt != null and halt.?.*)) break;
+            if (produced == count or common.cancelled(halt)) break;
             if (s.nextn == null) {
                 if (suffix_cooldown != 0) {
                     suffix_cooldown -= 1;
@@ -7663,7 +7731,7 @@ const CudaGraph = struct {
                             produced += 1;
                             accepted += 1;
                             if (progress) |cb| cb(ctx, id);
-                            if (produced == count or (halt != null and halt.?.*)) break :generate_tokens;
+                            if (produced == count or common.cancelled(halt)) break :generate_tokens;
                         }
                         if (draft.len == suffix_limit) suffix_limit = @min(suffix_verify_rows - 1, suffix_limit + 1);
                         next = verified[draft.len];
@@ -7807,7 +7875,7 @@ const CudaGraph = struct {
                 }
                 produced += 1;
                 if (progress) |cb| cb(ctx, tok);
-                if (produced == count or (halt != null and halt.?.*)) break :generate_tokens;
+                if (produced == count or common.cancelled(halt)) break :generate_tokens;
             }
             try g.persist(s.shifted_hidden[0..wide], s.hidden[accepted_n * wide ..][0..wide]);
             const ta0 = if (prof_on) nowNs() else 0;
@@ -8195,7 +8263,7 @@ const CudaGraph = struct {
         }
     };
 
-    fn generateStaged(e: *Engine, a: A, prompt: []const u32, count: usize, requested: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const bool) !common.GenResult {
+    fn generateStaged(e: *Engine, a: A, prompt: []const u32, count: usize, requested: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const common.Cancel) !common.GenResult {
         const io = e.io;
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
@@ -8273,7 +8341,12 @@ const CudaGraph = struct {
         // ---- 预填充 ----
         var pos: usize = 0;
         var chunk_index: usize = 0;
+        var prefill_cancelled = false;
         while (pos < prompt.len) {
+            if (common.cancelled(halt)) {
+                prefill_cancelled = true;
+                break;
+            }
             const n = @min(batch, prompt.len - pos);
             const is_last = pos + n == prompt.len;
             if (piped) {
@@ -8284,6 +8357,16 @@ const CudaGraph = struct {
             pos += n;
             chunk_index += 1;
         }
+        const mid = std.Io.Clock.Timestamp.now(io, .awake);
+        e.reportPrefill(@as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6);
+        if (prefill_cancelled) return .{
+            .tokens = try a.alloc(u32, 0),
+            .prefill_ms = @as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6,
+            .decode_ms = 0,
+            .ms_per_token = 0,
+            .hit_eos = false,
+            .hit_context_limit = false,
+        };
         if (e.staged_logits_out) |outb| {
             if (has_host) {
                 @memcpy(outb, runner.host_logits[0..outb.len]);
@@ -8293,7 +8376,6 @@ const CudaGraph = struct {
                 try graphs[k].get(std.mem.sliceAsBytes(outb), sessions[k].staged_logits);
             }
         }
-        const mid = std.Io.Clock.Timestamp.now(io, .awake);
         var next: u32 = if (count > 0) try runner.sampleToken() else 0;
         // ---- 解码 ----
         const tokens_out = try mem.alloc(u32, count);
@@ -8306,7 +8388,7 @@ const CudaGraph = struct {
             tokens_out[produced] = next;
             produced += 1;
             if (progress) |cb| cb(ctx, next);
-            if (produced == count or (halt != null and halt.?.*)) break;
+            if (produced == count or common.cancelled(halt)) break;
             if (pos >= e.limit) break;
             if (pos + 2 > e.limit) {
                 // 上下文只剩一个位置时无法 verify 两行，退回普通单步解码。
@@ -8343,7 +8425,7 @@ const CudaGraph = struct {
                 tokens_out[produced] = next;
                 produced += 1;
                 if (progress) |cb| cb(ctx, next);
-                if (produced == count or (halt != null and halt.?.*)) break;
+                if (produced == count or common.cancelled(halt)) break;
                 next = try runner.bonusToken(vr);
                 try runner.acceptedDraft(pos);
                 pos += 1;

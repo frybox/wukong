@@ -87,7 +87,7 @@ pub const Engine = union(Architecture) {
         if (opts.draft_max != null and opts.draft_path == null) return error.DraftPathRequired;
         if (opts.draft_path != null and arch != .inkling2_loop and arch != .muse_glimmer) return error.UnsupportedDraftArchitecture;
         switch (arch) {
-            .qwen3 => self.* = .{ .qwen3 = try qwen3.Engine.load(arena, path, io, opts.threads, opts.backend_kind, .f16, qwen3.Engine.max_seq) },
+            .qwen3 => self.* = .{ .qwen3 = try qwen3.Engine.load(arena, path, io, opts.threads, opts.backend_kind, .f16, opts.context_size orelse 0) },
             .qwen35 => {
                 self.* = .{ .qwen35 = undefined };
                 try self.qwen35.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.mtp, opts.context_size);
@@ -100,7 +100,7 @@ pub const Engine = union(Architecture) {
             .inkling2_loop => {
                 if (opts.mtp) return error.UnsupportedOption;
                 self.* = .{ .inkling2_loop = undefined };
-                try self.inkling2_loop.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.context_size);
+                try self.inkling2_loop.load(arena, path, io, opts.threads, opts.backend_kind, opts.kv_type, opts.context_size, opts.vram_reserve);
                 errdefer self.inkling2_loop.deinit();
                 if (opts.draft_path) |draft| try self.inkling2_loop.loadDraft(draft, opts.threads);
                 if (opts.draft_max) |limit| self.inkling2_loop.draft_max = limit;
@@ -219,7 +219,7 @@ pub const Engine = union(Architecture) {
     }
 
     /// 交互式 TUI 用：支持通过 `halt` 提前结束生成（Ctrl+C/滚动取消）。
-    pub fn generateWithHalt(self: *Engine, a: std.mem.Allocator, prompt: []const u32, n: usize, on_token: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const bool) !common.GenResult {
+    pub fn generateWithHalt(self: *Engine, a: std.mem.Allocator, prompt: []const u32, n: usize, on_token: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const common.Cancel) !common.GenResult {
         return switch (self.*) {
             .qwen3 => |*e| common.generateUntil(e.driver(), a, e.io, prompt, n, on_token, ctx, halt),
             .qwen35 => |*e| e.generateRows(a, prompt, &.{}, 0, n, on_token, ctx, halt),
@@ -230,7 +230,7 @@ pub const Engine = union(Architecture) {
     /// 当前引擎实际可用的上下文 token 上限。
     pub fn maxContext(self: *Engine) usize {
         return switch (self.*) {
-            .qwen3 => qwen3.Engine.max_seq,
+            .qwen3 => |*e| e.max_ctx,
             .qwen35 => |*e| e.limit,
             inline .qwen4exp, .inkling2_loop, .deepseek41, .muse_glimmer => |*e| e.limit,
         };

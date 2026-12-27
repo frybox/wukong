@@ -161,7 +161,13 @@ pub const WireCall = struct { id: Bytes, type: Bytes = "function", function: str
 pub fn wire(a: Allocator, c: wk.chat_output.Call) !WireCall {
     return .{ .id = c.id, .function = .{ .name = c.function.name, .arguments = try std.json.Stringify.valueAlloc(a, c.function.arguments, .{}) } };
 }
-pub const Usage = struct { prompt_tokens: usize, completion_tokens: usize, total_tokens: usize };
+pub const PromptTokensDetails = struct { cached_tokens: usize };
+pub const Usage = struct {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    total_tokens: usize,
+    prompt_tokens_details: PromptTokensDetails = .{ .cached_tokens = 0 },
+};
 test "任意模型名都路由到当前服务模型" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -208,6 +214,7 @@ pub const Response = struct {
         try w.writeAll("data: ");
         try std.json.Stringify.value(.{ .id = self.id, .object = "chat.completion.chunk", .created = self.created, .model = self.model, .choices = .{.{ .index = 0, .delta = delta, .finish_reason = reason }} }, .{}, w);
         try w.writeAll("\n\n");
+        try body.writer.flush();
         try body.flush();
     }
     pub fn finish(self: Response, a: Allocator, req: *std.http.Server.Request, stream: ?*std.http.BodyWriter, sent: usize, reasoning_sent: usize, msg: wk.chat_output.Message, reason: Bytes, usage: Usage, include_usage: bool) !void {
@@ -228,6 +235,6 @@ pub const Response = struct {
         for (msg.tool_calls, calls) |c, *out| out.* = try wire(a, c);
         const message = .{ .role = "assistant", .content = if (msg.content.len == 0 and calls.len > 0) @as(?Bytes, null) else msg.content, .reasoning_content = msg.reasoning_content, .tool_calls = if (calls.len > 0) @as(?[]const WireCall, calls) else null };
         const result = .{ .id = self.id, .object = "chat.completion", .created = self.created, .model = self.model, .choices = .{.{ .index = 0, .message = message, .finish_reason = reason }}, .usage = usage };
-        try req.respond(try std.json.Stringify.valueAlloc(a, result, .{}), .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+        try req.respond(try std.json.Stringify.valueAlloc(a, result, .{}), .{ .keep_alive = true, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
     }
 };

@@ -146,6 +146,7 @@ pub const Session = struct {
         try body.writer.print("event: {s}\ndata: ", .{kind});
         try std.json.Stringify.value(v, .{}, &body.writer);
         try body.writer.writeAll("\n\n");
+        try body.writer.flush();
         try body.flush();
     }
     fn message(s: *Session, reason: Value, sequence: Value, count: usize) !Value {

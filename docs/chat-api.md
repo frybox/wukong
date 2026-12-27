@@ -75,7 +75,7 @@ zig-out/bin/wukong serve "$model" --model ink --port 8080
 zig-out/bin/wukong run "$model" '2+2 等于几？' --backend cpu --no-spec --threads 12 -n 128
 ```
 
-引擎按 GGUF 声明复用循环层权重，每次层访问独立维护 KV 和短卷积历史。当前上下文上限为 4096 token，包含输入和输出。CUDA 后端在设备上执行矩阵投影、目标模型相对注意力，以及选中专家的上投影、SiTU、下投影和加权求和。KV 常驻显存，主机保留环形槽的备份以支持回滚。路由、短卷积和采样在 CPU 上执行。`chat` 的模板上下文和 Chat Completions 请求可以传 `reasoning_effort`，省略时采用模型模板默认值。当前多模态支持范围仍限于 Qwen3.5。
+引擎按 GGUF 声明复用循环层权重，每次层访问独立维护 KV 和短卷积历史。默认上下文上限为 16384 token（`--ctx-size` 可调），包含输入和输出。CUDA 后端在设备上执行矩阵投影、目标模型相对注意力，以及选中专家的上投影、SiTU、下投影和加权求和。KV 常驻显存，主机保留环形槽的备份以支持回滚。路由、短卷积和采样在 CPU 上执行。`chat` 的模板上下文和 Chat Completions 请求可以传 `reasoning_effort`，省略时采用模型模板默认值。当前多模态支持范围仍限于 Qwen3.5。
 
 `run`、`chat`、`serve` 在 CUDA 构建中默认使用 CUDA，CPU 构建使用 CPU。Inkling 默认从目标模型目录加载 `dspark-Inkling-2-Mini-Q8_0.gguf`，也可用 `--dspark FILE` 指定路径。带 nextn 头的 `qwen35` 架构以及 CUDA 上的 `qwen4exp` 默认启用 MTP。跨请求前缀复用默认开启，并通过固定的 N 个缓存 slot 与 `previous_response_id`、Responses 协议会话缓存相互独立。`--backend cpu` 或 `WUKONG_BACKEND=cpu` 可单独切换到 CPU，`--no-spec` 或 `WUKONG_SPEC=0` 可单独关闭推测解码。`--draft-max N` 可限制每轮草稿数，CUDA 默认 1，CPU 默认 2，上限取决于草稿模型的块宽。草稿模型读取目标模型的四路隐藏状态，使用自身的三层注意力和 Markov 头提出候选。目标模型批量验证，从左往右按用户的采样配置取 token，遇到首个分歧就采用目标 token 并截断状态。流式接口只发布已确认的 token。`run` 结束时的 `Spec` 行给出轮数、提出数和接受数。
 
@@ -98,7 +98,9 @@ zig-out/bin/wukong serve /mnt/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
   --model qwen --host 127.0.0.1 --port 8080 --backend cpu --threads 4
 ```
 
-服务支持 `POST /v1/chat/completions`，模型、tokenizer 和模板常驻内存，请求串行执行。默认监听 `127.0.0.1:8080`，模型名默认是 GGUF 文件名。`GET /v1/models` 返回 OpenAI 格式的模型列表，仅包含启动时指定的当前模型，并附带当前有效上下文窗口（输入加输出，随显存自适应或 `--ctx-size` 确定）：`context_window`、`contextWindow`、`context_length` 和 `max_model_len` 四个字段值相同，便于不同 OpenAI 兼容客户端读取。三个协议入口均支持 Qwen3.5 和 Inkling 2 Mini 文本推理，且不校验请求中的 `model` 名称：服务只运行一个模型，任意模型名字符串都会路由到当前模型。配置 OpenAI 客户端时使用 `base_url="http://127.0.0.1:8080/v1"`，模型名可填任意字符串。服务当前无需认证。
+服务支持 `POST /v1/chat/completions`，模型、tokenizer 和模板常驻内存。HTTP 连接由独立线程并发接收，生成任务进入队列后由单个推理 worker 串行执行；`/health`、`/metrics` 和 `/v1/models` 不经过推理队列，生成期间仍可立即响应。`/health` 返回 `status`、当前模型、队列深度、活跃连接、推理是否占用、请求计数、生成 token 数和前缀命中 token 数；`/metrics` 以 Prometheus 文本格式暴露同组指标。默认监听 `127.0.0.1:8080`，模型名默认是 GGUF 文件名。`GET /v1/models` 返回 OpenAI 格式的模型列表，仅包含启动时指定的当前模型，并附带当前有效上下文窗口（输入加输出，随显存自适应或 `--ctx-size` 确定）：`context_window`、`contextWindow`、`context_length` 和 `max_model_len` 四个字段值相同，便于不同 OpenAI 兼容客户端读取。三个协议入口均支持 Qwen3.5 和 Inkling 2 Mini 文本推理，且不校验请求中的 `model` 名称：服务只运行一个模型，任意模型名字符串都会路由到当前模型。配置 OpenAI 客户端时使用 `base_url="http://127.0.0.1:8080/v1"`，模型名可填任意字符串。服务当前无需认证。
+
+流式响应在等待排队、预填充或工具参数闭合的静默期每 10 秒发送一次 SSE 注释心跳（`:`），避免代理或客户端空闲超时；`WUKONG_SSE_PING_INTERVAL` 可调整秒数（`0` 关闭）。客户端断开或写回失败会取消当前任务；各引擎在解码阶段逐 token 检查取消，Muse-Glimmer、Qwen3.5、Qwen4exp、DeepSeek41、Inkling2 的预填充也在 chunk 或 token 边界检查取消。单连接读写超时默认 60 秒（`WUKONG_CONNECTION_TIMEOUT`，`0` 关闭），同时连接上限默认 128（`WUKONG_MAX_CONNECTIONS`）。HTTP/1.1 支持连接复用，客户端发送 `Connection: close` 时在响应后关闭。Chat Completions 与 Responses 的 usage 通过 `prompt_tokens_details.cached_tokens` / `input_tokens_details.cached_tokens` 返回前缀命中 token 数。Muse-Glimmer 纯文本请求默认复用跨请求 KV 前缀，`WUKONG_NO_PREFIX_CACHE=1` 可关闭；DFlash 草稿路径会保存已提交前缀，后续请求命中前缀时切换到普通缓存解码路径。Qwen3.5/Qwen3.8 在 CUDA 上超过 8192 上下文时自动切换到长上下文 flash 注意力路径，支持 `head_dim=128/256` 和 f16/q8_0/q4_0 KV（Turing 构建与 f32 KV 仍需保持 8192 以内）。所有引擎在未指定 `--ctx-size` 时都按可用资源自动估算上下文：Muse-Glimmer、Qwen3.5/Qwen3.8、Qwen4exp、Inkling2 和 Qwen3 在 CUDA 上根据剩余显存扣除权重、scratch 与池化状态预留后计算；DeepSeek41 的上下文状态与 CPU 后端则按可用主机内存计算。
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -165,7 +167,7 @@ python3 tests/check_multimodal.py --model qwen
 | Responses | `{"type":"input_image","image_url":"data:image/png;base64,..."}` |
 | Messages | `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}` |
 
-支持内联 PNG、JPEG 和多图。OpenAI 的 `detail` 可省略或设为 `auto`。请求体上限为 8 MiB，单图最多 1600 万像素，视觉处理器最多分配 1024 个视觉 token。模板边界、文本和展开的图像行共同占用 4096 行上下文，三个接口都按实际行数返回输入用量。Responses 保存原始图片块，可用 `previous_response_id` 续轮。
+支持内联 PNG、JPEG 和多图。OpenAI 的 `detail` 可省略或设为 `auto`。请求体上限为 8 MiB，单图最多 1600 万像素，视觉处理器最多分配 1024 个视觉 token。模板边界、文本和展开的图像行共同占用模型上下文窗口（默认 16384 行或 `--ctx-size`），三个接口都按实际行数返回输入用量。Responses 保存原始图片块，可用 `previous_response_id` 续轮。
 
 `--mmproj` 选用与语言模型配套的投影器。服务检查投影器类型和嵌入宽度。视觉编码在 CPU 执行，wukong 的语言后端按模板顺序预填充文本与视觉行；图像使用时间、高度、宽度三个交错的位置坐标。未配置投影器的服务对图片返回 HTTP 400。语音和视频输入暂未接入。
 
@@ -214,7 +216,7 @@ export WUKONG_QWEN4_STAGE_SLOTS=64
 
 ### Qwen4exp CUDA 显存预算
 
-Qwen4exp 按模型加载时的 CUDA 空闲显存和推理预留量选择专家放置。显存足够时整组路由专家驻留显卡。需要卸载时，冷专家留在主机，显卡上的热专家槽按稠密权重、上传暂存、**最大上下文会话预留**和推理预留之后的余量计算。加载阶段会按上下文上限（模型元数据或 `--ctx-size`）计算 KV/QSA/状态/临时区的最大会话显存并实际预留；若显存不足以容纳该上下文，会自动下调实际上下文上限并在启动日志打印。生成前释放预留供本轮图和会话使用，结束后立即重新占回，因此生成阶段不再临时申请上下文缓存，也不会因热专家槽占满或其它进程抢占而中途 OOM。预填充和生成时按权重的实际位置分流。
+Qwen4exp 按模型加载时的 CUDA 空闲显存和推理预留量选择专家放置。显存足够时整组路由专家驻留显卡。需要卸载时，冷专家留在主机，显卡上的热专家槽按稠密权重、上传暂存、**最大上下文会话预留**和推理预留之后的余量计算。加载阶段会按上下文上限（模型元数据或 `--ctx-size`）计算 KV/QSA/状态/临时区的最大会话显存并实际预留；若显存不足以容纳该上下文，会自动下调实际上下文上限并在启动日志打印。单卡未显式指定 `--ctx-size` 时，默认按剩余显存自动计算上下文上限；可用 `WUKONG_QWEN4_AUTO_CTX` 显式设置额外上限（未设置或 `0` 表示不设上限）。生成前释放预留供本轮图和会话使用，结束后立即重新占回，因此生成阶段不再临时申请上下文缓存，也不会因热专家槽占满或其它进程抢占而中途 OOM。预填充和生成时按权重的实际位置分流。
 
 `run`、`chat`、`serve` 可用 `--max-vram` 进一步限制 Qwen4exp 的 CUDA 显存。模型权重、专家缓存、KV 和 CUDA 图暂存共享预算，CUDA 运行时另有预留。预算过小导致必需分配放不下时返回 `VramLimitExceeded`。
 

@@ -60,7 +60,11 @@ const Loader = struct {
     fn vector(l: Loader, key: Bytes, suffix: Bytes, n: usize) ![]const f32 {
         const tv = (try l.tensorOf(key, suffix)) orelse return error.MissingVector;
         if (tv.nElems() != n) return error.InvalidVectorShape;
-        return l.loaded.tensorToF32(l.a, tv);
+        const host = try l.loaded.tensorToF32(l.a, tv);
+        if (host.len == 0) return host;
+        // CUDA 图/算子直接接收设备指针；CPU 后端 upload 返回 null，保留主机视图。
+        const dev = (try l.o.upload(std.mem.sliceAsBytes(host))) orelse return host;
+        return @as([*]const f32, @ptrCast(@alignCast(dev)))[0..host.len];
     }
     fn optional(l: Loader, key: Bytes, suffix: Bytes, n: usize) !?[]const f32 {
         if (try l.tensorOf(key, suffix) == null) return null;
@@ -189,6 +193,9 @@ pub const Engine = struct {
     pub const max_seq = shared.default_context_limit;
     arena: std.heap.ArenaAllocator,
     io: std.Io,
+    /// HTTP 服务层登记的预填充完成回调（`Job.onPrefill`），其它入口保持 null。
+    prefill_cb: ?*const fn (?*anyopaque, f64) void = null,
+    prefill_ctx: ?*anyopaque = null,
     /// 统一模型源（GGUF 或 safetensors 目录），引擎不区分存储格式。
     loaded: *Model,
     o: backend.MatvecContext,
@@ -225,7 +232,7 @@ pub const Engine = struct {
     onorm: []const f32,
     query: []const f32,
     layers: []Layer,
-    pub fn load(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kv_type: backend.KvType, context_size: ?u32) !void {
+    pub fn load(e: *Engine, parent: A, path: Bytes, io: std.Io, threads: usize, kind: backend.Kind, kv_type: backend.KvType, context_size: ?u32, reserve_bytes: usize) !void {
         e.arena = .init(parent);
         errdefer e.arena.deinit();
         const a = e.arena.allocator();
@@ -255,7 +262,7 @@ pub const Engine = struct {
         e.vocab = try integer(M, "vocab_size_unpadded");
         e.eos = M.stopTokenId() orelse return error.MissingConfig;
         const model_limit = try integer(M, "context_length");
-        e.limit = context_size orelse @min(max_seq, model_limit);
+        e.limit = context_size orelse @min(shared.default_model_context_limit, model_limit);
         if (e.limit > model_limit) return error.ContextLengthExceeded;
         e.eps = try real(M, "attention.layer_norm_rms_epsilon", null);
         e.qclip = try real(M, "attention.qk_clip", null);
@@ -340,6 +347,40 @@ pub const Engine = struct {
                     .forget = try l.matrix("loop_" ++ name ++ "_ctrl_forget", rank, d, 1),
                 };
                 w.loop = loop;
+            }
+        }
+        if (context_size == null and kind == .cuda) {
+            if (backend.cudaDeviceInfo(0)) |info| {
+                const visits = e.layers.len + (e.passes - 1) * (e.end - e.start);
+                var fixed: usize = 0;
+                var per_token: usize = 0;
+                var vi: usize = 0;
+                while (vi < visits) : (vi += 1) {
+                    const v = visit(vi, e.start, e.end, e.passes);
+                    const layer = e.layers[v.layer];
+                    const kd = layer.kv * e.hd;
+                    fixed += 2 * (e.taps - 1) * (kd + e.d) * @sizeOf(f32);
+                    const rb = backend.kvRowBytes(kd, kv_type);
+                    if (layer.swa) {
+                        // 滑窗槽位受 window 限制，另加最大预填充批宽。
+                        fixed += 2 * rb * (e.window + 704 + e.draft_max);
+                    } else {
+                        per_token += 2 * rb;
+                    }
+                }
+                const reserve = @max(@as(usize, 2) << 30, info.total / 10) + reserve_bytes + fixed;
+                const floor = @min(@as(usize, shared.default_context_limit), model_limit);
+                var chosen: usize = floor;
+                if (info.free > reserve and per_token != 0) {
+                    const raw = (info.free - reserve) / per_token;
+                    const alignment: usize = 32768;
+                    const aligned = (raw / alignment) * alignment;
+                    chosen = @max(@min(@min(if (aligned == 0) raw else aligned, model_limit), model_limit), floor);
+                }
+                e.limit = chosen;
+                std.debug.print("[inkling2] 自动上下文 {d} tokens（可用显存 {d} MiB，KV/token {d} B，历史 {d} MiB）\n", .{
+                    chosen, info.free >> 20, per_token, fixed >> 20,
+                });
             }
         }
     }
@@ -513,7 +554,12 @@ pub const Engine = struct {
     pub fn generate(e: *Engine, a: A, prompt: []const u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque) !shared.GenResult {
         return e.generateRows(a, prompt, &.{}, 0, n, progress, ctx, null);
     }
-    pub fn generateRows(e: *Engine, a: A, prompt: []const u32, rows: []const shared.InputRow, next: u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const bool) !shared.GenResult {
+    /// 预填充完成、首 token 采样后通知 HTTP 服务层，打印“生成开始”日志。
+    fn reportPrefill(e: *Engine, ms: f64) void {
+        if (e.prefill_cb) |cb| cb(e.prefill_ctx, ms);
+    }
+
+    pub fn generateRows(e: *Engine, a: A, prompt: []const u32, rows: []const shared.InputRow, next: u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const shared.Cancel) !shared.GenResult {
         _ = next;
         if (rows.len != 0) return error.UnsupportedImageInput;
         if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
@@ -532,7 +578,12 @@ pub const Engine = struct {
         var round_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer round_arena.deinit();
         var prefill_pos: usize = 0;
+        var prefill_cancelled = false;
         while (prefill_pos < prompt.len) {
+            if (shared.cancelled(halt)) {
+                prefill_cancelled = true;
+                break;
+            }
             _ = round_arena.reset(.retain_capacity);
             const tmp = round_arena.allocator();
             const nrows: usize = @min(backend.relative_attention.batch_rows, prompt.len - prefill_pos);
@@ -545,6 +596,15 @@ pub const Engine = struct {
             prefill_pos += nrows;
         }
         const middle = std.Io.Clock.Timestamp.now(e.io, .awake);
+        e.reportPrefill(@as(f64, @floatFromInt(start.durationTo(middle).raw.nanoseconds)) / 1e6);
+        if (prefill_cancelled) return .{
+            .tokens = try a.alloc(u32, 0),
+            .prefill_ms = @as(f64, @floatFromInt(start.durationTo(middle).raw.nanoseconds)) / 1e6,
+            .decode_ms = 0,
+            .ms_per_token = 0,
+            .hit_eos = false,
+            .hit_context_limit = false,
+        };
         var generated: std.ArrayList(u32) = .empty;
         errdefer generated.deinit(a);
         var eos = false;
@@ -559,7 +619,7 @@ pub const Engine = struct {
             }
             try generated.append(a, next_token);
             if (progress) |cb| cb(ctx, next_token);
-            if ((halt != null and halt.?.*) or generated.items.len == count) break;
+            if (shared.cancelled(halt) or generated.items.len == count) break;
             _ = round_arena.reset(.retain_capacity);
             const pos = prompt.len + generated.items.len - 1;
             if (draft) |ss| {
@@ -589,7 +649,7 @@ pub const Engine = struct {
                     }
                     try generated.append(a, next_token);
                     if (progress) |cb| cb(ctx, next_token);
-                    if ((halt != null and halt.?.*) or generated.items.len == count) break :decode;
+                    if (shared.cancelled(halt) or generated.items.len == count) break :decode;
                 }
                 unreachable;
             }
@@ -807,7 +867,7 @@ const GraphSession = struct {
         try g.copy(s.reply[1..2], g.field("token_out"));
     }
 
-    fn generate(e: *Engine, a: A, prompt: []const u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const bool) !shared.GenResult {
+    fn generate(e: *Engine, a: A, prompt: []const u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const shared.Cancel) !shared.GenResult {
         for (prompt) |token| if (token >= e.vocab) return error.UnknownToken;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
@@ -864,6 +924,17 @@ const GraphSession = struct {
         var rest = prompt.len;
         s.batch = batch;
         while (rest > 0) {
+            if (shared.cancelled(halt)) {
+                const end = std.Io.Clock.Timestamp.now(e.io, .awake);
+                return .{
+                    .tokens = try a.alloc(u32, 0),
+                    .prefill_ms = @as(f64, @floatFromInt(begin.durationTo(end).raw.nanoseconds)) / 1e6,
+                    .decode_ms = 0,
+                    .ms_per_token = 0,
+                    .hit_eos = false,
+                    .hit_context_limit = false,
+                };
+            }
             s.batch = @min(s.batch, rest);
             s.phase = if (s.batch == rest) .last else .prefill;
             g.run(if (s.phase == .last) &last else &pre, &s, GraphSession.target) catch |err| switch (err) {
@@ -884,6 +955,7 @@ const GraphSession = struct {
         var token: u32 = 0;
         try g.get(std.mem.asBytes(&token), g.field("token_out"));
         const middle = std.Io.Clock.Timestamp.now(e.io, .awake);
+        e.reportPrefill(@as(f64, @floatFromInt(begin.durationTo(middle).raw.nanoseconds)) / 1e6);
         var output: std.ArrayList(u32) = .empty;
         errdefer output.deinit(a);
         var rounds: usize = 0;
@@ -898,7 +970,7 @@ const GraphSession = struct {
             }
             try output.append(a, token);
             if (progress) |cb| cb(ctx, token);
-            if (output.items.len == count or (halt != null and halt.?.*)) break;
+            if (output.items.len == count or shared.cancelled(halt)) break;
             // 温度采样给整链接受后的目标 token 留一位，避免达到预算后再推进随机状态。
             const remaining = count - output.items.len;
             const candidates = if (e.sampler.temperature > 0) remaining - 1 else remaining;
@@ -923,7 +995,7 @@ const GraphSession = struct {
                         }
                         try output.append(a, id);
                         if (progress) |cb| cb(ctx, id);
-                        if (output.items.len == count or (halt != null and halt.?.*)) break :outer;
+                        if (output.items.len == count or shared.cancelled(halt)) break :outer;
                     }
                 }
             } else {

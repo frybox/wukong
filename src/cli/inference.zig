@@ -100,7 +100,10 @@ pub fn configure(map: *const std.process.Environ.Map) void {
     wk.process_env.map = map;
     if (map.get("WUKONG_SIMD_TIER")) |t| wk.engines.qwen35.Engine.setSimdTier(t);
     if (map.get("WUKONG_NO_BATCH") != null) wk.engines.qwen35.no_batch = true;
-    if (map.get("WUKONG_NO_PREFIX_CACHE") != null) wk.engines.qwen35.prefix_cache_enabled = false;
+    if (map.get("WUKONG_NO_PREFIX_CACHE") != null) {
+        wk.engines.qwen35.prefix_cache_enabled = false;
+        wk.engines.muse_glimmer.prefix_cache_enabled = false;
+    }
     if (map.get("WUKONG_PREFIX_STAT") != null) wk.engines.qwen35.prefix_stat = true;
     if (map.get("WUKONG_PREFIX_SLOTS")) |raw| {
         // 先按有符号解析，避免负数转 usize 回绕成巨大值；
@@ -171,6 +174,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
                 return err;
             };
         }
+        if (load.draft_path) |draft| load.vram_reserve = draftVramReserve(io, draft);
     }
     if (arch == .muse_glimmer) {
         const need_draft = opts.speculate and load.draft_path == null;

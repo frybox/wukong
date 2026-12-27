@@ -73,7 +73,31 @@ pub const Driver = struct {
 };
 
 pub const InputRow = struct { axes: [3]u32, embedding: []const f32 = &.{} };
+/// Muse-Glimmer 自适应上下文的下限（显存极小时回退到该值）。
 pub const default_context_limit: u32 = 4096;
+/// 其余按上下文分配 KV 的引擎的默认上下文窗口，覆盖带工具定义的对话客户端基础提示。
+pub const default_model_context_limit: u32 = 16384;
+
+/// 跨线程取消标志。引擎只在预填充块边界和逐 token 循环中读取，不经过锁。
+pub const Cancel = struct {
+    flag: std.atomic.Value(bool) = .init(false),
+
+    pub fn request(self: *Cancel) void {
+        self.flag.store(true, .release);
+    }
+
+    pub fn clear(self: *Cancel) void {
+        self.flag.store(false, .release);
+    }
+
+    pub fn isRequested(self: *const Cancel) bool {
+        return self.flag.load(.acquire);
+    }
+};
+
+pub fn cancelled(cancel: ?*const Cancel) bool {
+    return if (cancel) |c| c.isRequested() else false;
+}
 
 pub const GenResult = struct {
     tokens: []u32,
@@ -125,7 +149,7 @@ pub fn generateUntil(
     n_predict: usize,
     progress: ?*const fn (ctx: ?*anyopaque, tok: u32) void,
     progress_ctx: ?*anyopaque,
-    halt: ?*const bool,
+    halt: ?*const Cancel,
 ) !GenResult {
     const ctx_max = drv.maxSeq();
     if (prompt.len >= ctx_max) {
@@ -165,7 +189,7 @@ pub fn generateUntil(
     var hit_context_limit = false;
 
     var next: u32 = pre_sampled orelse drv.sample();
-    while (generated < n_predict and (halt == null or !halt.?.*)) {
+    while (generated < n_predict and !cancelled(halt)) {
         if (pos >= ctx_max) {
             hit_context_limit = true;
             break;

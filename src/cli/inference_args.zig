@@ -41,7 +41,7 @@ pub fn run(
                 "  -p  top-p / nucleus cutoff in (0,1); <=0 or >=1 = off (default)\n" ++
                 "  -s  PRNG seed for sampling (default 12345)\n" ++
                 "  --threads N  intra-op worker count (0 = default)\n" ++
-                "  --ctx-size N  context size (KV capacity; default: VRAM-adaptive for Muse-Glimmer, 4096 otherwise)\n" ++
+                "  --ctx-size N  context size (KV capacity; default: VRAM-adaptive for Muse-Glimmer, 16384 otherwise)\n" ++
                 "  --tokens-file FILE  comma or whitespace separated token IDs (run only)\n" ++
                 "  --dspark FILE  DSpark / DFlash2 draft GGUF（Muse-Glimmer 贪心推测解码；同目录 dflash*.gguf 自动发现）\n" ++
                 "  --draft-max N  maximum DSpark proposals per round (Muse auto: 4 DFlash, up to 63 with CUDA context matches)\n" ++

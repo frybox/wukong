@@ -24,12 +24,20 @@ fn textContent(a: Allocator, v: Value, role: Bytes) !Bytes {
     return text.items;
 }
 
-// 服务串行处理请求。仅持有紧凑序列化数据，独立于单次请求的 arena。
+// 仅持有紧凑序列化数据，独立于单次请求的 arena；HTTP 线程并发访问。
 pub const Store = struct {
     const Entry = struct { id: Bytes, history: Bytes, response: Bytes };
     const capacity = 256;
     entries: [capacity]?Entry = @splat(null),
     next: usize = 0,
+    lock_flag: std.atomic.Value(bool) = .init(false),
+
+    fn lock(s: *Store) void {
+        while (s.lock_flag.swap(true, .acquire)) std.atomic.spinLoopHint();
+    }
+    fn unlock(s: *Store) void {
+        s.lock_flag.store(false, .release);
+    }
     fn find(s: *Store, id: Bytes) ?*?Entry {
         for (&s.entries) |*slot| if (slot.*) |e| {
             if (eq(u8, id, e.id)) return slot;
@@ -37,7 +45,21 @@ pub const Store = struct {
         return null;
     }
     pub fn response(s: *Store, id: Bytes) ?Bytes {
+        s.lock();
+        defer s.unlock();
         return if (s.find(id)) |slot| slot.*.?.response else null;
+    }
+    pub fn responseCopy(s: *Store, a: Allocator, id: Bytes) !?Bytes {
+        s.lock();
+        defer s.unlock();
+        const slot = s.find(id) orelse return null;
+        return try a.dupe(u8, slot.*.?.response);
+    }
+    pub fn historyCopy(s: *Store, a: Allocator, id: Bytes) !?Bytes {
+        s.lock();
+        defer s.unlock();
+        const slot = s.find(id) orelse return null;
+        return try a.dupe(u8, slot.*.?.history);
     }
     fn release(slot: *?Entry) void {
         if (slot.*) |e| {
@@ -49,11 +71,15 @@ pub const Store = struct {
         }
     }
     pub fn remove(s: *Store, id: Bytes) bool {
+        s.lock();
+        defer s.unlock();
         const slot = s.find(id) orelse return false;
         release(slot);
         return true;
     }
     pub fn deinit(s: *Store) void {
+        s.lock();
+        defer s.unlock();
         for (&s.entries) |*slot| release(slot);
     }
     fn save(s: *Store, id: Bytes, history: Value, result: Value) !void {
@@ -63,6 +89,8 @@ pub const Store = struct {
         const h = try std.json.Stringify.valueAlloc(a, history, .{});
         errdefer a.free(h);
         const r = try std.json.Stringify.valueAlloc(a, result, .{});
+        s.lock();
+        defer s.unlock();
         release(&s.entries[s.next]);
         s.entries[s.next] = .{ .id = key, .history = h, .response = r };
         s.next = (s.next + 1) % capacity;
@@ -80,6 +108,7 @@ pub const Session = struct {
     id: Bytes = "",
     created: i64 = 0,
     body: ?*std.http.BodyWriter = null,
+    cached_tokens: usize = 0,
     sequence: usize = 0,
     text_id: ?Bytes = null,
     text: std.ArrayList(u8) = .empty,
@@ -126,8 +155,8 @@ pub const Session = struct {
         const prev = get(raw, "previous_response_id");
         var history = array(a);
         if (prev != .null) {
-            const slot = store.find(try string(prev)) orelse return error.ResponseNotFound;
-            history = try std.json.parseFromSliceLeaky(Value, a, slot.*.?.history, .{});
+            const saved = (try store.historyCopy(a, try string(prev))) orelse return error.ResponseNotFound;
+            history = try std.json.parseFromSliceLeaky(Value, a, saved, .{});
         }
         const input = get(raw, "input");
         switch (input) {
@@ -193,6 +222,7 @@ pub const Session = struct {
         try body.writer.print("event: {s}\ndata: ", .{name});
         try std.json.Stringify.value(payload, .{}, &body.writer);
         try body.writer.writeAll("\n\n");
+        try body.writer.flush();
         try body.flush();
     }
     fn envelope(s: *Session, status: Bytes, usage: Value) !Value {
@@ -257,7 +287,7 @@ pub const Session = struct {
     pub fn finish(s: *Session, limited: bool, prompt: usize, completion: usize) !Value {
         const status: Bytes = if (limited) "incomplete" else "completed";
         try s.endText(status);
-        const usage = try object(s.a, .{ .input_tokens = prompt, .output_tokens = completion, .total_tokens = prompt + completion, .input_tokens_details = try object(s.a, .{ .cached_tokens = 0 }), .output_tokens_details = try object(s.a, .{ .reasoning_tokens = 0 }) });
+        const usage = try object(s.a, .{ .input_tokens = prompt, .output_tokens = completion, .total_tokens = prompt + completion, .input_tokens_details = try object(s.a, .{ .cached_tokens = s.cached_tokens }), .output_tokens_details = try object(s.a, .{ .reasoning_tokens = 0 }) });
         const result = try s.envelope(status, usage);
         if (s.persist) {
             try s.history.array.appendSlice(s.output.array.items);

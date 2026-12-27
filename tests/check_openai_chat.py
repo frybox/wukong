@@ -44,7 +44,7 @@ assert stream[-1]['usage'] == first['usage'] and stream[-1]['choices'] == []
 assert stream[-2]['choices'][0]['finish_reason'] == 'tool_calls'
 stream_call, = [c for evt in stream[:-1] for c in evt['choices'][0]['delta'].get('tool_calls', [])]
 assert stream_call['index'] == 0 and stream_call['function'] == call['function']
-assert ''.join(e['choices'][0]['delta'].get('reasoning_content', '') for e in stream) == message['reasoning_content']
+assert ''.join(e['choices'][0]['delta'].get('reasoning_content', '') for e in stream if e['choices']) == message['reasoning_content']
 base['messages'].extend([message, {'role': 'tool', 'tool_call_id': call['id'], 'content': '杭州当前晴，18°C。'}])
 answer = request(base)['choices'][0]
 assert answer['finish_reason'] == 'stop' and '18' in answer['message']['content']

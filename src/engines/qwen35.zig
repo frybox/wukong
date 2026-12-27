@@ -40,6 +40,7 @@ const backend = @import("../backend.zig");
 const adapter_mod = @import("../adapter.zig");
 const backend_cpu = @import("../backends/cpu/backend.zig");
 const sampler = @import("../sampler.zig");
+const common = @import("common.zig");
 const Io = std.Io;
 
 /// 引擎把后端拥有的激活区域交给每个算子。CPU 路径在这里包装主机切片；设备后端
@@ -571,6 +572,9 @@ pub const Engine = struct {
     /// 统一模型源（GGUF 或 safetensors 目录），引擎不区分存储格式。
     loaded: *model_source.ModelSource.Loaded,
     io: std.Io,
+    /// HTTP 服务层登记的预填充完成回调（`Job.onPrefill`），其它入口保持 null。
+    prefill_cb: ?*const fn (?*anyopaque, f64) void = null,
+    prefill_ctx: ?*anyopaque = null,
     /// 由 `load` 在创建 Threaded 实例时设置；在 deinit 里释放。
     owns_io: ?*std.Io.Threaded = null,
 
@@ -945,7 +949,7 @@ pub const Engine = struct {
         kv_len: u32,
     };
 
-    pub const max_seq = @import("common.zig").default_context_limit;
+    pub const max_seq = @import("common.zig").default_model_context_limit;
 
     /// 一层 GDN 的状态内核输入缓存（见 `gdn_in`）。
     pub const GdnIn = struct {
@@ -1142,10 +1146,15 @@ pub const Engine = struct {
         loaded_ptr.* = loaded_source;
         errdefer loaded_ptr.deinit(io);
 
+        // 长上下文依赖 tensor-core flash kernel：Turing 构建与 f32 KV 默认回退
+        // 到 8192，显式 --ctx-size 超过 8192 时才报错。
+        const cuda_long_unsupported = backend_kind == .cuda and
+            (@import("build_options").cuda_turing or kv_type == .f32);
+        const model_ctx: u32 = @intCast(loaded_ptr.infoUint("context_length") orelse
+            loaded_ptr.infoUint("max_position_embeddings") orelse max_seq);
+        var default_limit: u32 = if (cuda_long_unsupported) 8192 else max_seq;
+
         if (context_size) |size| {
-            // attn.cu 的 WK_ATTN_MAX_ROWS 决定每个头的概率缓冲区跨距。
-            if (backend_kind == .cuda and size > 8192) return error.CudaAttentionContextExceeds8192;
-            const model_ctx = loaded_ptr.infoUint("context_length") orelse loaded_ptr.infoUint("max_position_embeddings") orelse max_seq;
             if (size > model_ctx) return error.ContextLengthExceeded;
         }
 
@@ -1216,11 +1225,55 @@ pub const Engine = struct {
         }
         if (loaded_ptr.eosTokenId()) |v| cfg.eos_token_id = @intCast(v);
         if (loaded_ptr.vocabSize()) |v| cfg.vocab = @intCast(v);
+        if (context_size == null and backend_kind == .cuda) {
+            // 未配置 --ctx-size 时按当前设备剩余显存估算上下文：扣除权重、
+            // 预留 scratch/图开销和全部前缀 slot 的 KV；不设固定 token 上限。
+            if (backend.cudaDeviceInfo(0)) |info| {
+                var full_layers: usize = 0;
+                for (0..cfg.n_layers) |li| if (cfg.isFullAttention(@intCast(li))) {
+                    full_layers += 1;
+                };
+                if (n_nextn > 0) full_layers += 1;
+                const kv_dim: usize = @as(usize, cfg.n_kv_heads) * cfg.head_dim;
+                if (backend.kvTypeFits(kv_dim, kv_type) and full_layers != 0) {
+                    const kv_row = backend.kvRowBytes(kv_dim, kv_type);
+                    // 默认视图（未绑定前缀 slot 时使用）与前缀 slot 同时驻留，
+                    // 因此按 1 + slot 数预留 KV。
+                    const slots: usize = (if (prefix_cache_enabled) @max(@as(usize, 1), prefix_slots) else 1) + 1;
+                    const kv_per_token = 2 * kv_row * full_layers * slots;
+                    const weights = loaded_ptr.weightBytes(null);
+                    const reserve = @max(@as(usize, 1) << 30, info.total / 20);
+                    const overhead = weights + reserve;
+                    const floor = @min(@as(usize, common.default_context_limit), model_ctx);
+                    const hard_cap: usize = if (cuda_long_unsupported) @min(@as(usize, 8192), model_ctx) else model_ctx;
+                    var fit: usize = floor;
+                    if (info.free > overhead and kv_per_token != 0) {
+                        const raw = (info.free - overhead) / kv_per_token;
+                        const alignment: usize = if (cuda_long_unsupported) 4096 else 32768;
+                        fit = (raw / alignment) * alignment;
+                        if (fit < floor) {
+                            fit = @min(raw, floor);
+                        }
+                    }
+                    const chosen: u32 = @intCast(@max(@min(fit, hard_cap), floor));
+                    default_limit = chosen;
+                    std.debug.print("[qwen35] 自动上下文 {d} tokens（可用显存 {d} MiB，权重 {d} MiB，KV/token {d} B × {d} 槽）\n", .{
+                        chosen, info.free >> 20, weights >> 20, kv_per_token, slots,
+                    });
+                }
+            }
+        }
+        if (backend_kind == .cuda and (context_size orelse default_limit) > 8192) {
+            // 长上下文依赖 tensor-core flash kernel：只支持 hd=128/256、非 f32 KV，
+            // 且构建目标不是缺少对应 MMA 路径的 Turing（sm_75）。
+            if (@import("build_options").cuda_turing or (cfg.head_dim != 128 and cfg.head_dim != 256) or kv_type == .f32)
+                return error.CudaAttentionContextExceeds8192;
+        }
 
         const e = out;
         out.loaded = loaded_ptr;
         e.* = Engine{
-            .limit = context_size orelse max_seq,
+            .limit = context_size orelse default_limit,
             .mtp_enabled = spec,
             .alloc = alloc,
             .cfg = cfg,
@@ -4440,11 +4493,16 @@ pub const Engine = struct {
         return self.generateUntil(alloc, prompt, n_predict, progress, progress_ctx, null);
     }
 
+    /// 预填充完成、首 token 采样后通知 HTTP 服务层，打印“生成开始”日志。
+    fn reportPrefill(self: *Engine, ms: f64) void {
+        if (self.prefill_cb) |cb| cb(self.prefill_ctx, ms);
+    }
+
     pub fn generateConfigured(e: *Engine, arena: std.mem.Allocator, prompt: []const u32, n_predict: usize, on_token: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, out: ?*std.Io.Writer) !GenResult {
         return e.generateConfiguredUntil(arena, prompt, n_predict, on_token, ctx, out, null);
     }
 
-    fn generateConfiguredUntil(e: *Engine, arena: std.mem.Allocator, prompt: []const u32, n_predict: usize, on_token: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, out: ?*std.Io.Writer, halt: ?*const bool) !GenResult {
+    fn generateConfiguredUntil(e: *Engine, arena: std.mem.Allocator, prompt: []const u32, n_predict: usize, on_token: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, out: ?*std.Io.Writer, halt: ?*const common.Cancel) !GenResult {
         if (!e.mtp_enabled or e.nextn == null or e.nbatch == 0) return e.generatePlainRows(arena, prompt, &.{}, 0, n_predict, on_token, ctx, halt);
         const cfg = &e.cfg;
         const last_layer: u32 = @intCast(cfg.n_layers - 1);
@@ -4505,7 +4563,7 @@ pub const Engine = struct {
     }
 
     /// HTTP 写入失败后，回调可终止当前请求，下一轮生成正常复位。
-    pub fn generateUntil(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const bool) !GenResult {
+    pub fn generateUntil(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const common.Cancel) !GenResult {
         return self.generateRows(alloc, prompt, &.{}, 0, n_predict, progress, progress_ctx, halt);
     }
 
@@ -4519,7 +4577,7 @@ pub const Engine = struct {
         return self.forwardLogits(token, slot);
     }
 
-    pub fn generateRows(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, rows: []const InputRow, next_position: u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const bool) !GenResult {
+    pub fn generateRows(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, rows: []const InputRow, next_position: u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const common.Cancel) !GenResult {
         if (rows.len == 0 and next_position == 0) return self.generateConfiguredUntil(alloc, prompt, n_predict, progress, progress_ctx, null, halt);
         return self.generatePlainRows(alloc, prompt, rows, next_position, n_predict, progress, progress_ctx, halt);
     }
@@ -4546,7 +4604,7 @@ pub const Engine = struct {
         }
     }
 
-    fn generatePlainRows(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, rows: []const InputRow, next_position: u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const bool) !GenResult {
+    fn generatePlainRows(self: *Engine, alloc: std.mem.Allocator, prompt: []const u32, rows: []const InputRow, next_position: u32, n_predict: usize, progress: ?*const fn (?*anyopaque, u32) void, progress_ctx: ?*anyopaque, halt: ?*const common.Cancel) !GenResult {
         if (rows.len != 0 and rows.len != prompt.len) {
             self.clearPrefix(false);
             return error.InvalidInputRows;
@@ -4579,8 +4637,13 @@ pub const Engine = struct {
         self.exec.profPhase(true);
         const t_start = Io.Clock.Timestamp.now(io, .awake);
         var last_logits: Buf = Buf.empty;
+        var prefill_cancelled = false;
         if (rows.len != 0) {
             for (prompt, rows, 0..) |token, row, slot| {
+                if (common.cancelled(halt)) {
+                    prefill_cancelled = true;
+                    break;
+                }
                 if (row.embedding.len != 0 and row.embedding.len != self.cfg.hidden) {
                     self.clearPrefix(false);
                     return error.InvalidEmbeddingWidth;
@@ -4589,6 +4652,10 @@ pub const Engine = struct {
             }
         } else if (self.nbatch == 0) {
             for (prompt[@min(hit_len, prompt.len)..], @min(hit_len, prompt.len)..) |t, i| {
+                if (common.cancelled(halt)) {
+                    prefill_cancelled = true;
+                    break;
+                }
                 try self.ensureActiveKv(i + 1, i);
                 last_logits = self.forwardTokenEmbedded(t, @intCast(i));
             }
@@ -4600,6 +4667,10 @@ pub const Engine = struct {
             // last prompt token are bit-identical to the serial prefill.
             var i: usize = hit_len;
             while (i < prompt.len) {
+                if (common.cancelled(halt)) {
+                    prefill_cancelled = true;
+                    break;
+                }
                 const n = @min(self.nbatch, prompt.len - i);
                 // 尾巴块可能只有 1 个 token（`prompt.len % nbatch == 1`）。两种
                 // 形状是**并列**的：`forwardChunk` 只断言 k > 1、内部不转发，
@@ -4618,6 +4689,20 @@ pub const Engine = struct {
         // at `profPhase(false)`, which only fires after the decode loop and would
         // fold decode into the prefill numbers.
         self.exec.profPrefillEnd();
+        if (prefill_cancelled) {
+            self.exec.profPhase(false);
+            self.clearPrefix(false);
+            const prefill_ms = @as(f64, @floatFromInt(t_start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
+            return .{
+                .tokens = try alloc.alloc(u32, 0),
+                .prefill_ms = prefill_ms,
+                .decode_ms = 0,
+                .ms_per_token = 0,
+                .hit_eos = false,
+                .hit_context_limit = false,
+                .prefix_hit = hit_len,
+            };
+        }
 
         var out: std.ArrayList(u32) = .empty;
         errdefer {
@@ -4634,6 +4719,7 @@ pub const Engine = struct {
         var next = self.sampleTargetRow(last_logits, 0, pos - 1, prompt[pos - 1]);
         // 读回第一个 token 时，异步提交的预填充内核已全部完成。
         self.prefill_ms = @as(f64, @floatFromInt(t_start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
+        self.reportPrefill(self.prefill_ms);
         // Two independent limits: how many tokens the caller asked for, and how
         // many slots the KV cache has left.  `pos` advances regardless.
         while (generated < n_predict) {
@@ -4647,9 +4733,7 @@ pub const Engine = struct {
             }
             try out.append(alloc, next);
             if (progress) |f| f(progress_ctx, next);
-            if (halt) |flag| {
-                if (flag.*) break;
-            }
+            if (common.cancelled(halt)) break;
             // 已经得到请求的最后一个 token，可以结束本轮；
             // 再做前向只会预测多余的 token，还可能触发首次录图。
             if (generated + 1 == n_predict) break;
@@ -4756,7 +4840,7 @@ pub const Engine = struct {
         ctx_rows: usize,
         progress: ?*const fn (ctx: ?*anyopaque, tok: u32) void,
         progress_ctx: ?*anyopaque,
-        halt: ?*const bool,
+        halt: ?*const common.Cancel,
     ) !GenResult {
         self.sampler.reseed();
         self.last_prefix_hit = 0;
@@ -4818,15 +4902,24 @@ pub const Engine = struct {
         self.exec.profPhase(true);
         const t_start = Io.Clock.Timestamp.now(io, .awake);
         var last_logits: Buf = Buf.empty;
+        var prefill_cancelled = false;
         if (self.mtp_history) |h| self.exec.zeroBuf(self.gctx, h.hidden);
         if (self.nbatch == 0) {
             for (prompt, 0..) |t, i| {
+                if (common.cancelled(halt)) {
+                    prefill_cancelled = true;
+                    break;
+                }
                 try self.ensureActiveKv(i + 1, i);
                 last_logits = self.forwardTokenEmbedded(t, @intCast(i));
             }
         } else {
             var i: usize = 0;
             while (i < prompt.len) {
+                if (common.cancelled(halt)) {
+                    prefill_cancelled = true;
+                    break;
+                }
                 const n = @min(self.nbatch, prompt.len - i);
                 // 尾巴块可能只有 1 个 token（`prompt.len % nbatch == 1`）。两种
                 // 形状是**并列**的：`forwardChunk` 只断言 k > 1、内部不转发，
@@ -4842,6 +4935,18 @@ pub const Engine = struct {
             }
         }
         self.exec.profPrefillEnd();
+        if (prefill_cancelled) {
+            self.exec.profPhase(false);
+            const prefill_ms = @as(f64, @floatFromInt(t_start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
+            return .{
+                .tokens = try alloc.alloc(u32, 0),
+                .prefill_ms = prefill_ms,
+                .decode_ms = 0,
+                .ms_per_token = 0,
+                .hit_eos = false,
+                .hit_context_limit = false,
+            };
+        }
 
         // The prompt's own hidden states are the draft's first context window;
         // without this the first round drafts from a single row (`nctx=1`) and
@@ -4865,6 +4970,7 @@ pub const Engine = struct {
         var next = self.sampleTargetRow(last_logits, 0, pos - 1, prompt[pos - 1]);
         // 读回第一个 token 时，异步提交的预填充内核已全部完成。
         self.prefill_ms = @as(f64, @floatFromInt(t_start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
+        self.reportPrefill(self.prefill_ms);
         var proposed_total: usize = 0;
         var accepted_total: usize = 0;
         var rounds: usize = 0;
@@ -4872,7 +4978,7 @@ pub const Engine = struct {
         const draft_buf = try alloc.alloc(u32, max_draft);
         defer alloc.free(draft_buf);
 
-        while (generated < n_predict and (halt == null or !halt.?.*)) {
+        while (generated < n_predict and !common.cancelled(halt)) {
             if (pos >= self.limit) {
                 hit_context_limit = true;
                 break;
@@ -4886,7 +4992,7 @@ pub const Engine = struct {
             if (progress) |f| f(progress_ctx, next);
             // 已经得到请求的最后一个 token，可以结束本轮；
             // 再做前向只会预测多余的 token，还可能触发首次录图。
-            if (generated + 1 == n_predict or (halt != null and halt.?.*)) break;
+            if (generated + 1 == n_predict or common.cancelled(halt)) break;
             if (pos + 1 == self.limit) {
                 hit_context_limit = true;
                 break;
@@ -4942,7 +5048,7 @@ pub const Engine = struct {
                         try history.append(alloc, cand);
                         if (progress) |f| f(progress_ctx, cand);
                         committed += 1;
-                        if (generated + 1 + committed >= n_predict or (halt != null and halt.?.*)) break;
+                        if (generated + 1 + committed >= n_predict or common.cancelled(halt)) break;
                         pending = if (greedy) vpicks[committed] else self.sampleTargetRow(vlogits, committed, pos, cand);
                     }
                     if (self.spec_trace_dbg) {

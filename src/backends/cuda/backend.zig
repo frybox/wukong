@@ -6023,6 +6023,10 @@ pub const CudaBackend = struct {
                         if (dBufPtr(vcache)) |pv| {
                             if (dBufPtr(att)) |patt| {
                                 if (dBufPtr(gout)) |pgout| {
+                                    // 超过原 decode kernel 的行数上限时走长上下文 flash
+                                    // 路径（支持 hd=128/256 与任意 GQA）。
+                                    if (nrows > attn_max_rows and
+                                        self.launchAttnFlash(g, pq, pgate, pk, pv, pgout, slot, 1, 0, heads, gqa, hd, kv_dim, scale)) return;
                                     // 只要这次发射可能被捕获（或正在被重放），就走
                                     // 设备 slot 路径。那条路上节点的实参和它的
                                     // `shared_mem_bytes` 都是常量，所以重放永远不需要
@@ -8395,7 +8399,23 @@ pub const CudaBackend = struct {
         // A chunk appended to a long KV cache can need more `s_scores` than the
         // 48 KB dynamic budget allows; `wk_attn_chunk_max_rows` reports the
         // slice size, and slicing is safe because row r depends only on earlier
-        // rows and the cache prefix it needs.
+        // rows and the cache prefix it needs.  Once the cache exceeds the
+        // kernel's row limit, switch to the long-context flash path.
+        if (n_tot > attn_max_rows) {
+            if (self.cu != null and shapes_ok) {
+                if (dBufPtr(q)) |pq| {
+                    if (dBufPtr(gate)) |pgate| {
+                        if (dBufPtr(kcache)) |pk| {
+                            if (dBufPtr(vcache)) |pv| {
+                                if (dBufPtr(gout)) |pgout| {
+                                    if (self.launchAttnFlash(g, pq, pgate, pk, pv, pgout, slot0, rows, 0, heads, gqa, hd, kv_dim, scale)) return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         var maxrows: usize = 0;
         if (self.cu != null and shapes_ok) {
             const m = Launch.attn_chunk_max_rows(@intCast(slot0), @intCast(hd), self.kvKind());
@@ -8500,7 +8520,7 @@ pub const CudaBackend = struct {
         pk: ?[*]const f32, pv: ?[*]const f32, pgout: ?[*]f32, pos0: usize, rows: usize, window: usize,
         heads: usize, gqa: usize, hd: usize, kv_dim: usize, scale: f32) bool {
         const kvk = self.kvKind();
-        if (build_options.cuda_turing or kvk < 0 or hd != 128 or gqa == 0 or heads % gqa != 0 or (gqa % 8) != 0) return false;
+        if (build_options.cuda_turing or kvk < 0 or (hd != 128 and hd != 256) or gqa == 0 or heads % gqa != 0) return false;
         const kv = heads / gqa;
         if (kv == 0 or kv_dim != kv * hd) return false;
         if (self.capturing(g)) self.graphAbandon(g, "attn flash partial buffer is not capture-safe");

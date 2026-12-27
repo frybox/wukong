@@ -3079,16 +3079,23 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
 
     // 每线程搬 16 字节，64 个线程一起搬四行；双缓冲让下块的读取与当前 MMA 重叠。
     // 量化 KV 先把原始块异步搬进共享内存 raw 缓冲，再在共享内存内反量化成 half。
+    // 共享内存统一走 dynamic smem：DIM=256 + q8_0 需要约 50 KiB，超过 48 KiB
+    // 静态上限；launcher 用 cudaFuncSetAttribute 申请并传入精确大小。
     constexpr int FLASH_BLOCKS = DIM / 32;
     constexpr int FLASH_RAW_ROW = KVKIND == 1 ? FLASH_BLOCKS * 34 : FLASH_BLOCKS * 18;
-    constexpr int FLASH_RAW_BYTES = KVKIND == 0 ? 1 : 2 * 16 * FLASH_RAW_ROW;
-    __shared__ __align__(16) half keys[2][16 * DIM], values[2][16 * DIM];
-    __shared__ __align__(16) unsigned char raw_k[FLASH_RAW_BYTES];
-    __shared__ __align__(16) unsigned char raw_v[FLASH_RAW_BYTES];
+    constexpr int FLASH_RAW_BYTES = KVKIND == 0 ? 0 : 2 * 16 * FLASH_RAW_ROW;
+    extern __shared__ __align__(16) unsigned char flash_smem[];
+    half (*keys)[16 * DIM] = reinterpret_cast<half (*)[16 * DIM]>(flash_smem);
+    half (*values)[16 * DIM] = reinterpret_cast<half (*)[16 * DIM]>(reinterpret_cast<half *>(flash_smem) + 2 * 16 * DIM);
+    unsigned char *raw_k = reinterpret_cast<unsigned char *>(values + 2);
+    unsigned char *raw_v = raw_k + FLASH_RAW_BYTES;
+    half (*prob)[8][16] = reinterpret_cast<half (*)[8][16]>(raw_v + FLASH_RAW_BYTES);
+    constexpr int DIM_CHUNKS = DIM / 8;
     auto prefetch_f16 = [&](int j, int bank) {
+        constexpr int total = 16 * DIM_CHUNKS;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int p = i * 4 + tid / 16, chunk = tid % 16;
+        for (int idx = tid; idx < total; idx += 64) {
+            const int p = idx / DIM_CHUNKS, chunk = idx - p * DIM_CHUNKS;
             const int row = min(j + p, end - 1);
             const size_t off = ((size_t)row * kv + kh) * (DIM / 8) + chunk;
             const int dst = p * DIM + (chunk ^ (p & 7)) * 8;
@@ -3135,12 +3142,12 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
 #endif
     };
     auto convert_raw = [&](int bank) {
-        const int chunk = tid % 16;
+        constexpr int total = 16 * DIM_CHUNKS;
         const unsigned char *rk = raw_k + bank * 16 * FLASH_RAW_ROW;
         const unsigned char *rv = raw_v + bank * 16 * FLASH_RAW_ROW;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int p = i * 4 + tid / 16;
+        for (int idx = tid; idx < total; idx += 64) {
+            const int p = idx / DIM_CHUNKS, chunk = idx - p * DIM_CHUNKS;
             const int dst = p * DIM + (chunk ^ (p & 7)) * 8;
             *reinterpret_cast<uint4 *>(keys[bank] + dst) =
                 flash_decode_kv_chunk<DIM, KVKIND>(rk + (size_t)p * FLASH_RAW_ROW, chunk);
@@ -3153,7 +3160,6 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
     } else {
         prefetch_raw(begin, 0);
     }
-    __shared__ half prob[2][8][16];
     q += ((size_t)t * heads + base + (group < valid ? group : 0)) * DIM;
     unsigned query[DIM / 16][2];
 #pragma unroll
@@ -3239,6 +3245,33 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
     }
 }
 
+template <int DIM, int KVKIND>
+static int launch_flash_pair(const float *d_q, const float *d_kcache, const float *d_vcache,
+                             float *d_partial, int pos0, int rows, int window,
+                             int heads, int kv, float scale, dim3 grid, void *stream)
+{
+    constexpr int BLOCKS = DIM / 32;
+    constexpr int RAW_ROW = KVKIND == 1 ? BLOCKS * 34 : BLOCKS * 18;
+    constexpr int RAW_BYTES = KVKIND == 0 ? 0 : 2 * 16 * RAW_ROW;
+    constexpr size_t smem_bytes =
+        (size_t)(2 * 16 * DIM) * sizeof(half) * 2 +
+        (size_t)RAW_BYTES * 2 +
+        (size_t)(2 * 8 * 16) * sizeof(half);
+    if constexpr (smem_bytes > 48 * 1024) {
+        static bool attr_done = false;
+        if (!attr_done) {
+            cudaError_t rc = cudaFuncSetAttribute(attn_flash_pair_kernel<DIM, KVKIND>,
+                                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                  (int)smem_bytes);
+            if (rc != cudaSuccess) return (int)rc;
+            attr_done = true;
+        }
+    }
+    attn_flash_pair_kernel<DIM, KVKIND><<<grid, 64, smem_bytes, (cudaStream_t)stream>>>(
+        d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale);
+    return (int)cudaGetLastError();
+}
+
 extern "C" int wk_launch_attn_flash_full(
     const float *d_q, const float *d_gate, const float *d_kcache, const float *d_vcache,
     float *d_gout, float *d_partial, int pos0, int rows, int window,
@@ -3248,28 +3281,27 @@ extern "C" int wk_launch_attn_flash_full(
     if (d_q == nullptr || d_gate == nullptr || d_kcache == nullptr || d_vcache == nullptr ||
         d_gout == nullptr || d_partial == nullptr)
         return (int)cudaErrorInvalidValue;
-    if (hd != 128 || kv <= 0 || heads % kv != 0 || ((heads / kv) % 8) != 0) return (int)cudaErrorInvalidValue;
+    if ((hd != 128 && hd != 256) || kv <= 0 || heads % kv != 0) return (int)cudaErrorInvalidValue;
     if (kv_dim != kv * hd) return (int)cudaErrorInvalidValue;
     if (kv_kind < 0 || kv_kind > 2) return (int)cudaErrorInvalidValue;
     if (splits < 1) splits = 1;
     const int tiles_per_kv = (heads / kv + 7) / 8;
     const int pairs = (tiles_per_kv + 1) / 2;
     dim3 grid((unsigned)(kv * pairs), (unsigned)splits, (unsigned)rows);
-    switch (kv_kind) {
-        case 0:
-            attn_flash_pair_kernel<128, 0><<<grid, 64, 0, (cudaStream_t)stream>>>(
-                d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale);
-            break;
-        case 1:
-            attn_flash_pair_kernel<128, 1><<<grid, 64, 0, (cudaStream_t)stream>>>(
-                d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale);
-            break;
-        default:
-            attn_flash_pair_kernel<128, 2><<<grid, 64, 0, (cudaStream_t)stream>>>(
-                d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale);
-            break;
+    int rc;
+    if (hd == 128) {
+        switch (kv_kind) {
+            case 0: rc = launch_flash_pair<128, 0>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream); break;
+            case 1: rc = launch_flash_pair<128, 1>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream); break;
+            default: rc = launch_flash_pair<128, 2>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream); break;
+        }
+    } else {
+        switch (kv_kind) {
+            case 0: rc = launch_flash_pair<256, 0>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream); break;
+            case 1: rc = launch_flash_pair<256, 1>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream); break;
+            default: rc = launch_flash_pair<256, 2>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream); break;
+        }
     }
-    int rc = (int)cudaGetLastError();
     if (rc != (int)cudaSuccess) return rc;
     RelativeInputs inputs = { nullptr, nullptr, nullptr, d_gate, heads * hd, 0, 0 };
     relative_attention_merge<false><<<dim3((unsigned)heads, (unsigned)rows), 128, 0, (cudaStream_t)stream>>>(

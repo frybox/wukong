@@ -263,6 +263,47 @@ pub const Engine = struct {
         const q_dim: usize = @as(usize, cfg.n_heads) * cfg.head_dim;
         const kv_dim: usize = @as(usize, cfg.n_kv_heads) * cfg.head_dim;
         const n_ff: usize = cfg.n_ff;
+        const model_ctx: usize = @intCast(loaded_ptr.infoUint("qwen3.context_length") orelse
+            loaded_ptr.infoUint("qwen3.max_position_embeddings") orelse max_seq);
+        var chosen_ctx: usize = if (ctx_len != 0) @min(@as(usize, ctx_len), model_ctx) else max_seq;
+        if (ctx_len == 0) {
+            // 未指定上下文时按可用显存（GPU KV）或主机内存（CPU KV）估算。
+            const floor = @min(@as(usize, common.default_context_limit), model_ctx);
+            const kv_per_token = 2 * backend.kvRowBytes(kv_dim, kv_type) * @as(usize, cfg.n_layers);
+            var avail: usize = 0;
+            if (backend_kind == .cuda) {
+                if (backend.cudaDeviceInfo(0)) |info| {
+                    const weights = loaded_ptr.weightBytes(null);
+                    const reserve = @max(@as(usize, 1) << 30, info.total / 20);
+                    const overhead = weights + reserve;
+                    avail = if (info.free > overhead) info.free - overhead else 0;
+                }
+            } else if (Io.Dir.cwd().readFileAlloc(io, "/proc/meminfo", alloc, .limited(64 << 10)) catch null) |text| {
+                defer alloc.free(text);
+                var it = std.mem.tokenizeScalar(u8, text, '\n');
+                while (it.next()) |line| {
+                    if (std.mem.startsWith(u8, line, "MemAvailable:")) {
+                        var tok = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \t");
+                        const kb_s = tok.next() orelse break;
+                        const kb = std.fmt.parseInt(usize, kb_s, 10) catch break;
+                        const total = kb * 1024;
+                        avail = if (total > total / 4) total - total / 4 else 0;
+                        break;
+                    }
+                }
+            }
+            var fit: usize = floor;
+            if (avail != 0 and kv_per_token != 0) {
+                const raw = avail / kv_per_token;
+                const alignment: usize = 32768;
+                const aligned = (raw / alignment) * alignment;
+                fit = if (aligned == 0) raw else aligned;
+            }
+            chosen_ctx = @max(@min(@min(fit, model_ctx), model_ctx), floor);
+            std.debug.print("[qwen3] 自动上下文 {d} tokens（可用 {s} {d} MiB，KV/token {d} B）\n", .{
+                chosen_ctx, if (backend_kind == .cuda) @as([]const u8, "显存") else "内存", avail >> 20, kv_per_token,
+            });
+        }
 
         var e = Engine{
             .alloc = alloc,
@@ -286,7 +327,7 @@ pub const Engine = struct {
             .q = try exec.allocBuf(q_dim),
             .k = try exec.allocBuf(kv_dim),
             .v = try exec.allocBuf(kv_dim),
-            .att = try exec.allocBuf(max_seq),
+            .att = try exec.allocBuf(chosen_ctx),
             .gout = try exec.allocBuf(q_dim),
             .mlp_h = try exec.allocBuf(n_ff),
             .mlp_h1 = try exec.allocBuf(n_ff),
@@ -295,7 +336,7 @@ pub const Engine = struct {
             .kv_type = kv_type,
             .sample_scratch = Buf.empty,
             .sampler = sampler.Sampler.init(.{ .temperature = 0 }),
-            .max_ctx = ctx_len,
+            .max_ctx = @intCast(chosen_ctx),
             .n_batch = 0,
         };
         errdefer e.deinit();
@@ -363,7 +404,7 @@ pub const Engine = struct {
             l.ffn_gate = try loadLin(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.ffn_gate.weight", i));
             l.ffn_up = try loadLin(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.ffn_up.weight", i));
             l.ffn_down = try loadLin(alloc, loaded_ptr, exec, nm.f(&b, "blk.{d}.ffn_down.weight", i));
-            const region = try exec.allocKv(kv_dim, max_seq);
+            const region = try exec.allocKv(kv_dim, chosen_ctx);
             e.kv[i] = .{ .k = region.k, .v = region.v, .len = 0 };
         }
 

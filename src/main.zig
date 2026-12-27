@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) !void {
     inference.configure(init.environ_map);
     const arena: std.mem.Allocator = init.arena.allocator();
     const io = init.io;
-    // 初始化处理日志（~/.wukong/logs/wukong-*.log，按时间与大小轮转）。
+    // 初始化处理日志（~/.wukong/logs/wukong-*.log，按日期与大小轮转）。
     // 失败时只影响日志，继续运行。
     if (wk.logger.Logger.init(io, init.arena, init.arena.allocator())) |l| {
         wk.logger.g_logger = l;

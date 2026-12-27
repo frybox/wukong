@@ -603,12 +603,18 @@ const Stage = struct {
 // 引擎
 // ---------------------------------------------------------------------------
 
+/// 是否启用 Muse 跨请求前缀复用；`WUKONG_NO_PREFIX_CACHE` 可关闭。
+pub var prefix_cache_enabled = true;
+
 pub const Engine = struct {
     alloc: std.mem.Allocator,
     cfg: Config = .{},
     loaded: *model_source.ModelSource.Loaded = undefined,
     loaded_valid: bool = false,
     io: Io = undefined,
+    /// HTTP 服务层登记的预填充完成回调（`Job.onPrefill`），其它入口保持 null。
+    prefill_cb: ?*const fn (?*anyopaque, f64) void = null,
+    prefill_ctx: ?*anyopaque = null,
     sampler: sampler.Sampler = sampler.Sampler.init(.{}),
     /// 上下文上限（KV cache 深度），与 `common.Driver.max_seq` 一致。
     limit: usize = 0,
@@ -622,6 +628,13 @@ pub const Engine = struct {
     draft: ?*dflash2.Model = null,
     // 未指定时短链使用 DFlash，连续命中原文的区段可用满整个验证块。
     draft_max: ?usize = null,
+
+    /// 前缀复用的 token 序列与有效 KV 长度。服务端一次只执行一个请求，
+    /// 单个前缀槽已经覆盖 Grok 这类连续多轮请求。
+    prefix_tokens: std.ArrayList(u32) = .empty,
+    prefix_len: usize = 0,
+    last_prefix_hit: usize = 0,
+    last_prefix_saved: usize = 0,
 
     jobs: []*Job = &.{},
     free_q: JobQueue = undefined,
@@ -948,18 +961,18 @@ pub const Engine = struct {
                 pd.* = devs[idx];
             }
             n_stages = e.plan.devices.len;
-            std.debug.print(
-                "[muse-glimmer] 上下文 {d} tokens（{s}，槽位 {d}，模型上限 {d}，每 token KV {d} KiB，{d} 层）\n",
-                .{
-                    e.max_seq,
-                    if (opts.context_size != null) "--ctx-size" else "自适应显存",
-                    if (opts.slots == 0) 1 else opts.slots,
-                    cap_pos,
-                    kv_per_token >> 10,
-                    cfg.n_layers,
-                },
-            );
         }
+        std.debug.print(
+            "[muse-glimmer] 上下文 {d} tokens（{s}，槽位 {d}，模型上限 {d}，每 token KV {d} KiB，{d} 层）\n",
+            .{
+                e.max_seq,
+                if (opts.context_size != null) "--ctx-size" else if (kind == .cuda) "自适应显存" else "CPU 默认",
+                if (opts.slots == 0) 1 else opts.slots,
+                cap_pos,
+                kv_per_token >> 10,
+                cfg.n_layers,
+            },
+        );
         errdefer e.freePlan();
         if (kind == .cuda) {
             std.debug.print("[muse-glimmer] {d} 层 {d} 隐藏维，流水线 {d} stage（embed={s}，lm_head={s}）", .{
@@ -1137,6 +1150,7 @@ pub const Engine = struct {
 
     pub fn deinit(e: *Engine) void {
         e.stopThreads();
+        e.prefix_tokens.deinit(e.alloc);
         if (e.jobs.len != 0) {
             for (e.jobs) |j| {
                 e.alloc.free(j.tokens);
@@ -1317,20 +1331,88 @@ pub const Engine = struct {
         _ = e;
     }
 
+    // ---- 前缀复用状态 ----
+    // KV 按绝对位置寻址，保留上一请求实际写入的 token 序列 `prefix_tokens`。
+    // 下一次请求若共享前缀，只需从命中位置之后 prefill；旧的尾部行会被覆盖。
+
+    fn invalidatePrefix(e: *Engine) void {
+        e.prefix_len = 0;
+        e.prefix_tokens.clearRetainingCapacity();
+    }
+
+    fn prefixHit(e: *Engine, prompt: []const u32) usize {
+        if (!prefix_cache_enabled or e.prefix_len == 0 or prompt.len < 2) return 0;
+        const limit = @min(@min(e.prefix_len, prompt.len - 1), e.prefix_tokens.items.len);
+        var i: usize = 0;
+        while (i < limit and e.prefix_tokens.items[i] == prompt[i]) : (i += 1) {}
+        return i;
+    }
+
+    fn truncatePrefix(e: *Engine, len: usize) void {
+        if (len < e.prefix_tokens.items.len) e.prefix_tokens.items.len = len;
+        e.prefix_len = len;
+    }
+
+    fn appendPrefix(e: *Engine, tokens: []const u32) !void {
+        try e.prefix_tokens.appendSlice(e.alloc, tokens);
+        e.prefix_len = e.prefix_tokens.items.len;
+    }
+
+    fn recordPrefixStep(e: *Engine, token: u32, pos: usize) !void {
+        if (e.prefix_tokens.items.len != pos) {
+            e.invalidatePrefix();
+            return;
+        }
+        try e.prefix_tokens.append(e.alloc, token);
+        e.prefix_len = e.prefix_tokens.items.len;
+    }
+
+    const PrefillOutcome = struct { written: usize, cancelled: bool };
+
     /// 提交 `tokens`（位置从 `pos0` 开始）并等待末 stage 完成。
     /// 多块时前面的块 `want_logits=false`（末 stage 做完层后直接回收作业），
     /// 只有最后一块进入 `done_q`。
     fn runChunks(e: *Engine, tokens: []const u32, pos0: u32) void {
-        e.runChunksRows(tokens, &.{}, pos0);
+        _ = e.runChunksRowsCancel(tokens, &.{}, pos0, null);
     }
 
     fn runChunksRows(e: *Engine, tokens: []const u32, rows: []const common.InputRow, pos0: u32) void {
+        _ = e.runChunksRowsCancel(tokens, rows, pos0, null);
+    }
+
+    /// 取消时已有作业全部是不带 logits 的中间块；等它们回到 free_q 再返回，
+    /// 防止下一次请求与残留作业同时写 KV。
+    fn drainInFlight(e: *Engine) void {
+        const n = e.jobs.len;
+        if (n == 0 or n > 64) return;
+        var tmp: [64]*Job = undefined;
+        var got: usize = 0;
+        while (got < n) {
+            tmp[got] = e.free_q.pop() orelse break;
+            got += 1;
+        }
+        for (tmp[0..got]) |j| e.free_q.push(j);
+    }
+
+    fn runChunksRowsCancel(
+        e: *Engine,
+        tokens: []const u32,
+        rows: []const common.InputRow,
+        pos0: u32,
+        cancel: ?*const common.Cancel,
+    ) PrefillOutcome {
+        if (tokens.len == 0) return .{ .written = 0, .cancelled = common.cancelled(cancel) };
         const k = e.chunk;
         const host_embed = e.kind != .cpu and e.plan.embed_stage == null;
         var i: usize = 0;
         while (i < tokens.len) {
+            if (common.cancelled(cancel)) break;
             const n = @min(k, tokens.len - i);
             const j = e.free_q.pop().?;
+            if (common.cancelled(cancel)) {
+                e.free_q.push(j);
+                break;
+            }
             j.n = n;
             j.pos0 = pos0 + @as(u32, @intCast(i));
             j.want_logits = (i + n == tokens.len);
@@ -1342,8 +1424,14 @@ pub const Engine = struct {
             e.stages[0].in_q.push(j);
             i += n;
         }
+        if (i < tokens.len) {
+            // 取消发生在提交完所有块之前：没有 want_logits 作业，排空流水线。
+            e.drainInFlight();
+            return .{ .written = i, .cancelled = true };
+        }
         const done = e.done_q.pop().?;
         e.free_q.push(done);
+        return .{ .written = i, .cancelled = common.cancelled(cancel) };
     }
 
     fn runDecode(e: *Engine, token: u32, pos: u32) void {
@@ -1528,22 +1616,36 @@ pub const Engine = struct {
         n: usize,
         progress: ?*const fn (?*anyopaque, u32) void,
         ctx: ?*anyopaque,
-        halt: ?*const bool,
+        halt: ?*const common.Cancel,
     ) !common.GenResult {
         const io = e.io;
         const dr = e.draft.?;
         const st = e.stages[0];
+        // 草稿路径的验证批会写未提交的尾部行；本请求内缓存无效，结束时按
+        // 实际已提交前缀重建。后续请求命中该前缀时走 generatePlainCached。
+        e.invalidatePrefix();
+        e.last_prefix_hit = 0;
+        e.last_prefix_saved = 0;
         const start_ts = Io.Clock.Timestamp.now(io, .awake);
-        if (rows.len != 0) {
-            _ = e.prefillRows(prompt, rows);
-        } else {
-            _ = e.prefill(prompt);
+        const pre = e.runChunksRowsCancel(prompt, rows, 0, halt);
+        if (pre.cancelled or pre.written != prompt.len) {
+            const ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
+            return .{
+                .tokens = try a.alloc(u32, 0),
+                .prefill_ms = ms,
+                .decode_ms = 0,
+                .ms_per_token = 0,
+                .hit_eos = false,
+                .hit_context_limit = false,
+            };
         }
         var next: u32 = e.sample();
         const mid_ts = Io.Clock.Timestamp.now(io, .awake);
+        e.reportPrefill(@as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6);
 
         var gen: std.ArrayList(u32) = .empty;
         errdefer gen.deinit(a);
+        var committed: usize = 0;
         var pos0: usize = prompt.len;
         var eos = false;
         var hit_limit = false;
@@ -1587,7 +1689,7 @@ pub const Engine = struct {
             try gen.append(a, next);
             if (progress) |cb| cb(ctx, next);
             if (gen.items.len == n) break;
-            if (halt != null and halt.?.*) break;
+            if (common.cancelled(halt)) break;
 
             // 近 64 个位置内十次偏离或检测到短周期时，至少 32 个位置使用严格验证。
             if (relaxed and gen.items.len >= strict_until and
@@ -1604,6 +1706,7 @@ pub const Engine = struct {
                 // 上下文只剩最后一个位置：退化为单 token step（仍要更新草稿上下文）。
                 e.step(next, @intCast(pos0));
                 dr.ingest(pos0, 0, 1) catch {};
+                committed = gen.items.len;
                 pos0 += 1;
                 next = e.sample();
                 continue;
@@ -1627,6 +1730,7 @@ pub const Engine = struct {
             if (k == 0) {
                 e.step(next, @intCast(pos0));
                 dr.ingest(pos0, 0, 1) catch {};
+                committed = gen.items.len;
                 pos0 += 1;
                 next = e.sample();
                 continue;
@@ -1662,6 +1766,9 @@ pub const Engine = struct {
                 std.debug.print("[muse-glimmer] draft ingest 失败：{s}\\n", .{@errorName(err)});
             };
             if (spec_prof) ns_ingest += t_ing.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
+            // verify 已写入 next + 接受的 m 个草稿行；后续每追加一个 token 都
+            // 属于已验证前缀，提前退出时只保存已发布的 token。
+            committed = gen.items.len;
             for (chain[0..m]) |tok| {
                 if (e.cfg.isStop(tok)) {
                     if (tok == e.cfg.eot_token_id) if (progress) |cb| cb(ctx, tok);
@@ -1669,9 +1776,10 @@ pub const Engine = struct {
                     break :outer;
                 }
                 try gen.append(a, tok);
+                committed = gen.items.len;
                 if (progress) |cb| cb(ctx, tok);
                 if (gen.items.len == n) break :outer;
-                if (halt != null and halt.?.*) break :outer;
+                if (common.cancelled(halt)) break :outer;
             }
             pos0 += m + 1;
             next = next_after;
@@ -1699,6 +1807,13 @@ pub const Engine = struct {
                 @as(f64, @floatFromInt(ns_ingest)) / 1e6,
             });
         }
+        if (prefix_cache_enabled and rows.len == 0 and prompt.len + committed > 0 and prompt.len + committed < e.limit) {
+            e.invalidatePrefix();
+            try e.prefix_tokens.appendSlice(e.alloc, prompt);
+            try e.prefix_tokens.appendSlice(e.alloc, gen.items[0..committed]);
+            e.prefix_len = e.prefix_tokens.items.len;
+            e.last_prefix_saved = e.prefix_len;
+        }
         const total = gen.items.len;
         return .{
             .tokens = try gen.toOwnedSlice(a),
@@ -1707,11 +1822,17 @@ pub const Engine = struct {
             .ms_per_token = decode_ms / @as(f64, @floatFromInt(@max(total, 1))),
             .hit_eos = eos,
             .hit_context_limit = !eos and hit_limit,
+            .prefix_saved = e.last_prefix_saved,
             .spec_proposed = proposed,
             .spec_accepted = accepted,
             .spec_rounds = rounds,
             .spec_pos_reached = pos_reached,
         };
+    }
+
+    /// 预填充完成、首 token 采样后通知 HTTP 服务层，打印“生成开始”日志。
+    fn reportPrefill(e: *Engine, ms: f64) void {
+        if (e.prefill_cb) |cb| cb(e.prefill_ctx, ms);
     }
 
     pub fn generate(
@@ -1733,17 +1854,27 @@ pub const Engine = struct {
         n: usize,
         progress: ?*const fn (?*anyopaque, u32) void,
         ctx: ?*anyopaque,
-        halt: ?*const bool,
+        halt: ?*const common.Cancel,
     ) !common.GenResult {
         const io = e.io;
+        // 带输入行的请求包含视觉 embedding，输入与 token id 不再一一对应。
+        e.invalidatePrefix();
         const start_ts = Io.Clock.Timestamp.now(io, .awake);
-        if (rows.len != 0) {
-            _ = e.prefillRows(prompt, rows);
-        } else {
-            _ = e.prefill(prompt);
+        const pre = e.runChunksRowsCancel(prompt, rows, 0, halt);
+        if (pre.cancelled or pre.written != prompt.len) {
+            const ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
+            return .{
+                .tokens = try a.alloc(u32, 0),
+                .prefill_ms = ms,
+                .decode_ms = 0,
+                .ms_per_token = 0,
+                .hit_eos = false,
+                .hit_context_limit = false,
+            };
         }
         var next: u32 = e.sample();
         const mid_ts = Io.Clock.Timestamp.now(io, .awake);
+        e.reportPrefill(@as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6);
         var gen: std.ArrayList(u32) = .empty;
         errdefer gen.deinit(a);
         var pos: usize = prompt.len;
@@ -1751,6 +1882,7 @@ pub const Engine = struct {
         var hit_limit = false;
         var gen_ns: i96 = 0;
         while (gen.items.len < n) {
+            if (common.cancelled(halt)) break;
             if (pos >= e.limit) {
                 hit_limit = true;
                 break;
@@ -1763,7 +1895,7 @@ pub const Engine = struct {
             try gen.append(a, next);
             if (progress) |cb| cb(ctx, next);
             if (gen.items.len == n) break;
-            if (halt) |h| if (h.*) break;
+            if (common.cancelled(halt)) break;
             const t0 = Io.Clock.Timestamp.now(io, .awake);
             e.step(next, @intCast(pos));
             next = e.sample();
@@ -1783,6 +1915,90 @@ pub const Engine = struct {
         };
     }
 
+    /// 纯文本请求的普通解码路径，复用上一次请求留下的 KV 前缀。
+    fn generatePlainCached(
+        e: *Engine,
+        a: std.mem.Allocator,
+        prompt: []const u32,
+        n: usize,
+        progress: ?*const fn (?*anyopaque, u32) void,
+        ctx: ?*anyopaque,
+        halt: ?*const common.Cancel,
+    ) !common.GenResult {
+        const io = e.io;
+        const start_ts = Io.Clock.Timestamp.now(io, .awake);
+        const hit: usize = e.prefixHit(prompt);
+        if (hit > 0) {
+            e.truncatePrefix(hit);
+        } else {
+            e.invalidatePrefix();
+        }
+        const suffix = prompt[hit..];
+        const pre = e.runChunksRowsCancel(suffix, &.{}, @intCast(hit), halt);
+        if (prefix_cache_enabled and pre.written > 0) {
+            try e.appendPrefix(suffix[0..pre.written]);
+        }
+        e.last_prefix_hit = hit;
+        e.last_prefix_saved = if (prefix_cache_enabled) e.prefix_len else 0;
+        const prefill_ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
+        e.reportPrefill(prefill_ms);
+        if (pre.cancelled or pre.written != suffix.len) {
+            return .{
+                .tokens = try a.alloc(u32, 0),
+                .prefill_ms = prefill_ms,
+                .decode_ms = 0,
+                .ms_per_token = 0,
+                .hit_eos = false,
+                .hit_context_limit = false,
+                .prefix_hit = hit,
+                .prefix_saved = e.last_prefix_saved,
+            };
+        }
+
+        var next: u32 = e.sample();
+        var gen: std.ArrayList(u32) = .empty;
+        errdefer gen.deinit(a);
+        var pos: usize = prompt.len;
+        var eos = false;
+        var hit_limit = false;
+        var gen_ns: i96 = 0;
+        while (gen.items.len < n) {
+            if (common.cancelled(halt)) break;
+            if (pos >= e.limit) {
+                hit_limit = true;
+                break;
+            }
+            if (e.cfg.isStop(next)) {
+                if (next == e.cfg.eot_token_id) if (progress) |cb| cb(ctx, next);
+                eos = true;
+                break;
+            }
+            try gen.append(a, next);
+            if (progress) |cb| cb(ctx, next);
+            if (common.cancelled(halt)) break;
+            if (gen.items.len == n) break;
+            const t0 = Io.Clock.Timestamp.now(io, .awake);
+            e.step(next, @intCast(pos));
+            if (prefix_cache_enabled) try e.recordPrefixStep(next, pos);
+            next = e.sample();
+            gen_ns += t0.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
+            pos += 1;
+        }
+        const decode_ms: f64 = @as(f64, @floatFromInt(gen_ns)) / 1e6;
+        const total = gen.items.len;
+        e.last_prefix_saved = if (prefix_cache_enabled) e.prefix_len else 0;
+        return .{
+            .tokens = try gen.toOwnedSlice(a),
+            .prefill_ms = prefill_ms,
+            .decode_ms = decode_ms,
+            .ms_per_token = if (total > 0) decode_ms / @as(f64, @floatFromInt(total)) else 0,
+            .hit_eos = eos,
+            .hit_context_limit = hit_limit,
+            .prefix_hit = hit,
+            .prefix_saved = e.last_prefix_saved,
+        };
+    }
+
     pub fn generateRows(
         e: *Engine,
         a: std.mem.Allocator,
@@ -1792,7 +2008,7 @@ pub const Engine = struct {
         n: usize,
         on_token: ?*const fn (?*anyopaque, u32) void,
         ctx: ?*anyopaque,
-        halt: ?*const bool,
+        halt: ?*const common.Cancel,
     ) !common.GenResult {
         _ = next_position;
         if (rows.len != 0) {
@@ -1803,13 +2019,18 @@ pub const Engine = struct {
         }
         if (e.draft != null and e.sampler.temperature <= 0) {
             if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
+            // 草稿路径不保存 draft 逐槽状态；命中 target 前缀时直接用普通缓存
+            // 路径跳过已计算前缀，避免重跑整段 prefill。
+            if (rows.len == 0 and e.prefixHit(prompt) > 0)
+                return e.generatePlainCached(a, prompt, n, on_token, ctx, halt);
             return e.generateDraft(a, prompt, rows, n, on_token, ctx, halt);
         }
         if (rows.len != 0) {
             if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
             return e.generatePlainRows(a, prompt, rows, n, on_token, ctx, halt);
         }
-        return common.generateUntil(e.driver(), a, e.io, prompt, n, on_token, ctx, halt);
+        if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
+        return e.generatePlainCached(a, prompt, n, on_token, ctx, halt);
     }
 };
 
@@ -2916,6 +3137,40 @@ test "muse_glimmer: CUDA 前向与 CPU 对拍，单卡上 3-stage 流水线与�
     defer a.free(lg_pipe_step);
     readLogits(&pipe_e, lg_pipe_step);
     for (lg_pipe_step, lg_dev) |g, w| try testing.expect(@abs(g - w) <= 5e-3 + 5e-3 * @abs(w));
+}
+
+test "muse_glimmer: 前缀缓存命中后的生成与全量预填充一致" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try Tiny.init(a);
+    defer t.deinit(a);
+    try t.write(a, tmp.dir, io);
+
+    var arena_a = std.heap.ArenaAllocator.init(a);
+    defer arena_a.deinit();
+    var cached: Engine = undefined;
+    try openTinyEngine(&cached, arena_a.allocator(), io, tmp.dir);
+    defer cached.deinit();
+
+    var arena_b = std.heap.ArenaAllocator.init(a);
+    defer arena_b.deinit();
+    var fresh: Engine = undefined;
+    try openTinyEngine(&fresh, arena_b.allocator(), io, tmp.dir);
+    defer fresh.deinit();
+
+    var req_arena = std.heap.ArenaAllocator.init(a);
+    defer req_arena.deinit();
+    const req_a = req_arena.allocator();
+    const p1 = [_]u32{ 1, 4, 2, 7, 3, 5 };
+    const p2 = [_]u32{ 1, 4, 2, 7, 3, 5, 6, 9 };
+    const first = try cached.generate(req_a, &p1, 4, null, null);
+    try testing.expect(first.tokens.len > 0);
+    const second = try cached.generate(req_a, &p2, 6, null, null);
+    try testing.expect(second.prefix_hit >= p1.len);
+    const baseline = try fresh.generate(req_a, &p2, 6, null, null);
+    try testing.expectEqualSlices(u32, baseline.tokens, second.tokens);
 }
 
 test "muse_glimmer: 默认上下文按显存/槽位/模型上限估算" {
