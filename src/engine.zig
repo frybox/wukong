@@ -125,6 +125,7 @@ pub const Engine = union(Architecture) {
             },
         }
         switch (self.*) {
+            .muse_glimmer => |*e| e.setSampling(opts.sampling),
             inline else => |*e| e.sampler = Sampler.init(opts.sampling),
         }
         if (opts.adapter_path) |adapter_path| {
@@ -239,8 +240,47 @@ pub const Engine = union(Architecture) {
     /// 交互中修改采样参数后重置采样器。
     pub fn setSampling(self: *Engine, cfg: Sampler.Config) void {
         switch (self.*) {
+            .muse_glimmer => |*e| e.setSampling(cfg),
             inline else => |*e| e.sampler = Sampler.init(cfg),
         }
+    }
+
+    /// 并发槽位数；只有 muse_glimmer 支持多槽，其它引擎恒为 1。
+    pub fn slotCount(self: *Engine) usize {
+        return switch (self.*) {
+            .muse_glimmer => |*e| e.slotCount(),
+            else => 1,
+        };
+    }
+
+    /// 设置指定槽的采样参数（非多槽引擎只接受槽 0）。
+    pub fn setSlotSampling(self: *Engine, slot: usize, cfg: Sampler.Config) void {
+        switch (self.*) {
+            .muse_glimmer => |*e| e.setSlotSampling(slot, cfg),
+            else => {
+                std.debug.assert(slot == 0);
+                self.setSampling(cfg);
+            }
+        }
+    }
+
+    /// 在指定槽上生成（非多槽引擎只接受槽 0，走普通 `generateRows`）。
+    pub fn generateRowsSlot(self: *Engine, a: std.mem.Allocator, prompt: []const u32, rows: []const common.InputRow, next_position: u32, n: usize, on_token: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const common.Cancel, slot: usize) !common.GenResult {
+        return switch (self.*) {
+            .muse_glimmer => |*e| e.generateRowsSlot(a, prompt, rows, next_position, n, on_token, ctx, halt, slot),
+            .qwen3 => |*e| {
+                std.debug.assert(slot == 0);
+                return common.generateUntil(e.driver(), a, e.io, prompt, n, on_token, ctx, halt);
+            },
+            .qwen35 => |*e| {
+                std.debug.assert(slot == 0);
+                return e.generateRows(a, prompt, rows, next_position, n, on_token, ctx, halt);
+            },
+            inline .qwen4exp, .inkling2_loop, .deepseek41 => |*e| {
+                std.debug.assert(slot == 0);
+                return e.generateRows(a, prompt, rows, next_position, n, on_token, ctx, halt);
+            },
+        };
     }
 
     pub fn deinit(self: *Engine) void {

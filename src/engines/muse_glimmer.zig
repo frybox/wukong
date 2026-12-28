@@ -454,6 +454,9 @@ const Job = struct {
     tokens: []u32,
     n: usize = 0,
     pos0: u32 = 0,
+    /// 执行此作业的并发槽位。stage 线程串行处理作业，KV 与采样器按
+    /// 槽位隔离后，不同槽的作业可以在流水线间交错而不互相覆盖。
+    slot: usize = 0,
     want_logits: bool = false,
     /// 验证批：对全部 `n` 行写 logits 到 `Stage.logits_rows`（草稿验证用）。
     all_logits: bool = false,
@@ -588,6 +591,12 @@ const Stage = struct {
 
     logits: Buf = Buf.empty,
     sample_scratch: Buf = Buf.empty,
+    /// 多槽：末 stage 每槽一份 logits 与采样 scratch，作业完成时把
+    /// `logits` 搬运到本槽的缓冲，采样才不会被另一槽的作业覆盖。
+    logits_by_slot: []Buf = &.{},
+    sample_scratches: []Buf = &.{},
+    /// 搬运 logits 时的 host 中转（仅 `num_slots > 1` 时使用）。
+    logits_relay: []f32 = &.{},
     /// 草稿验证：全部行的 logits 与归一化行（`verify_rows * vocab/hidden`）。
     logits_rows: Buf = Buf.empty,
     norm_rows: Buf = Buf.empty,
@@ -606,16 +615,30 @@ const Stage = struct {
 /// 是否启用 Muse 跨请求前缀复用；`WUKONG_NO_PREFIX_CACHE` 可关闭。
 pub var prefix_cache_enabled = true;
 
+/// 一个并发槽位的独立状态：采样器、前缀复用序列与预填充回调。
+/// 槽的 KV 区域在每个 stage 的 `kv` 数组里按槽隔离（`kv[slot * n_local + li]`）。
+const SlotState = struct {
+    sampler: sampler.Sampler = sampler.Sampler.init(.{}),
+    /// HTTP 服务层登记的预填充完成回调（`Job.onPrefill`），其它入口保持 null。
+    prefill_cb: ?*const fn (?*anyopaque, f64) void = null,
+    prefill_ctx: ?*anyopaque = null,
+    /// 前缀复用的 token 序列与有效 KV 长度。
+    prefix_tokens: std.ArrayList(u32) = .empty,
+    prefix_len: usize = 0,
+    last_prefix_hit: usize = 0,
+    last_prefix_saved: usize = 0,
+};
+
 pub const Engine = struct {
     alloc: std.mem.Allocator,
     cfg: Config = .{},
     loaded: *model_source.ModelSource.Loaded = undefined,
     loaded_valid: bool = false,
     io: Io = undefined,
-    /// HTTP 服务层登记的预填充完成回调（`Job.onPrefill`），其它入口保持 null。
-    prefill_cb: ?*const fn (?*anyopaque, f64) void = null,
-    prefill_ctx: ?*anyopaque = null,
-    sampler: sampler.Sampler = sampler.Sampler.init(.{}),
+    /// 并发槽位数（`LoadOptions.slots`，默认 1）。stage 线程串行处理
+    /// 作业，槽之间只通过 KV、采样器、前缀与完成队列隔离。
+    num_slots: usize = 1,
+    slot_states: []SlotState = &.{},
     /// 上下文上限（KV cache 深度），与 `common.Driver.max_seq` 一致。
     limit: usize = 0,
     max_seq: usize = 0,
@@ -629,16 +652,11 @@ pub const Engine = struct {
     // 未指定时短链使用 DFlash，连续命中原文的区段可用满整个验证块。
     draft_max: ?usize = null,
 
-    /// 前缀复用的 token 序列与有效 KV 长度。服务端一次只执行一个请求，
-    /// 单个前缀槽已经覆盖 Grok 这类连续多轮请求。
-    prefix_tokens: std.ArrayList(u32) = .empty,
-    prefix_len: usize = 0,
-    last_prefix_hit: usize = 0,
-    last_prefix_saved: usize = 0,
-
     jobs: []*Job = &.{},
     free_q: JobQueue = undefined,
-    done_q: JobQueue = undefined,
+    /// 每个槽独立的完成队列：调用线程只等待自己槽的作业，多个槽
+    /// 并发生成时不会互相取走对方的完成作业。
+    done_qs: []JobQueue = &.{},
 
     // host 侧回退（embed / lm_head 放不进显存时）
     host_cpu: ?*backend_cpu.CpuBackend = null,
@@ -646,9 +664,10 @@ pub const Engine = struct {
     host_embed: ?LinearW = null,
     host_head: ?LinearW = null,
     head_host_row: []f32 = &.{},
-    head_host_logits: []f32 = &.{},
-    head_host_scratch: []f32 = &.{},
-    /// 采样用的 logits 区域：末 stage 的设备缓冲，或 head 在 host 时的 host 数组。
+    /// 多槽：head 在 host 时每槽一份 logits 与采样 scratch。
+    head_host_logits_by_slot: [][]f32 = &.{},
+    head_host_scratch_by_slot: [][]f32 = &.{},
+    /// 采样用的 logits 区域（单槽时别名末 stage 的设备缓冲）。
     logits_buf: Buf = Buf.empty,
     prof: bool = false,
 
@@ -792,6 +811,14 @@ pub const Engine = struct {
         opts: LoadOptions,
     ) !void {
         e.* = .{ .alloc = alloc, .io = io, .kind = kind, .kv_type = kv_type };
+        e.num_slots = if (opts.slots == 0) 1 else opts.slots;
+        e.slot_states = try alloc.alloc(SlotState, e.num_slots);
+        @memset(e.slot_states, .{});
+        errdefer {
+            for (e.slot_states) |*s| s.prefix_tokens.deinit(alloc);
+            alloc.free(e.slot_states);
+            e.slot_states = &.{};
+        }
         const loaded_source = try model_source.load(alloc, io, path);
         const loaded_ptr = try alloc.create(model_source.ModelSource.Loaded);
         loaded_ptr.* = loaded_source;
@@ -1039,9 +1066,13 @@ pub const Engine = struct {
                 e.host_head = try he.loadLinear("output.weight");
                 try he.allocScratch(hidden);
                 e.head_host_row = try alloc.alloc(f32, hidden);
-                e.head_host_logits = try alloc.alloc(f32, cfg.vocab);
-                e.head_host_scratch = try alloc.alloc(f32, cfg.vocab);
-                e.logits_buf = Buf.wrap(e.head_host_logits);
+                e.head_host_logits_by_slot = try alloc.alloc([]f32, e.num_slots);
+                e.head_host_scratch_by_slot = try alloc.alloc([]f32, e.num_slots);
+                for (0..e.num_slots) |si| {
+                    e.head_host_logits_by_slot[si] = try alloc.alloc(f32, cfg.vocab);
+                    e.head_host_scratch_by_slot[si] = try alloc.alloc(f32, cfg.vocab);
+                }
+                e.logits_buf = Buf.wrap(e.head_host_logits_by_slot[0]);
             }
         }
         if (e.logits_buf.len == 0) {
@@ -1054,7 +1085,8 @@ pub const Engine = struct {
         const hidden_job: usize = cfg.hidden;
         const queue_cap: usize = if (n_stages > 1) 2 else 1;
         for (e.stages) |s| s.queue_cap = queue_cap;
-        const pool_size = n_stages * (queue_cap + 1) + 2;
+        // 多槽时每个槽都可能同时在途一组作业，作业池按槽数放大。
+        const pool_size = e.num_slots * (n_stages * (queue_cap + 1) + 2);
         e.jobs = try alloc.alloc(*Job, pool_size);
         @memset(e.jobs, undefined);
         var njobs_built: usize = 0;
@@ -1076,10 +1108,19 @@ pub const Engine = struct {
             njobs_built = i + 1;
         }
         e.free_q = try JobQueue.init(alloc, io, pool_size);
-        e.done_q = try JobQueue.init(alloc, io, pool_size);
-        errdefer {
-            e.free_q.deinit(alloc);
-            e.done_q.deinit(alloc);
+        errdefer e.free_q.deinit(alloc);
+        {
+            var done_built: usize = 0;
+            e.done_qs = try alloc.alloc(JobQueue, e.num_slots);
+            errdefer {
+                for (e.done_qs[0..done_built]) |*q| q.deinit(alloc);
+                alloc.free(e.done_qs);
+                e.done_qs = &.{};
+            }
+            for (e.done_qs) |*q| {
+                q.* = try JobQueue.init(alloc, io, pool_size);
+                done_built += 1;
+            }
         }
         for (e.jobs) |j| e.free_q.push(j);
 
@@ -1107,17 +1148,22 @@ pub const Engine = struct {
         }
         e.host_exec = null;
         if (e.head_host_row.len != 0) e.alloc.free(e.head_host_row);
-        if (e.head_host_logits.len != 0) e.alloc.free(e.head_host_logits);
-        if (e.head_host_scratch.len != 0) e.alloc.free(e.head_host_scratch);
+        for (e.head_host_logits_by_slot) |v| e.alloc.free(v);
+        for (e.head_host_scratch_by_slot) |v| e.alloc.free(v);
+        if (e.head_host_logits_by_slot.len != 0) {
+            e.alloc.free(e.head_host_logits_by_slot);
+            e.alloc.free(e.head_host_scratch_by_slot);
+            e.head_host_logits_by_slot = &.{};
+            e.head_host_scratch_by_slot = &.{};
+        }
         e.head_host_row = &.{};
-        e.head_host_logits = &.{};
-        e.head_host_scratch = &.{};
     }
 
     /// 加载 DFlash2 草稿（`--dspark`）。只支持单 stage 且 embed / head 都在
     /// 该 stage 设备上（草稿要复用 target 的 token_embd 与 lm_head）。
     pub fn loadDraft(e: *Engine, path: []const u8, threads: usize) !void {
         if (e.draft != null) return error.DraftAlreadyLoaded;
+        if (e.num_slots > 1) return error.UnsupportedDraftLayout;
         if (e.stages.len != 1) return error.UnsupportedDraftLayout;
         const st = e.stages[0];
         if (st.embed == null or st.output_weight == null) return error.UnsupportedDraftLayout;
@@ -1150,7 +1196,11 @@ pub const Engine = struct {
 
     pub fn deinit(e: *Engine) void {
         e.stopThreads();
-        e.prefix_tokens.deinit(e.alloc);
+        for (e.slot_states) |*s| s.prefix_tokens.deinit(e.alloc);
+        if (e.slot_states.len != 0) {
+            e.alloc.free(e.slot_states);
+            e.slot_states = &.{};
+        }
         if (e.jobs.len != 0) {
             for (e.jobs) |j| {
                 e.alloc.free(j.tokens);
@@ -1162,7 +1212,11 @@ pub const Engine = struct {
         }
         if (e.free_q.items.len != 0) {
             e.free_q.deinit(e.alloc);
-            e.done_q.deinit(e.alloc);
+            for (e.done_qs) |*q| q.deinit(e.alloc);
+            if (e.done_qs.len != 0) {
+                e.alloc.free(e.done_qs);
+                e.done_qs = &.{};
+            }
         }
         if (e.stages.len != 0) {
             for (e.stages) |s| {
@@ -1245,7 +1299,9 @@ pub const Engine = struct {
         }
         const n_local: usize = st.layer_end - st.layer_begin;
         st.layers = try a.alloc(LayerWeights, n_local);
-        st.kv = try a.alloc(backend.KvRegion, n_local);
+        // 每槽一份 KV 区域：kv[slot * n_local + li]。
+        const n_kv_regions: usize = e.num_slots * n_local;
+        st.kv = try a.alloc(backend.KvRegion, n_kv_regions);
         for (0..n_local) |li| {
             const g_layer = st.layer_begin + @as(u32, @intCast(li));
             var b: [96]u8 = undefined;
@@ -1272,7 +1328,9 @@ pub const Engine = struct {
                 .ffn_up = try ex.loadLinear(nm.f(&b, "blk.{d}.ffn_up.weight", g_layer)),
                 .ffn_down = try ex.loadLinear(nm.f(&b, "blk.{d}.ffn_down.weight", g_layer)),
             };
-            st.kv[li] = try ex.allocKv(kv_dim, e.max_seq);
+            for (0..e.num_slots) |si| {
+                st.kv[si * n_local + li] = try ex.allocKv(kv_dim, e.max_seq);
+            }
         }
 
         // 缓冲
@@ -1308,8 +1366,18 @@ pub const Engine = struct {
         if (st.has_head) {
             st.logits = try ex.allocBuf(vocab);
             st.sample_scratch = try ex.allocBuf(vocab);
+            if (e.num_slots > 1) {
+                st.logits_by_slot = try a.alloc(Buf, e.num_slots);
+                st.sample_scratches = try a.alloc(Buf, e.num_slots);
+                for (0..e.num_slots) |si| {
+                    st.logits_by_slot[si] = try ex.allocBuf(vocab);
+                    st.sample_scratches[si] = try ex.allocBuf(vocab);
+                }
+                st.logits_relay = try a.alloc(f32, vocab);
+            }
         }
-        st.in_q = try JobQueue.init(a, e.io, @max(st.queue_cap, 1));
+        // 多槽时每个槽都可能同时有作业在途，输入队列按槽数放宽。
+        st.in_q = try JobQueue.init(a, e.io, @max(st.queue_cap * e.num_slots, 1));
     }
 
     fn deinitStage(e: *Engine, st: *Stage) void {
@@ -1335,36 +1403,41 @@ pub const Engine = struct {
     // KV 按绝对位置寻址，保留上一请求实际写入的 token 序列 `prefix_tokens`。
     // 下一次请求若共享前缀，只需从命中位置之后 prefill；旧的尾部行会被覆盖。
 
-    fn invalidatePrefix(e: *Engine) void {
-        e.prefix_len = 0;
-        e.prefix_tokens.clearRetainingCapacity();
+    fn invalidatePrefix(e: *Engine, slot: usize) void {
+        const s = &e.slot_states[slot];
+        s.prefix_len = 0;
+        s.prefix_tokens.clearRetainingCapacity();
     }
 
-    fn prefixHit(e: *Engine, prompt: []const u32) usize {
-        if (!prefix_cache_enabled or e.prefix_len == 0 or prompt.len < 2) return 0;
-        const limit = @min(@min(e.prefix_len, prompt.len - 1), e.prefix_tokens.items.len);
+    fn prefixHit(e: *Engine, slot: usize, prompt: []const u32) usize {
+        const s = &e.slot_states[slot];
+        if (!prefix_cache_enabled or s.prefix_len == 0 or prompt.len < 2) return 0;
+        const limit = @min(@min(s.prefix_len, prompt.len - 1), s.prefix_tokens.items.len);
         var i: usize = 0;
-        while (i < limit and e.prefix_tokens.items[i] == prompt[i]) : (i += 1) {}
+        while (i < limit and s.prefix_tokens.items[i] == prompt[i]) : (i += 1) {}
         return i;
     }
 
-    fn truncatePrefix(e: *Engine, len: usize) void {
-        if (len < e.prefix_tokens.items.len) e.prefix_tokens.items.len = len;
-        e.prefix_len = len;
+    fn truncatePrefix(e: *Engine, slot: usize, len: usize) void {
+        const s = &e.slot_states[slot];
+        if (len < s.prefix_tokens.items.len) s.prefix_tokens.items.len = len;
+        s.prefix_len = len;
     }
 
-    fn appendPrefix(e: *Engine, tokens: []const u32) !void {
-        try e.prefix_tokens.appendSlice(e.alloc, tokens);
-        e.prefix_len = e.prefix_tokens.items.len;
+    fn appendPrefix(e: *Engine, slot: usize, tokens: []const u32) !void {
+        const s = &e.slot_states[slot];
+        try s.prefix_tokens.appendSlice(e.alloc, tokens);
+        s.prefix_len = s.prefix_tokens.items.len;
     }
 
-    fn recordPrefixStep(e: *Engine, token: u32, pos: usize) !void {
-        if (e.prefix_tokens.items.len != pos) {
-            e.invalidatePrefix();
+    fn recordPrefixStep(e: *Engine, slot: usize, token: u32, pos: usize) !void {
+        const s = &e.slot_states[slot];
+        if (s.prefix_tokens.items.len != pos) {
+            e.invalidatePrefix(slot);
             return;
         }
-        try e.prefix_tokens.append(e.alloc, token);
-        e.prefix_len = e.prefix_tokens.items.len;
+        try s.prefix_tokens.append(e.alloc, token);
+        s.prefix_len = s.prefix_tokens.items.len;
     }
 
     const PrefillOutcome = struct { written: usize, cancelled: bool };
@@ -1373,11 +1446,11 @@ pub const Engine = struct {
     /// 多块时前面的块 `want_logits=false`（末 stage 做完层后直接回收作业），
     /// 只有最后一块进入 `done_q`。
     fn runChunks(e: *Engine, tokens: []const u32, pos0: u32) void {
-        _ = e.runChunksRowsCancel(tokens, &.{}, pos0, null);
+        _ = e.runChunksRowsCancel(tokens, &.{}, pos0, 0, null);
     }
 
     fn runChunksRows(e: *Engine, tokens: []const u32, rows: []const common.InputRow, pos0: u32) void {
-        _ = e.runChunksRowsCancel(tokens, rows, pos0, null);
+        _ = e.runChunksRowsCancel(tokens, rows, pos0, 0, null);
     }
 
     /// 取消时已有作业全部是不带 logits 的中间块；等它们回到 free_q 再返回，
@@ -1399,6 +1472,7 @@ pub const Engine = struct {
         tokens: []const u32,
         rows: []const common.InputRow,
         pos0: u32,
+        slot: usize,
         cancel: ?*const common.Cancel,
     ) PrefillOutcome {
         if (tokens.len == 0) return .{ .written = 0, .cancelled = common.cancelled(cancel) };
@@ -1414,6 +1488,7 @@ pub const Engine = struct {
                 break;
             }
             j.n = n;
+            j.slot = slot;
             j.pos0 = pos0 + @as(u32, @intCast(i));
             j.want_logits = (i + n == tokens.len);
             j.all_logits = false;
@@ -1429,15 +1504,16 @@ pub const Engine = struct {
             e.drainInFlight();
             return .{ .written = i, .cancelled = true };
         }
-        const done = e.done_q.pop().?;
+        const done = e.done_qs[slot].pop().?;
         e.free_q.push(done);
         return .{ .written = i, .cancelled = common.cancelled(cancel) };
     }
 
-    fn runDecode(e: *Engine, token: u32, pos: u32) void {
+    fn runDecode(e: *Engine, token: u32, pos: u32, slot: usize) void {
         const host_embed = e.kind != .cpu and e.plan.embed_stage == null;
         const j = e.free_q.pop().?;
         j.n = 1;
+        j.slot = slot;
         j.pos0 = pos;
         j.want_logits = true;
         j.all_logits = false;
@@ -1446,41 +1522,62 @@ pub const Engine = struct {
         j.tokens[0] = token;
         if (host_embed) hostEmbedJob(e, j);
         e.stages[0].in_q.push(j);
-        const done = e.done_q.pop().?;
+        const done = e.done_qs[slot].pop().?;
         e.free_q.push(done);
     }
 
+    /// 本槽当前 logits：单槽时用末 stage 的共享缓冲，多槽时用本槽的
+    /// 搬运缓冲；head 在 host 时用本槽的 host 数组。
+    fn logitsBufFor(e: *Engine, slot: usize) Buf {
+        if (e.kind != .cpu and e.plan.head_stage == null) return Buf.wrap(e.head_host_logits_by_slot[slot]);
+        const last = e.stages[e.stages.len - 1];
+        return if (e.num_slots > 1) last.logits_by_slot[slot] else e.logits_buf;
+    }
+
+    fn sampleScratchFor(e: *Engine, slot: usize) Buf {
+        if (e.kind != .cpu and e.plan.head_stage == null) return Buf.wrap(e.head_host_scratch_by_slot[slot]);
+        const last = e.stages[e.stages.len - 1];
+        return if (e.num_slots > 1) last.sample_scratches[slot] else last.sample_scratch;
+    }
+
     pub fn prefill(e: *Engine, prompt: []const u32) Buf {
-        e.runChunks(prompt, 0);
-        return e.logits_buf;
+        _ = e.runChunksRowsCancel(prompt, &.{}, 0, 0, null);
+        return e.logitsBufFor(0);
     }
 
     pub fn prefillRows(e: *Engine, prompt: []const u32, rows: []const common.InputRow) Buf {
-        e.runChunksRows(prompt, rows, 0);
-        return e.logits_buf;
+        _ = e.runChunksRowsCancel(prompt, rows, 0, 0, null);
+        return e.logitsBufFor(0);
     }
 
     pub fn step(e: *Engine, token: u32, pos: u32) void {
-        e.runDecode(token, pos);
+        e.runDecode(token, pos, 0);
+    }
+
+    pub fn stepSlot(e: *Engine, token: u32, pos: u32, slot: usize) void {
+        e.runDecode(token, pos, slot);
     }
 
     /// 从当前 logits 采样（末 stage 的设备采样器，或 head 在 host 时的 CPU 采样器）。
     pub fn sample(e: *Engine) u32 {
+        return e.sampleSlot(0);
+    }
+
+    pub fn sampleSlot(e: *Engine, slot: usize) u32 {
+        const sp = &e.slot_states[slot].sampler;
         if (e.kind != .cpu and e.plan.head_stage == null) {
             const he = e.host_exec.?;
-            const hlog = Buf.wrap(e.head_host_logits);
-            const hscr = Buf.wrap(e.head_host_scratch);
-            _ = he.sample(.{}, hlog, hscr, &e.sampler);
-            return he.sampledToken(&e.sampler);
+            _ = he.sample(.{}, e.logitsBufFor(slot), e.sampleScratchFor(slot), sp);
+            return he.sampledToken(sp);
         }
         const last = e.stages[e.stages.len - 1];
-        _ = last.exec.sample(.{}, e.logits_buf, last.sample_scratch, &e.sampler);
-        return last.exec.sampledToken(&e.sampler);
+        _ = last.exec.sample(.{}, e.logitsBufFor(slot), e.sampleScratchFor(slot), sp);
+        return last.exec.sampledToken(sp);
     }
 
     pub fn argmax(e: *Engine) u32 {
         if (e.kind != .cpu and e.plan.head_stage == null) {
-            const lg = e.head_host_logits;
+            const lg = e.head_host_logits_by_slot[0];
             var best: u32 = 0;
             var bv: f32 = -std.math.inf(f32);
             for (lg, 0..) |v, i| {
@@ -1492,7 +1589,7 @@ pub const Engine = struct {
             return best;
         }
         const last = e.stages[e.stages.len - 1];
-        return last.exec.argmax(.{}, e.logits_buf);
+        return last.exec.argmax(.{}, e.logitsBufFor(0));
     }
 
     pub fn driver(e: *Engine) common.Driver {
@@ -1538,6 +1635,7 @@ pub const Engine = struct {
         if (rows == 0 or rows > st.verify_rows or rows > y.len) return error.InvalidBatchSize;
         const j = e.free_q.pop() orelse return error.JobPoolExhausted;
         j.n = rows;
+        j.slot = 0;
         j.pos0 = @intCast(pos0);
         j.want_logits = true;
         j.all_logits = true;
@@ -1545,7 +1643,7 @@ pub const Engine = struct {
         j.input_rows = &.{};
         @memcpy(j.tokens[0..rows], tokens);
         st.in_q.push(j);
-        const done = e.done_q.pop() orelse return error.JobPoolExhausted;
+        const done = e.done_qs[0].pop() orelse return error.JobPoolExhausted;
         e.free_q.push(done);
         const logits = st.logits_rows.span(0, rows * e.cfg.vocab);
         if (gaps) |out| {
@@ -1617,17 +1715,18 @@ pub const Engine = struct {
         progress: ?*const fn (?*anyopaque, u32) void,
         ctx: ?*anyopaque,
         halt: ?*const common.Cancel,
+        slot: usize,
     ) !common.GenResult {
         const io = e.io;
         const dr = e.draft.?;
         const st = e.stages[0];
         // 草稿路径的验证批会写未提交的尾部行；本请求内缓存无效，结束时按
         // 实际已提交前缀重建。后续请求命中该前缀时走 generatePlainCached。
-        e.invalidatePrefix();
-        e.last_prefix_hit = 0;
-        e.last_prefix_saved = 0;
+        e.invalidatePrefix(slot);
+        e.slot_states[slot].last_prefix_hit = 0;
+        e.slot_states[slot].last_prefix_saved = 0;
         const start_ts = Io.Clock.Timestamp.now(io, .awake);
-        const pre = e.runChunksRowsCancel(prompt, rows, 0, halt);
+        const pre = e.runChunksRowsCancel(prompt, rows, 0, slot, halt);
         if (pre.cancelled or pre.written != prompt.len) {
             const ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
             return .{
@@ -1639,9 +1738,9 @@ pub const Engine = struct {
                 .hit_context_limit = false,
             };
         }
-        var next: u32 = e.sample();
+        var next: u32 = e.sampleSlot(slot);
         const mid_ts = Io.Clock.Timestamp.now(io, .awake);
-        e.reportPrefill(@as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6);
+        e.reportPrefill(slot, @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6);
 
         var gen: std.ArrayList(u32) = .empty;
         errdefer gen.deinit(a);
@@ -1704,11 +1803,11 @@ pub const Engine = struct {
             const max_chain = @min(room, n - gen.items.len, e.draft_max orelse lookup_limit);
             if (max_chain == 0) {
                 // 上下文只剩最后一个位置：退化为单 token step（仍要更新草稿上下文）。
-                e.step(next, @intCast(pos0));
+                e.stepSlot(next, @intCast(pos0), slot);
                 dr.ingest(pos0, 0, 1) catch {};
                 committed = gen.items.len;
                 pos0 += 1;
-                next = e.sample();
+                next = e.sampleSlot(slot);
                 continue;
             }
             const t_prop = if (spec_prof) Io.Clock.Timestamp.now(io, .awake) else undefined;
@@ -1728,11 +1827,11 @@ pub const Engine = struct {
             };
             if (spec_prof) ns_prop += t_prop.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             if (k == 0) {
-                e.step(next, @intCast(pos0));
+                e.stepSlot(next, @intCast(pos0), slot);
                 dr.ingest(pos0, 0, 1) catch {};
                 committed = gen.items.len;
                 pos0 += 1;
-                next = e.sample();
+                next = e.sampleSlot(slot);
                 continue;
             }
             inputs[0] = next;
@@ -1808,11 +1907,10 @@ pub const Engine = struct {
             });
         }
         if (prefix_cache_enabled and rows.len == 0 and prompt.len + committed > 0 and prompt.len + committed < e.limit) {
-            e.invalidatePrefix();
-            try e.prefix_tokens.appendSlice(e.alloc, prompt);
-            try e.prefix_tokens.appendSlice(e.alloc, gen.items[0..committed]);
-            e.prefix_len = e.prefix_tokens.items.len;
-            e.last_prefix_saved = e.prefix_len;
+            e.invalidatePrefix(slot);
+            try e.appendPrefix(slot, prompt);
+            try e.appendPrefix(slot, gen.items[0..committed]);
+            e.slot_states[slot].last_prefix_saved = e.slot_states[slot].prefix_len;
         }
         const total = gen.items.len;
         return .{
@@ -1822,7 +1920,7 @@ pub const Engine = struct {
             .ms_per_token = decode_ms / @as(f64, @floatFromInt(@max(total, 1))),
             .hit_eos = eos,
             .hit_context_limit = !eos and hit_limit,
-            .prefix_saved = e.last_prefix_saved,
+            .prefix_saved = e.slot_states[slot].last_prefix_saved,
             .spec_proposed = proposed,
             .spec_accepted = accepted,
             .spec_rounds = rounds,
@@ -1831,8 +1929,35 @@ pub const Engine = struct {
     }
 
     /// 预填充完成、首 token 采样后通知 HTTP 服务层，打印“生成开始”日志。
-    fn reportPrefill(e: *Engine, ms: f64) void {
-        if (e.prefill_cb) |cb| cb(e.prefill_ctx, ms);
+    fn reportPrefill(e: *Engine, slot: usize, ms: f64) void {
+        const s = &e.slot_states[slot];
+        if (s.prefill_cb) |cb| cb(s.prefill_ctx, ms);
+    }
+
+    /// 当前并发槽位数（`LoadOptions.slots`，至少 1）。
+    pub fn slotCount(e: *Engine) usize {
+        return @max(e.num_slots, 1);
+    }
+
+    /// 设置指定槽的采样器（HTTP worker 在每个作业开始时调用）。
+    pub fn setSlotSampling(e: *Engine, slot: usize, cfg: sampler.Sampler.Config) void {
+        e.slot_states[slot].sampler = sampler.Sampler.init(cfg);
+    }
+
+    /// 设置所有槽的采样器（交互式入口的统一采样参数）。
+    pub fn setSampling(e: *Engine, cfg: sampler.Sampler.Config) void {
+        for (0..e.num_slots) |slot| e.setSlotSampling(slot, cfg);
+    }
+
+    /// 设置指定槽的预填充完成回调（HTTP worker 在每个作业开始时登记）。
+    pub fn setSlotPrefillCb(
+        e: *Engine,
+        slot: usize,
+        cb: ?*const fn (?*anyopaque, f64) void,
+        ctx: ?*anyopaque,
+    ) void {
+        e.slot_states[slot].prefill_cb = cb;
+        e.slot_states[slot].prefill_ctx = ctx;
     }
 
     pub fn generate(
@@ -1843,7 +1968,7 @@ pub const Engine = struct {
         on_token: ?*const fn (?*anyopaque, u32) void,
         ctx: ?*anyopaque,
     ) !common.GenResult {
-        return e.generateRows(a, prompt, &.{}, 0, n, on_token, ctx, null);
+        return e.generateRowsSlot(a, prompt, &.{}, 0, n, on_token, ctx, null, 0);
     }
 
     fn generatePlainRows(
@@ -1855,12 +1980,13 @@ pub const Engine = struct {
         progress: ?*const fn (?*anyopaque, u32) void,
         ctx: ?*anyopaque,
         halt: ?*const common.Cancel,
+        slot: usize,
     ) !common.GenResult {
         const io = e.io;
         // 带输入行的请求包含视觉 embedding，输入与 token id 不再一一对应。
-        e.invalidatePrefix();
+        e.invalidatePrefix(slot);
         const start_ts = Io.Clock.Timestamp.now(io, .awake);
-        const pre = e.runChunksRowsCancel(prompt, rows, 0, halt);
+        const pre = e.runChunksRowsCancel(prompt, rows, 0, slot, halt);
         if (pre.cancelled or pre.written != prompt.len) {
             const ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
             return .{
@@ -1872,9 +1998,9 @@ pub const Engine = struct {
                 .hit_context_limit = false,
             };
         }
-        var next: u32 = e.sample();
+        var next: u32 = e.sampleSlot(slot);
         const mid_ts = Io.Clock.Timestamp.now(io, .awake);
-        e.reportPrefill(@as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6);
+        e.reportPrefill(slot, @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6);
         var gen: std.ArrayList(u32) = .empty;
         errdefer gen.deinit(a);
         var pos: usize = prompt.len;
@@ -1897,8 +2023,8 @@ pub const Engine = struct {
             if (gen.items.len == n) break;
             if (common.cancelled(halt)) break;
             const t0 = Io.Clock.Timestamp.now(io, .awake);
-            e.step(next, @intCast(pos));
-            next = e.sample();
+            e.stepSlot(next, @intCast(pos), slot);
+            next = e.sampleSlot(slot);
             gen_ns += t0.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             pos += 1;
         }
@@ -1924,24 +2050,26 @@ pub const Engine = struct {
         progress: ?*const fn (?*anyopaque, u32) void,
         ctx: ?*anyopaque,
         halt: ?*const common.Cancel,
+        slot: usize,
     ) !common.GenResult {
         const io = e.io;
         const start_ts = Io.Clock.Timestamp.now(io, .awake);
-        const hit: usize = e.prefixHit(prompt);
+        const hit: usize = e.prefixHit(slot, prompt);
         if (hit > 0) {
-            e.truncatePrefix(hit);
+            e.truncatePrefix(slot, hit);
         } else {
-            e.invalidatePrefix();
+            e.invalidatePrefix(slot);
         }
         const suffix = prompt[hit..];
-        const pre = e.runChunksRowsCancel(suffix, &.{}, @intCast(hit), halt);
+        const pre = e.runChunksRowsCancel(suffix, &.{}, @intCast(hit), slot, halt);
         if (prefix_cache_enabled and pre.written > 0) {
-            try e.appendPrefix(suffix[0..pre.written]);
+            try e.appendPrefix(slot, suffix[0..pre.written]);
         }
-        e.last_prefix_hit = hit;
-        e.last_prefix_saved = if (prefix_cache_enabled) e.prefix_len else 0;
+        const state = &e.slot_states[slot];
+        state.last_prefix_hit = hit;
+        state.last_prefix_saved = if (prefix_cache_enabled) state.prefix_len else 0;
         const prefill_ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
-        e.reportPrefill(prefill_ms);
+        e.reportPrefill(slot, prefill_ms);
         if (pre.cancelled or pre.written != suffix.len) {
             return .{
                 .tokens = try a.alloc(u32, 0),
@@ -1951,11 +2079,11 @@ pub const Engine = struct {
                 .hit_eos = false,
                 .hit_context_limit = false,
                 .prefix_hit = hit,
-                .prefix_saved = e.last_prefix_saved,
+                .prefix_saved = state.last_prefix_saved,
             };
         }
 
-        var next: u32 = e.sample();
+        var next: u32 = e.sampleSlot(slot);
         var gen: std.ArrayList(u32) = .empty;
         errdefer gen.deinit(a);
         var pos: usize = prompt.len;
@@ -1978,15 +2106,15 @@ pub const Engine = struct {
             if (common.cancelled(halt)) break;
             if (gen.items.len == n) break;
             const t0 = Io.Clock.Timestamp.now(io, .awake);
-            e.step(next, @intCast(pos));
-            if (prefix_cache_enabled) try e.recordPrefixStep(next, pos);
-            next = e.sample();
+            e.stepSlot(next, @intCast(pos), slot);
+            if (prefix_cache_enabled) try e.recordPrefixStep(slot, next, pos);
+            next = e.sampleSlot(slot);
             gen_ns += t0.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             pos += 1;
         }
         const decode_ms: f64 = @as(f64, @floatFromInt(gen_ns)) / 1e6;
         const total = gen.items.len;
-        e.last_prefix_saved = if (prefix_cache_enabled) e.prefix_len else 0;
+        state.last_prefix_saved = if (prefix_cache_enabled) state.prefix_len else 0;
         return .{
             .tokens = try gen.toOwnedSlice(a),
             .prefill_ms = prefill_ms,
@@ -1995,7 +2123,7 @@ pub const Engine = struct {
             .hit_eos = eos,
             .hit_context_limit = hit_limit,
             .prefix_hit = hit,
-            .prefix_saved = e.last_prefix_saved,
+            .prefix_saved = state.last_prefix_saved,
         };
     }
 
@@ -2010,27 +2138,44 @@ pub const Engine = struct {
         ctx: ?*anyopaque,
         halt: ?*const common.Cancel,
     ) !common.GenResult {
+        return e.generateRowsSlot(a, prompt, rows, next_position, n, on_token, ctx, halt, 0);
+    }
+
+    /// 在指定槽生成；调用方（HTTP worker）保证同一槽同时只有一个作业。
+    pub fn generateRowsSlot(
+        e: *Engine,
+        a: std.mem.Allocator,
+        prompt: []const u32,
+        rows: []const common.InputRow,
+        next_position: u32,
+        n: usize,
+        on_token: ?*const fn (?*anyopaque, u32) void,
+        ctx: ?*anyopaque,
+        halt: ?*const common.Cancel,
+        slot: usize,
+    ) !common.GenResult {
         _ = next_position;
+        std.debug.assert(slot < e.num_slots);
         if (rows.len != 0) {
             if (rows.len != prompt.len) return error.InvalidInputRows;
             for (rows) |row| {
                 if (row.embedding.len != 0 and row.embedding.len != e.cfg.hidden) return error.InvalidEmbeddingWidth;
             }
         }
-        if (e.draft != null and e.sampler.temperature <= 0) {
+        if (e.draft != null and e.slot_states[slot].sampler.temperature <= 0) {
             if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
             // 草稿路径不保存 draft 逐槽状态；命中 target 前缀时直接用普通缓存
             // 路径跳过已计算前缀，避免重跑整段 prefill。
-            if (rows.len == 0 and e.prefixHit(prompt) > 0)
-                return e.generatePlainCached(a, prompt, n, on_token, ctx, halt);
-            return e.generateDraft(a, prompt, rows, n, on_token, ctx, halt);
+            if (rows.len == 0 and e.prefixHit(slot, prompt) > 0)
+                return e.generatePlainCached(a, prompt, n, on_token, ctx, halt, slot);
+            return e.generateDraft(a, prompt, rows, n, on_token, ctx, halt, slot);
         }
         if (rows.len != 0) {
             if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
-            return e.generatePlainRows(a, prompt, rows, n, on_token, ctx, halt);
+            return e.generatePlainRows(a, prompt, rows, n, on_token, ctx, halt, slot);
         }
         if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
-        return e.generatePlainCached(a, prompt, n, on_token, ctx, halt);
+        return e.generatePlainCached(a, prompt, n, on_token, ctx, halt, slot);
     }
 };
 
@@ -2071,20 +2216,30 @@ fn processJob(st: *Stage, job: *Job) void {
     };
     const ntok = @min(rows, backend.ctl_tokens);
     for (0..ntok) |i| ctl.tok[i] = job.tokens[i];
-    if (st.is_last) fillSamplerCtl(&ctl, c.vocab, &e.sampler);
+    if (st.is_last) fillSamplerCtl(&ctl, c.vocab, &e.slot_states[job.slot].sampler);
     const g = backend.StepCtx{ .kind = .decode, .ctl = ctl, .tok_list = job.tokens[0..rows] };
     st.exec.publishCtl(0, ctl);
 
     if (rows == 1) forwardDecode(st, g, job) else forwardChunk(st, g, job);
 
     if (st.is_last) {
-        if (job.want_logits) e.done_q.push(job) else e.free_q.push(job);
+        if (job.want_logits) {
+            // 多槽：先把 logits 搬到本槽的缓冲再报完成，采样才不会被
+            // 另一槽后续作业覆盖。host 中转经同步下载 + 上传完成。
+            if (e.num_slots > 1 and st.has_head) {
+                st.exec.copyToHost(g, st.logits_relay, st.logits);
+                st.exec.copyFromHost(g, st.logits_by_slot[job.slot], st.logits_relay);
+            }
+            e.done_qs[job.slot].push(job);
+        } else {
+            e.free_q.push(job);
+        }
     } else {
         e.stages[st.index + 1].in_q.push(job);
     }
 }
 
-fn layerDecode(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, pos: u32) void {
+fn layerDecode(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, slot: usize, pos: u32) void {
     const c = &st.engine.cfg;
     const ex = st.exec;
     const hidden: usize = c.hidden;
@@ -2122,7 +2277,7 @@ fn layerDecode(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, pos
         ex.ropeRowsPairs(g, q, pos, c.rope_theta, 1, heads, hd, hd);
         ex.ropeRowsPairs(g, k, pos, c.rope_theta, 1, kv_heads, hd, hd);
     }
-    const cache = st.kv[li];
+    const cache = st.kv[slot * (st.layer_end - st.layer_begin) + li];
     ex.kvAppend(g, cache.k, k, pos, kv_dim, 1);
     ex.kvAppend(g, cache.v, v, pos, kv_dim, 1);
     ex.matvec(g, gate, lw.attn_gate, x1);
@@ -2144,7 +2299,7 @@ fn layerDecode(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, pos
     ex.addResid(g, x, x1);
 }
 
-fn layerChunk(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, pos0: u32, k: usize) void {
+fn layerChunk(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, slot: usize, pos0: u32, k: usize) void {
     const c = &st.engine.cfg;
     const ex = st.exec;
     const hidden: usize = c.hidden;
@@ -2180,7 +2335,7 @@ fn layerChunk(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, pos0
         ex.ropeRowsPairs(g, q, pos0, c.rope_theta, k, heads, hd, hd);
         ex.ropeRowsPairs(g, kk, pos0, c.rope_theta, k, kv_heads, hd, hd);
     }
-    const cache = st.kv[li];
+    const cache = st.kv[slot * (st.layer_end - st.layer_begin) + li];
     ex.kvAppend(g, cache.k, kk, pos0, kv_dim, k);
     ex.kvAppend(g, cache.v, vv, pos0, kv_dim, k);
     const window: usize = if (c.sliding[global_layer]) c.sliding_window else 0;
@@ -2242,7 +2397,7 @@ fn verifyHeadDevice(st: *Stage, g: backend.StepCtx, rows: usize) void {
 
 /// head 落在 host 时的末 stage 输出：设备上做 output_norm，拷回 host 后由
 /// host 的 CpuBackend（同一份 safetensors mmap 上的零拷贝视图）做 matvec。
-fn headHostLast(e: *Engine, st: *Stage, g: backend.StepCtx, last_row: Buf) void {
+fn headHostLast(e: *Engine, st: *Stage, g: backend.StepCtx, last_row: Buf, slot: usize) void {
     const c = &e.cfg;
     const hidden: usize = c.hidden;
     const ex = st.exec;
@@ -2251,7 +2406,7 @@ fn headHostLast(e: *Engine, st: *Stage, g: backend.StepCtx, last_row: Buf) void 
     ex.copyOut(g, e.head_host_row, normed);
     const he = e.host_exec.?;
     const hrow = Buf.wrap(e.head_host_row);
-    const hlog = Buf.wrap(e.head_host_logits);
+    const hlog = Buf.wrap(e.head_host_logits_by_slot[slot]);
     he.matvec(.{}, hlog, e.host_head.?, hrow);
     if (c.logit_scale != 1.0) he.scaleVec(.{}, hlog, c.logit_scale);
     if (c.logit_softcap > 0) he.softcap(.{}, hlog, c.logit_softcap);
@@ -2275,11 +2430,11 @@ fn forwardDecode(st: *Stage, g: backend.StepCtx, job: *Job) void {
         ex.copyFromHost(g, st.x, job.hidden[0..hidden]);
     }
     for (st.layers, 0..) |_, li| {
-        layerDecode(st, g, li, st.layer_begin + @as(u32, @intCast(li)), job.pos0);
+        layerDecode(st, g, li, st.layer_begin + @as(u32, @intCast(li)), job.slot, job.pos0);
     }
     if (st.is_last) {
         if (job.want_logits) {
-            if (st.has_head) headDevice(st, g, st.x) else headHostLast(e, st, g, st.x);
+            if (st.has_head) headDevice(st, g, st.x) else headHostLast(e, st, g, st.x, job.slot);
         }
     } else {
         ex.copyOut(g, job.hidden[0..hidden], st.x);
@@ -2328,7 +2483,7 @@ fn forwardChunk(st: *Stage, g: backend.StepCtx, job: *Job) void {
         ex.copyFromHost(g, xk, job.hidden[0 .. k * hidden]);
     }
     for (st.layers, 0..) |_, li| {
-        layerChunk(st, g, li, st.layer_begin + @as(u32, @intCast(li)), job.pos0, k);
+        layerChunk(st, g, li, st.layer_begin + @as(u32, @intCast(li)), job.slot, job.pos0, k);
     }
     // 草稿上下文注入：本块已提交位置的 target 层特征写入草稿 KV。
     if (e.draft) |dr| {
@@ -2339,10 +2494,10 @@ fn forwardChunk(st: *Stage, g: backend.StepCtx, job: *Job) void {
     if (st.is_last) {
         if (job.want_logits) {
             if (job.all_logits) {
-                if (st.has_head) verifyHeadDevice(st, g, k) else headHostLast(e, st, g, st.xK.span((k - 1) * hidden, hidden));
+                if (st.has_head) verifyHeadDevice(st, g, k) else headHostLast(e, st, g, st.xK.span((k - 1) * hidden, hidden), job.slot);
             } else {
                 const last_row = st.xK.span((k - 1) * hidden, hidden);
-                if (st.has_head) headDevice(st, g, last_row) else headHostLast(e, st, g, last_row);
+                if (st.has_head) headDevice(st, g, last_row) else headHostLast(e, st, g, last_row, job.slot);
             }
         }
     } else {
@@ -3015,12 +3170,12 @@ test "muse_glimmer: CPU 前向与逐式参照一致，chunk 划分与 decode 路
     // 3) decode 路径：prefill 前 5 个，再 step 第 6 个
     _ = e.prefill(prompt[0..5]);
     e.step(prompt[5], 5);
-    const got3 = try a.dupe(f32, e.logits_buf.slice()[0..t.vocab]);
+    const got3 = try a.dupe(f32, e.logitsBufFor(0).slice()[0..t.vocab]);
     defer a.free(got3);
     for (got3, got) |g, w| try testing.expectApproxEqAbs(w, g, 2e-4);
 
     // 4) 采样：贪心 argmax 与参照最大位置一致
-    e.sampler = sampler.Sampler.init(.{ .temperature = 0 });
+    e.setSlotSampling(0, .{ .temperature = 0 });
     var best: u32 = 0;
     for (want, 0..) |v, i| if (v > want[best]) {
         best = @intCast(i);
@@ -3068,11 +3223,11 @@ test "muse_glimmer: 滑动窗口层只看最近窗口行，NoPE 层不做旋转"
 fn readLogits(e: *Engine, dst: []f32) void {
     std.debug.assert(dst.len == e.cfg.vocab);
     if (e.kind != .cpu and e.plan.head_stage == null) {
-        @memcpy(dst, e.head_host_logits[0..dst.len]);
+        @memcpy(dst, e.head_host_logits_by_slot[0][0..dst.len]);
         return;
     }
     const last = e.stages[e.stages.len - 1];
-    last.exec.copyOut(.{}, dst, e.logits_buf);
+    last.exec.copyOut(.{}, dst, e.logitsBufFor(0));
 }
 
 test "muse_glimmer: CUDA 前向与 CPU 对拍，单卡上 3-stage 流水线与单 stage 一致" {
@@ -3171,6 +3326,69 @@ test "muse_glimmer: 前缀缓存命中后的生成与全量预填充一致" {
     try testing.expect(second.prefix_hit >= p1.len);
     const baseline = try fresh.generate(req_a, &p2, 6, null, null);
     try testing.expectEqualSlices(u32, baseline.tokens, second.tokens);
+}
+
+test "muse_glimmer: 双槽并发生成与单槽顺序生成一致" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try Tiny.init(a);
+    defer t.deinit(a);
+    try t.write(a, tmp.dir, io);
+    var path_buf: [512]u8 = undefined;
+    const pn = try tmp.dir.realPath(io, &path_buf);
+    const path = path_buf[0..pn];
+
+    // 基准：两个单槽引擎顺序生成（贪心采样，KV 与前缀状态独立）。
+    var base_arena = std.heap.ArenaAllocator.init(a);
+    defer base_arena.deinit();
+    var base_e: Engine = undefined;
+    try base_e.loadWith(base_arena.allocator(), path, io, 1, .cpu, .f32, .{ .context_size = 32 });
+    defer base_e.deinit();
+    const p0 = [_]u32{ 1, 4, 2, 7, 3, 5 };
+    const p1 = [_]u32{ 9, 8, 6, 3, 2, 1, 4 };
+    const want0 = try base_e.generate(base_arena.allocator(), &p0, 5, null, null);
+    const want1 = try base_e.generate(base_arena.allocator(), &p1, 5, null, null);
+    try testing.expect(want0.tokens.len > 0);
+    try testing.expect(want1.tokens.len > 0);
+
+    // 并发：同一个双槽引擎，两个线程分别占用槽 0 与槽 1。
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var e: Engine = undefined;
+    try e.loadWith(arena.allocator(), path, io, 1, .cpu, .f32, .{ .context_size = 32, .slots = 2 });
+    defer e.deinit();
+    try testing.expectEqual(@as(usize, 2), e.slotCount());
+
+    const Runner = struct {
+        engine: *Engine,
+        alloc: std.mem.Allocator,
+        prompt: []const u32,
+        slot: usize,
+        result: ?common.GenResult = null,
+        failure: ?anyerror = null,
+        fn run(ctx: *@This()) void {
+            ctx.result = ctx.engine.generateRowsSlot(ctx.alloc, ctx.prompt, &.{}, 0, 5, null, null, null, ctx.slot) catch |err| {
+                ctx.failure = err;
+                return;
+            };
+        }
+    };
+    var arena0 = std.heap.ArenaAllocator.init(a);
+    defer arena0.deinit();
+    var arena1 = std.heap.ArenaAllocator.init(a);
+    defer arena1.deinit();
+    var r0: Runner = .{ .engine = &e, .alloc = arena0.allocator(), .prompt = &p0, .slot = 0 };
+    var r1: Runner = .{ .engine = &e, .alloc = arena1.allocator(), .prompt = &p1, .slot = 1 };
+    const th0 = try std.Thread.spawn(.{}, Runner.run, .{&r0});
+    const th1 = try std.Thread.spawn(.{}, Runner.run, .{&r1});
+    th0.join();
+    th1.join();
+    if (r0.failure) |err| return err;
+    if (r1.failure) |err| return err;
+    try testing.expectEqualSlices(u32, want0.tokens, r0.result.?.tokens);
+    try testing.expectEqualSlices(u32, want1.tokens, r1.result.?.tokens);
 }
 
 test "muse_glimmer: 默认上下文按显存/槽位/模型上限估算" {

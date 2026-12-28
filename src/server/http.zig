@@ -237,6 +237,9 @@ const Job = struct {
     }
 };
 
+/// 推理调度器：按引擎槽位数启动同等数量的 worker 线程，每个线程固定
+/// 占用一个槽位取任务执行；多槽引擎（如 muse_glimmer）上不同请求可
+/// 并行生成，单槽引擎仍退化为单线程串行。
 fn InferenceWorker(comptime E: type) type {
     return struct {
         const Self = @This();
@@ -246,17 +249,27 @@ fn InferenceWorker(comptime E: type) type {
         cv: Io.Condition = .init,
         jobs: std.ArrayList(*Job) = .empty,
         pending: std.atomic.Value(usize) = .init(0),
-        active: std.atomic.Value(bool) = .init(false),
+        active: std.atomic.Value(usize) = .init(0),
         stopping: bool = false,
-        thread: ?std.Thread = null,
+        threads: []std.Thread = &.{},
 
         fn init(io: Io, engine: *E) Self {
             return .{ .io = io, .engine = engine };
         }
         fn start(self: *Self) !void {
-            self.thread = try std.Thread.spawn(.{}, run, .{self});
+            const n: usize = if (@hasDecl(E, "slotCount")) self.engine.slotCount() else 1;
+            self.threads = try std.heap.page_allocator.alloc(std.Thread, @max(n, 1));
+            var started: usize = 0;
+            errdefer {
+                self.threads = self.threads[0..started];
+                self.stop();
+            }
+            for (0..@max(n, 1)) |slot| {
+                self.threads[started] = try std.Thread.spawn(.{}, run, .{ self, slot });
+                started += 1;
+            }
         }
-        fn run(self: *Self) void {
+        fn run(self: *Self, slot: usize) void {
             while (true) {
                 self.mu.lockUncancelable(self.io);
                 while (self.jobs.items.len == 0 and !self.stopping) self.cv.waitUncancelable(self.io, &self.mu);
@@ -266,13 +279,13 @@ fn InferenceWorker(comptime E: type) type {
                 }
                 const job = self.jobs.orderedRemove(0);
                 _ = self.pending.fetchSub(1, .acq_rel);
-                self.active.store(true, .release);
+                _ = self.active.fetchAdd(1, .acq_rel);
                 self.mu.unlock(self.io);
-                self.execute(job);
-                self.active.store(false, .release);
+                self.execute(job, slot);
+                _ = self.active.fetchSub(1, .acq_rel);
             }
         }
-        fn execute(self: *Self, job: *Job) void {
+        fn execute(self: *Self, job: *Job, slot: usize) void {
             job.mu.lockUncancelable(self.io);
             job.started_ns = nowNs(self.io);
             job.mu.unlock(self.io);
@@ -280,20 +293,33 @@ fn InferenceWorker(comptime E: type) type {
                 job.finish(null, error.Canceled);
                 return;
             }
-            self.engine.sampler = wk.engine.Sampler.init(job.sampling);
-            // 预填充完成时引擎回调 `Job.onPrefill`，HTTP 线程据此打印“生成开始”；
-            // 结束时清除，避免回调作用在已释放的 Job 上。
-            self.engine.prefill_cb = Job.onPrefill;
-            self.engine.prefill_ctx = job;
             var gen_res: ?common.GenResult = null;
             var gen_err: ?anyerror = null;
-            if (self.engine.generateRows(job.gen_arena.allocator(), job.prompt, job.rows, job.next, job.n_predict, Job.onToken, job, &job.cancel)) |r| {
-                gen_res = r;
-            } else |err| {
-                gen_err = err;
+            if (comptime (@hasDecl(E, "generateRowsSlot") and @hasDecl(E, "setSlotSampling") and @hasDecl(E, "setSlotPrefillCb"))) {
+                self.engine.setSlotSampling(slot, job.sampling);
+                // 预填充完成时引擎回调 `Job.onPrefill`，HTTP 线程据此打印“生成开始”；
+                // 结束时清除，避免回调作用在已释放的 Job 上。
+                self.engine.setSlotPrefillCb(slot, Job.onPrefill, job);
+                if (self.engine.generateRowsSlot(job.gen_arena.allocator(), job.prompt, job.rows, job.next, job.n_predict, Job.onToken, job, &job.cancel, slot)) |r| {
+                    gen_res = r;
+                } else |err| {
+                    gen_err = err;
+                }
+                self.engine.setSlotPrefillCb(slot, null, null);
+            } else {
+                self.engine.sampler = wk.engine.Sampler.init(job.sampling);
+                // 预填充完成时引擎回调 `Job.onPrefill`，HTTP 线程据此打印“生成开始”；
+                // 结束时清除，避免回调作用在已释放的 Job 上。
+                self.engine.prefill_cb = Job.onPrefill;
+                self.engine.prefill_ctx = job;
+                if (self.engine.generateRows(job.gen_arena.allocator(), job.prompt, job.rows, job.next, job.n_predict, Job.onToken, job, &job.cancel)) |r| {
+                    gen_res = r;
+                } else |err| {
+                    gen_err = err;
+                }
+                self.engine.prefill_cb = null;
+                self.engine.prefill_ctx = null;
             }
-            self.engine.prefill_cb = null;
-            self.engine.prefill_ctx = null;
             if (gen_err) |err| {
                 job.finish(null, err);
                 return;
@@ -314,9 +340,10 @@ fn InferenceWorker(comptime E: type) type {
             self.stopping = true;
             self.cv.broadcast(self.io);
             self.mu.unlock(self.io);
-            if (self.thread) |t| {
-                t.join();
-                self.thread = null;
+            for (self.threads) |t| t.join();
+            if (self.threads.len != 0) {
+                std.heap.page_allocator.free(self.threads);
+                self.threads = &.{};
             }
             self.jobs.deinit(std.heap.page_allocator);
         }
@@ -469,7 +496,7 @@ const Service = struct {
                 .status = "ok",
                 .model = s.model,
                 .queue_depth = worker.pending.load(.acquire),
-                .active = worker.active.load(.acquire),
+                .active = worker.active.load(.acquire) > 0,
                 .connections = s.active_connections.load(.acquire),
                 .requests_total = s.requests_total.load(.acquire),
                 .requests_completed = s.requests_completed.load(.acquire),
@@ -512,7 +539,7 @@ const Service = struct {
                 \\
             , .{
                 worker.pending.load(.acquire),
-                @intFromBool(worker.active.load(.acquire)),
+                @intFromBool(worker.active.load(.acquire) > 0),
                 s.active_connections.load(.acquire),
                 s.requests_total.load(.acquire),
                 s.requests_completed.load(.acquire),
