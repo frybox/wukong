@@ -197,9 +197,8 @@ const Job = struct {
     /// 长预填充期间引擎每 5 秒回调一次，报告累计已处理 token 与耗时。
     fn onPrefillProgress(ctx: ?*anyopaque, done: usize, elapsed_ms: f64) void {
         const self: *Job = @ptrCast(@alignCast(ctx orelse return));
-        wk.logger.info("[正在填充] id: {s}, prompt/tok: {d}, prefill/tok: {d}, prefill/s: {d:.1}, prefill/tok/s: {d:.1}", .{
+        wk.logger.info("[正在填充] id: {s}, tokens: {d}, time: {d:.1}s, speed: {d:.1} tok/s", .{
             self.id,
-            self.prompt.len,
             done,
             elapsed_ms / 1000.0,
             if (elapsed_ms > 0) @as(f64, @floatFromInt(done)) / (elapsed_ms / 1000.0) else 0,
@@ -385,13 +384,13 @@ fn problem(req: *Request, a: Allocator, status: std.http.Status, msg: Bytes, ant
     } } });
     try jsonReply(req, a, status, .{ .@"error" = .{ .message = msg, .type = if (status == .internal_server_error) @as(Bytes, "server_error") else @as(Bytes, "invalid_request_error"), .code = if (status == .not_found) @as(Bytes, "not_found") else @as(Bytes, @tagName(status)) } });
 }
-/// 预填充完成后打印“生成开始”：prompt 与 prefill 耗时/速率，参数同请求。
+/// 预填充完成后打印“填充完成”：prompt、缓存命中与 prefill 耗时/速率，参数同请求。
 fn logGenerationStart(id: Bytes, prompt_len: usize, prefill_ms: f64, prefix_hit: usize, input: Input) void {
     // 速率按本次新填充的 token 数计算：命中前缀缓存的 token 未重新前向，
     // 计入分子的有效填充数只取 prompt 减去命中数。
     const new_tokens: usize = prompt_len - @min(prefix_hit, prompt_len);
     const pre_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(new_tokens)) * 1000.0 / prefill_ms else 0;
-    wk.logger.info("[生成开始] id: {s}, prompt: {d}, prefill/s: {d:.1}, prefill/tok/s: {d:.1}, stream: {}, images: {d}, stops: {d}, temp: {d:.3}, top_p: {d:.3}", .{ id, prompt_len, prefill_ms / 1000.0, pre_tps, input.stream, input.images.len, input.stops.len, input.temperature, input.top_p });
+    wk.logger.info("[填充完成] id: {s}, prompt: {d}, cache: {d}, time: {d:.1}s, speed: {d:.1} tok/s, stream: {}, images: {d}, stops: {d}, temp: {d:.3}, top_p: {d:.3}", .{ id, prompt_len, @min(prefix_hit, prompt_len), prefill_ms / 1000.0, pre_tps, input.stream, input.images.len, input.stops.len, input.temperature, input.top_p });
 }
 /// 上下文超限时给出当前提示词 token 数与模型可用上下文，便于定位是
 /// 上下文上限问题还是请求本身过长。
@@ -783,7 +782,7 @@ const Service = struct {
                 if (now - last_progress_ns >= 5 * std.time.ns_per_s) {
                     last_progress_ns = now;
                     const decode_ms: f64 = @as(f64, @floatFromInt(now - decode_start_ns)) / 1e6;
-                    wk.logger.info("[正在生成] id: {s}, decode/tok: {d}, decode/s: {d:.1}, decode/tok/s: {d:.1}", .{
+                    wk.logger.info("[正在生成] id: {s}, tokens: {d}, time: {d:.1}s, speed: {d:.1} tok/s", .{
                         run.id,
                         gen_tok,
                         decode_ms / 1000.0,
@@ -866,7 +865,7 @@ const Service = struct {
                 const base = started_ns orelse job.enqueued_ns;
                 break :blk @as(f64, @floatFromInt(ft - base)) / 1e6;
             } else 0;
-            wk.logger.info("[生成完成] id: {s}, gen: {d}, queue/ms: {d:.1}, ttft/ms: {d:.1}, decode/s: {d:.1}, decode/tok/s: {d:.1}, hit_eos: {}, hit_context_limit: {}, prefix_hit: {d}, prefix_saved: {d}, spec_rounds: {d}, spec_accepted: {d}/{d}", .{
+            wk.logger.info("[生成完成] id: {s}, gen: {d}, queue: {d:.1}ms, ttft: {d:.1}ms, time: {d:.1}s, speed: {d:.1} tok/s, hit_eos: {}, hit_context_limit: {}, prefix_hit: {d}, prefix_saved: {d}, spec_rounds: {d}, spec_accepted: {d}/{d}", .{
                 run.id, res.tokens.len, queue_ms, wait_ms, res.decode_ms / 1000.0, dec_tps, res.hit_eos, res.hit_context_limit, res.prefix_hit, res.prefix_saved, res.spec_rounds, res.spec_accepted, res.spec_proposed,
             });
         }
