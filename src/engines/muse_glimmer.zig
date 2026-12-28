@@ -1727,22 +1727,42 @@ pub const Engine = struct {
     }
 
     // 复用上下文中的连续片段。只读已经提交的 token，所有候选仍经主模型逐位置验证。
+    // 同一历史里从最后一个出现位置往前回扫，取第一个后续长度达到门槛的
+    // 出现位置，避免最后一个出现位置恰好位于历史末尾时直接放弃这段重复。
     fn lookupContinuation(prompt: []const u32, generated: []const u32, dest: []u32) usize {
-        const suffix_len = 6;
+        const suffix_len: usize = 6;
         if (generated.len < suffix_len or dest.len == 0) return 0;
         const suffix = generated[generated.len - suffix_len ..];
+        const min_take: usize = @min(@as(usize, 5), dest.len);
         for ([_][]const u32{ prompt, generated[0 .. generated.len - suffix_len] }) |history| {
-            if (history.len <= suffix_len) continue;
+            if (history.len < suffix_len + min_take) continue;
             // 限制逐轮扫描量，长文档只查最近 32K。
             const recent = history[history.len -| 32768 ..];
-            const i = std.mem.findLast(u32, recent[0 .. recent.len - 1], suffix) orelse continue;
-            const following = recent[i + suffix_len ..];
-            const take = @min(dest.len, following.len);
-            if (take < @min(5, dest.len)) continue;
-            @memcpy(dest[0..take], following[0..take]);
-            return take;
+            var bound: usize = recent.len;
+            while (bound >= suffix_len) {
+                const i = std.mem.findLast(u32, recent[0..bound], suffix) orelse break;
+                const take = @min(dest.len, recent.len - (i + suffix_len));
+                if (take >= min_take) {
+                    @memcpy(dest[0..take], recent[i + suffix_len ..][0..take]);
+                    return take;
+                }
+                if (i == 0) break;
+                bound = i;
+            }
         }
         return 0;
+    }
+
+    // 草稿模型提议宽度的自适应：连续两轮置信度未截断且全部草稿都被主
+    // 模型接受才扩宽（上限 7：验证 k+1=8 行正好填满一个 MMA tile，再宽
+    // 就要多读一遍权重），任一截断或拒绝都回到 4 并清零连续计数。
+    const DraftWidthState = struct { width: usize = 4, full_streak: usize = 0 };
+    fn nextDraftWidth(state: DraftWidthState, proposed: usize, verified: usize, accepted: usize) DraftWidthState {
+        const full = accepted == verified and verified == proposed and proposed >= 4;
+        if (!full) return .{};
+        const streak = state.full_streak + 1;
+        if (streak < 2) return .{ .width = state.width, .full_streak = streak };
+        return .{ .width = @min(state.width + 2, @as(usize, 7)), .full_streak = streak };
     }
 
     // 只在连续命中有希望抵消额外验证行耗时时保留后续草稿，至少检查前两项。
@@ -1872,6 +1892,8 @@ pub const Engine = struct {
         var ns_ingest: i96 = 0;
         // 完整接受一次长匹配后才扩到 64 行，遇到分歧立即缩短。
         var lookup_limit: usize = 31;
+        // 草稿模型提议宽度：连续两轮全接受且置信度未截断时扩宽到 7，见 nextDraftWidth。
+        var draft_width_state: DraftWidthState = .{};
 
         outer: while (gen.items.len < n) {
             if (pos0 >= e.limit) {
@@ -1895,7 +1917,7 @@ pub const Engine = struct {
                 gen.items.len - recent_changes[changed % recent_changes.len] <= 64)))
                 strict_until = gen.items.len + 32;
             const allow_gap = relaxed and gen.items.len >= strict_until;
-            const draft_width: usize = if (allow_gap) 15 else 4;
+            const draft_width: usize = if (allow_gap) 15 else draft_width_state.width;
             const avail = e.limit - pos0;
             const max_rows = @min(st.verify_rows, avail);
             const room = max_rows -| 1;
@@ -1910,16 +1932,20 @@ pub const Engine = struct {
                 continue;
             }
             const t_prop = if (spec_prof) Io.Clock.Timestamp.now(io, .awake) else undefined;
+            var proposed_k: usize = 0;
+            var last_was_draft = false;
             const k = blk: {
                 if (use_lookup) {
                     const matches = lookupContinuation(prompt, gen.items, chain[0..max_chain]);
                     if (matches > 0) break :blk matches;
                 }
+                last_was_draft = true;
                 const width = @min(max_chain, dr.cfg.block_size - 1, e.draft_max orelse draft_width);
                 const kk = dr.propose(st.exec, backend.StepCtx{}, st.embed.?, st.output_weight.?, pos0, next, chain[0..width]) catch |err| {
                     std.debug.print("[muse-glimmer] draft propose 失败：{s}\\n", .{@errorName(err)});
                     break :blk 0;
                 };
+                proposed_k = kk;
                 if (!allow_gap and e.kind == .cuda and e.draft_max == null)
                     break :blk confidenceWidth(dr.confidence[0..kk]);
                 break :blk kk;
@@ -1976,6 +2002,8 @@ pub const Engine = struct {
                 }
             }
             lookup_limit = if (m == k and k >= 31) 63 else 31;
+            if (last_was_draft and e.kind == .cuda and e.draft_max == null and !allow_gap)
+                draft_width_state = nextDraftWidth(draft_width_state, proposed_k, k, m);
             rounds += 1;
             proposed += k;
             accepted += m;
@@ -2763,6 +2791,45 @@ test "muse_glimmer: 仅从已提交历史提议，按剩余预算截断" {
     try testing.expectEqual(63, Engine.lookupContinuation(&long, long[0..6], &full));
     try testing.expectEqualSlices(u32, long[6..], &full);
     try testing.expectEqual(0, Engine.lookupContinuation(&long, long[0..6], full[0..0]));
+    // 最后一个出现位置只剩 2 个后续 token 时，回扫到更早出现位置的长后续。
+    const generated = [_]u32{ 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 1, 2, 3, 4, 5, 6, 99, 98, 1, 2, 3, 4, 5, 6 };
+    var back: [5]u32 = undefined;
+    try testing.expectEqual(5, Engine.lookupContinuation(&.{}, &generated, &back));
+    try testing.expectEqualSlices(u32, &.{ 10, 11, 12, 13, 14 }, &back);
+    // 提示词优先于已生成文本自身的重复。
+    const prompt2 = [_]u32{ 1, 2, 3, 4, 5, 6, 20, 21, 22, 23, 24 };
+    const gen2 = [_]u32{ 1, 2, 3, 4, 5, 6, 30, 31, 32, 33, 34, 1, 2, 3, 4, 5, 6 };
+    var own: [5]u32 = undefined;
+    try testing.expectEqual(5, Engine.lookupContinuation(&prompt2, &gen2, &own));
+    try testing.expectEqualSlices(u32, &.{ 20, 21, 22, 23, 24 }, &own);
+}
+
+test "muse_glimmer: 草稿提议宽度连续两轮全接受且未截断才扩宽" {
+    const S = Engine.DraftWidthState;
+    var s: S = .{};
+    s = Engine.nextDraftWidth(s, 4, 4, 4);
+    try testing.expectEqual(@as(usize, 4), s.width);
+    try testing.expectEqual(@as(usize, 1), s.full_streak);
+    s = Engine.nextDraftWidth(s, 4, 4, 4);
+    try testing.expectEqual(@as(usize, 6), s.width);
+    s = Engine.nextDraftWidth(s, 6, 6, 6);
+    try testing.expectEqual(@as(usize, 7), s.width);
+    s = Engine.nextDraftWidth(s, 7, 7, 7);
+    try testing.expectEqual(@as(usize, 7), s.width);
+    // 拒绝、截断都回到 4 并清零计数。
+    var r = Engine.nextDraftWidth(s, 6, 6, 5);
+    try testing.expectEqual(@as(usize, 4), r.width);
+    try testing.expectEqual(@as(usize, 0), r.full_streak);
+    r = Engine.nextDraftWidth(s, 7, 4, 4);
+    try testing.expectEqual(@as(usize, 4), r.width);
+    r = Engine.nextDraftWidth(.{ .width = 6, .full_streak = 1 }, 4, 4, 3);
+    try testing.expectEqual(@as(usize, 4), r.width);
+    // 单次全接受不扩宽，重置后还需再连续两轮。
+    var one = Engine.nextDraftWidth(.{ .width = 4, .full_streak = 0 }, 4, 4, 4);
+    try testing.expectEqual(@as(usize, 4), one.width);
+    one = Engine.nextDraftWidth(one, 4, 4, 3);
+    try testing.expectEqual(@as(usize, 4), one.width);
+    try testing.expectEqual(@as(usize, 0), one.full_streak);
 }
 
 test "planner: 4 张等容量卡把 52 层均匀划分并把 embed/head 放到两端" {

@@ -193,9 +193,11 @@ pub const Sampler = struct {
         }
         const info = self.prepareDist(logits, scratch);
         const t = self.temperature;
+        var exp_d: f32 = 0;
+        if (logits[d] >= info.thresh) exp_d = std.math.exp(@as(f32, (logits[d] - info.maxv) / t));
         var pd: f32 = 0;
         if (logits[d] >= info.thresh and info.sum > 0) {
-            pd = @floatCast(std.math.exp(@as(f32, (logits[d] - info.maxv) / t)) / info.sum);
+            pd = @floatCast(@as(f64, exp_d) / info.sum);
         }
         if (!(pd > 0)) pd = 0;
         if (pd > 1) pd = 1;
@@ -203,17 +205,24 @@ pub const Sampler = struct {
         if (u < @as(f64, pd)) return .{ .tok = d, .ok = true };
         const rest = 1.0 - @as(f64, pd);
         const coin: f64 = if (rest > 1e-9) (u - @as(f64, pd)) / rest else 0;
-        var total: f64 = 0;
+        // 残差质量直接复用 prepareDist 的归一化质量减去草稿项，避免再扫一遍词表。
+        const total: f64 = info.sum - @as(f64, exp_d);
+        if (!(total > 0)) {
+            var fb: u32 = 0;
+            var i: usize = n;
+            while (i > 0) : (i -= 1) {
+                if (i - 1 != d and logits[i - 1] >= info.thresh) {
+                    fb = @intCast(i - 1);
+                    break;
+                }
+            }
+            return .{ .tok = fb, .ok = false };
+        }
+        var acc: f64 = 0;
         var fallback: u32 = 0;
         for (logits, 0..) |v, idx| {
             if (idx == d or v < info.thresh) continue;
             fallback = @intCast(idx);
-            total += std.math.exp(@as(f32, (v - info.maxv) / t));
-        }
-        if (!(total > 0)) return .{ .tok = fallback, .ok = false };
-        var acc: f64 = 0;
-        for (logits, 0..) |v, idx| {
-            if (idx == d or v < info.thresh) continue;
             acc += std.math.exp(@as(f32, (v - info.maxv) / t));
             if (coin < acc / total) return .{ .tok = @intCast(idx), .ok = false };
         }
