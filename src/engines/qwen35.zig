@@ -573,7 +573,7 @@ pub const Engine = struct {
     loaded: *model_source.ModelSource.Loaded,
     io: std.Io,
     /// HTTP 服务层登记的预填充完成回调（`Job.onPrefill`），其它入口保持 null。
-    prefill_cb: ?*const fn (?*anyopaque, f64) void = null,
+    prefill_cb: ?*const fn (?*anyopaque, f64, usize) void = null,
     prefill_ctx: ?*anyopaque = null,
     /// 由 `load` 在创建 Threaded 实例时设置；在 deinit 里释放。
     owns_io: ?*std.Io.Threaded = null,
@@ -4494,8 +4494,8 @@ pub const Engine = struct {
     }
 
     /// 预填充完成、首 token 采样后通知 HTTP 服务层，打印“生成开始”日志。
-    fn reportPrefill(self: *Engine, ms: f64) void {
-        if (self.prefill_cb) |cb| cb(self.prefill_ctx, ms);
+    fn reportPrefill(self: *Engine, ms: f64, hit: usize) void {
+        if (self.prefill_cb) |cb| cb(self.prefill_ctx, ms, hit);
     }
 
     pub fn generateConfigured(e: *Engine, arena: std.mem.Allocator, prompt: []const u32, n_predict: usize, on_token: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, out: ?*std.Io.Writer) !GenResult {
@@ -4719,7 +4719,7 @@ pub const Engine = struct {
         var next = self.sampleTargetRow(last_logits, 0, pos - 1, prompt[pos - 1]);
         // 读回第一个 token 时，异步提交的预填充内核已全部完成。
         self.prefill_ms = @as(f64, @floatFromInt(t_start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
-        self.reportPrefill(self.prefill_ms);
+        self.reportPrefill(self.prefill_ms, hit_len);
         // Two independent limits: how many tokens the caller asked for, and how
         // many slots the KV cache has left.  `pos` advances regardless.
         while (generated < n_predict) {
@@ -4970,7 +4970,7 @@ pub const Engine = struct {
         var next = self.sampleTargetRow(last_logits, 0, pos - 1, prompt[pos - 1]);
         // 读回第一个 token 时，异步提交的预填充内核已全部完成。
         self.prefill_ms = @as(f64, @floatFromInt(t_start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
-        self.reportPrefill(self.prefill_ms);
+        self.reportPrefill(self.prefill_ms, 0);
         var proposed_total: usize = 0;
         var accepted_total: usize = 0;
         var rounds: usize = 0;

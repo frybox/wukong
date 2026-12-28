@@ -796,7 +796,7 @@ pub const Engine = struct {
     arena: std.heap.ArenaAllocator,
     io: Io,
     /// HTTP 服务层登记的预填充完成回调（`Job.onPrefill`），其它入口保持 null。
-    prefill_cb: ?*const fn (?*anyopaque, f64) void = null,
+    prefill_cb: ?*const fn (?*anyopaque, f64, usize) void = null,
     prefill_ctx: ?*anyopaque = null,
     /// 统一模型源（GGUF 或 safetensors 目录），引擎不区分存储格式。
     loaded: *Model,
@@ -1595,8 +1595,8 @@ pub const Engine = struct {
     }
 
     /// 预填充完成、首 token 采样后通知 HTTP 服务层，打印“生成开始”日志。
-    fn reportPrefill(e: *Engine, ms: f64) void {
-        if (e.prefill_cb) |cb| cb(e.prefill_ctx, ms);
+    fn reportPrefill(e: *Engine, ms: f64, hit: usize) void {
+        if (e.prefill_cb) |cb| cb(e.prefill_ctx, ms, hit);
     }
 
     pub fn generateRows(e: *Engine, a: A, prompt: []const u32, rows: []const common.InputRow, next: u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const common.Cancel) !common.GenResult {
@@ -1619,7 +1619,7 @@ pub const Engine = struct {
         }
         const t_pref = Io.Clock.Timestamp.now(e.io, .awake);
         const prefill_ms = @as(f64, @floatFromInt(t0.durationTo(t_pref).raw.nanoseconds)) / 1e6;
-        e.reportPrefill(prefill_ms);
+        e.reportPrefill(prefill_ms, 0);
         if (prefill_cancelled) return .{
             .tokens = try a.alloc(u32, 0),
             .prefill_ms = prefill_ms,

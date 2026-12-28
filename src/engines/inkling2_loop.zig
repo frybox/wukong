@@ -194,7 +194,7 @@ pub const Engine = struct {
     arena: std.heap.ArenaAllocator,
     io: std.Io,
     /// HTTP 服务层登记的预填充完成回调（`Job.onPrefill`），其它入口保持 null。
-    prefill_cb: ?*const fn (?*anyopaque, f64) void = null,
+    prefill_cb: ?*const fn (?*anyopaque, f64, usize) void = null,
     prefill_ctx: ?*anyopaque = null,
     /// 统一模型源（GGUF 或 safetensors 目录），引擎不区分存储格式。
     loaded: *Model,
@@ -555,8 +555,8 @@ pub const Engine = struct {
         return e.generateRows(a, prompt, &.{}, 0, n, progress, ctx, null);
     }
     /// 预填充完成、首 token 采样后通知 HTTP 服务层，打印“生成开始”日志。
-    fn reportPrefill(e: *Engine, ms: f64) void {
-        if (e.prefill_cb) |cb| cb(e.prefill_ctx, ms);
+    fn reportPrefill(e: *Engine, ms: f64, hit: usize) void {
+        if (e.prefill_cb) |cb| cb(e.prefill_ctx, ms, hit);
     }
 
     pub fn generateRows(e: *Engine, a: A, prompt: []const u32, rows: []const shared.InputRow, next: u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const shared.Cancel) !shared.GenResult {
@@ -596,7 +596,7 @@ pub const Engine = struct {
             prefill_pos += nrows;
         }
         const middle = std.Io.Clock.Timestamp.now(e.io, .awake);
-        e.reportPrefill(@as(f64, @floatFromInt(start.durationTo(middle).raw.nanoseconds)) / 1e6);
+        e.reportPrefill(@as(f64, @floatFromInt(start.durationTo(middle).raw.nanoseconds)) / 1e6, 0);
         if (prefill_cancelled) return .{
             .tokens = try a.alloc(u32, 0),
             .prefill_ms = @as(f64, @floatFromInt(start.durationTo(middle).raw.nanoseconds)) / 1e6,
@@ -955,7 +955,7 @@ const GraphSession = struct {
         var token: u32 = 0;
         try g.get(std.mem.asBytes(&token), g.field("token_out"));
         const middle = std.Io.Clock.Timestamp.now(e.io, .awake);
-        e.reportPrefill(@as(f64, @floatFromInt(begin.durationTo(middle).raw.nanoseconds)) / 1e6);
+        e.reportPrefill(@as(f64, @floatFromInt(begin.durationTo(middle).raw.nanoseconds)) / 1e6, 0);
         var output: std.ArrayList(u32) = .empty;
         errdefer output.deinit(a);
         var rounds: usize = 0;

@@ -300,9 +300,9 @@ test "控制台长 id 只展示后 6 位，文件行保持完整" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const line = "[2026-12-27 12:00:00] [INFO] [生成开始] id: chatcmpl-0123456789abcdef0123456789d9bb, prompt: 3, prefill/ms: 64.1, prefill/tok/s: 9113.0";
+    const line = "[2026-12-27 12:00:00] [INFO] [生成开始] id: chatcmpl-0123456789abcdef0123456789d9bb, prompt: 3, prefill/s: 0.1, prefill/tok/s: 9113.0";
     try std.testing.expectEqualStrings(
-        "[2026-12-27 12:00:00] [INFO] [生成开始] id: 89d9bb, prompt: 3, prefill/ms: 64.1, prefill/tok/s: 9113.0",
+        "[2026-12-27 12:00:00] [INFO] [生成开始] id: 89d9bb, prompt: 3, prefill/s: 0.1, prefill/tok/s: 9113.0",
         try shortenConsoleIds(a, line),
     );
     try std.testing.expectEqualStrings("id: 456789", try shortenConsoleIds(a, "id: msg_abcdef0123456789"));

@@ -156,6 +156,7 @@ const Job = struct {
     io: Io,
     mu: Io.Mutex = .init,
     cv: Io.Condition = .init,
+    id: []const u8 = "",
     prompt: []const u32 = &.{},
     rows: []const common.InputRow = &.{},
     next: u32 = 0,
@@ -171,22 +172,38 @@ const Job = struct {
     started_ns: ?i96 = null,
     first_token_ns: ?i96 = null,
     prefill_ms: ?f64 = null,
+    prefill_hit: usize = 0,
 
     fn init(io: Io) Job {
         return .{ .io = io, .gen_arena = .init(std.heap.page_allocator) };
     }
     /// 引擎在预填充完成、第一个 token 采样后回调：只记录一次，供 HTTP 线程
     /// 在首 token 到达时打印“生成开始”日志（此时 prefill 耗时已完整可知）。
-    fn onPrefill(ctx: ?*anyopaque, ms: f64) void {
+    fn onPrefill(ctx: ?*anyopaque, ms: f64, hit: usize) void {
         const self: *Job = @ptrCast(@alignCast(ctx orelse return));
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        if (self.prefill_ms == null) self.prefill_ms = ms;
+        if (self.prefill_ms == null) {
+            self.prefill_ms = ms;
+            self.prefill_hit = hit;
+        }
     }
-    fn prefillMs(self: *Job) ?f64 {
+    fn prefillInfo(self: *Job) ?struct { ms: f64, hit: usize } {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        return self.prefill_ms;
+        if (self.prefill_ms) |ms| return .{ .ms = ms, .hit = self.prefill_hit };
+        return null;
+    }
+    /// 长预填充期间引擎每 5 秒回调一次，报告累计已处理 token 与耗时。
+    fn onPrefillProgress(ctx: ?*anyopaque, done: usize, elapsed_ms: f64) void {
+        const self: *Job = @ptrCast(@alignCast(ctx orelse return));
+        wk.logger.info("[正在填充] id: {s}, prompt/tok: {d}, prefill/tok: {d}, prefill/s: {d:.1}, prefill/tok/s: {d:.1}", .{
+            self.id,
+            self.prompt.len,
+            done,
+            elapsed_ms / 1000.0,
+            if (elapsed_ms > 0) @as(f64, @floatFromInt(done)) / (elapsed_ms / 1000.0) else 0,
+        });
     }
     fn deinit(self: *Job) void {
         self.tokens.deinit(std.heap.page_allocator);
@@ -300,12 +317,18 @@ fn InferenceWorker(comptime E: type) type {
                 // 预填充完成时引擎回调 `Job.onPrefill`，HTTP 线程据此打印“生成开始”；
                 // 结束时清除，避免回调作用在已释放的 Job 上。
                 self.engine.setSlotPrefillCb(slot, Job.onPrefill, job);
+                if (comptime @hasDecl(E, "setSlotPrefillProgressCb")) {
+                    self.engine.setSlotPrefillProgressCb(slot, Job.onPrefillProgress, job);
+                }
                 if (self.engine.generateRowsSlot(job.gen_arena.allocator(), job.prompt, job.rows, job.next, job.n_predict, Job.onToken, job, &job.cancel, slot)) |r| {
                     gen_res = r;
                 } else |err| {
                     gen_err = err;
                 }
                 self.engine.setSlotPrefillCb(slot, null, null);
+                if (comptime @hasDecl(E, "setSlotPrefillProgressCb")) {
+                    self.engine.setSlotPrefillProgressCb(slot, null, null);
+                }
             } else {
                 self.engine.sampler = wk.engine.Sampler.init(job.sampling);
                 // 预填充完成时引擎回调 `Job.onPrefill`，HTTP 线程据此打印“生成开始”；
@@ -363,9 +386,12 @@ fn problem(req: *Request, a: Allocator, status: std.http.Status, msg: Bytes, ant
     try jsonReply(req, a, status, .{ .@"error" = .{ .message = msg, .type = if (status == .internal_server_error) @as(Bytes, "server_error") else @as(Bytes, "invalid_request_error"), .code = if (status == .not_found) @as(Bytes, "not_found") else @as(Bytes, @tagName(status)) } });
 }
 /// 预填充完成后打印“生成开始”：prompt 与 prefill 耗时/速率，参数同请求。
-fn logGenerationStart(id: Bytes, prompt_len: usize, prefill_ms: f64, input: Input) void {
-    const pre_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(prompt_len)) * 1000.0 / prefill_ms else 0;
-    wk.logger.info("[生成开始] id: {s}, prompt: {d}, prefill/ms: {d:.1}, prefill/tok/s: {d:.1}, stream: {}, images: {d}, stops: {d}, temp: {d:.3}, top_p: {d:.3}", .{ id, prompt_len, prefill_ms, pre_tps, input.stream, input.images.len, input.stops.len, input.temperature, input.top_p });
+fn logGenerationStart(id: Bytes, prompt_len: usize, prefill_ms: f64, prefix_hit: usize, input: Input) void {
+    // 速率按本次新填充的 token 数计算：命中前缀缓存的 token 未重新前向，
+    // 计入分子的有效填充数只取 prompt 减去命中数。
+    const new_tokens: usize = prompt_len - @min(prefix_hit, prompt_len);
+    const pre_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(new_tokens)) * 1000.0 / prefill_ms else 0;
+    wk.logger.info("[生成开始] id: {s}, prompt: {d}, prefill/s: {d:.1}, prefill/tok/s: {d:.1}, stream: {}, images: {d}, stops: {d}, temp: {d:.3}, top_p: {d:.3}", .{ id, prompt_len, prefill_ms / 1000.0, pre_tps, input.stream, input.images.len, input.stops.len, input.temperature, input.top_p });
 }
 /// 上下文超限时给出当前提示词 token 数与模型可用上下文，便于定位是
 /// 上下文上限问题还是请求本身过长。
@@ -550,7 +576,7 @@ const Service = struct {
             });
             return req.respond(body, .{ .status = .ok, .keep_alive = true, .extra_headers = &.{.{ .name = "content-type", .value = "text/plain; version=0.0.4; charset=utf-8" }} });
         }
-        wk.logger.info("请求开始：{s} {s} model={s}", .{ @tagName(req.head.method), target, s.model });
+        wk.logger.info("[请求开始] {s} {s}, model: {s}", .{ @tagName(req.head.method), target, s.model });
         if (eq(u8, target, "/v1/models")) {
             if (req.head.method != .GET) return problem(req, a, .method_not_allowed, "expected GET", false);
             // 不同 OpenAI 兼容客户端读取的上下文字段名不一致，同时给出常见别名；
@@ -711,6 +737,7 @@ const Service = struct {
         const prompt = prepared.ids;
         var job = Job.init(io);
         defer job.deinit();
+        job.id = run.id;
         job.prompt = prompt;
         job.rows = prepared.rows;
         job.next = prepared.next;
@@ -723,14 +750,19 @@ const Service = struct {
         var last_write = nowNs(io);
         var tok_buf: [64]u32 = undefined;
         var start_logged = false;
+        var decode_start_ns: i96 = 0;
+        var last_progress_ns: i96 = 0;
+        var gen_tok: usize = 0;
         while (true) {
             job.wait(std.time.ns_per_s);
             // 预填充完成回调已登记耗时时打印“生成开始”；无 token 的请求
             // 在完成结算处用 GenResult 兜底。
             if (!start_logged) {
-                if (job.prefillMs()) |ms| {
-                    logGenerationStart(run.id, prompt.len, ms, input);
+                if (job.prefillInfo()) |info| {
+                    logGenerationStart(run.id, prompt.len, info.ms, info.hit, input);
                     start_logged = true;
+                    decode_start_ns = nowNs(io);
+                    last_progress_ns = decode_start_ns;
                 }
             }
             while (true) {
@@ -739,10 +771,25 @@ const Service = struct {
                 for (tok_buf[0..n]) |id| {
                     if (run.stopped) break;
                     Run.consume(run, id);
+                    gen_tok += 1;
                     last_write = nowNs(io);
                 }
                 if (run.stopped) job.cancel.request();
                 if (run.failure != null) job.cancel.request();
+            }
+            // 长解码期间每 5 秒报告累计已生成 token 与解码耗时。
+            if (start_logged and !job.isFinished()) {
+                const now = nowNs(io);
+                if (now - last_progress_ns >= 5 * std.time.ns_per_s) {
+                    last_progress_ns = now;
+                    const decode_ms: f64 = @as(f64, @floatFromInt(now - decode_start_ns)) / 1e6;
+                    wk.logger.info("[正在生成] id: {s}, decode/tok: {d}, decode/s: {d:.1}, decode/tok/s: {d:.1}", .{
+                        run.id,
+                        gen_tok,
+                        decode_ms / 1000.0,
+                        if (decode_ms > 0) @as(f64, @floatFromInt(gen_tok)) / (decode_ms / 1000.0) else 0,
+                    });
+                }
             }
             if (job.isFinished()) {
                 while (true) {
@@ -811,7 +858,7 @@ const Service = struct {
         if (job_failure) |err| return err;
         const res = result orelse return error.NoResult;
         run.stopped = run.stopped or run.cancelled;
-        if (!start_logged) logGenerationStart(run.id, prompt.len, res.prefill_ms, input);
+        if (!start_logged) logGenerationStart(run.id, prompt.len, res.prefill_ms, res.prefix_hit, input);
         {
             const dec_tps: f64 = if (res.decode_ms > 0) @as(f64, @floatFromInt(res.tokens.len)) * 1000.0 / res.decode_ms else 0;
             const queue_ms: f64 = if (started_ns) |st| @as(f64, @floatFromInt(st - job.enqueued_ns)) / 1e6 else 0;
@@ -819,8 +866,8 @@ const Service = struct {
                 const base = started_ns orelse job.enqueued_ns;
                 break :blk @as(f64, @floatFromInt(ft - base)) / 1e6;
             } else 0;
-            wk.logger.info("[生成完成] id: {s}, gen: {d}, queue/ms: {d:.1}, ttft/ms: {d:.1}, decode/ms: {d:.1}, decode/tok/s: {d:.1}, hit_eos: {}, hit_context_limit: {}, prefix_hit: {d}, prefix_saved: {d}, spec_rounds: {d}, spec_accepted: {d}/{d}", .{
-                run.id, res.tokens.len, queue_ms, wait_ms, res.decode_ms, dec_tps, res.hit_eos, res.hit_context_limit, res.prefix_hit, res.prefix_saved, res.spec_rounds, res.spec_accepted, res.spec_proposed,
+            wk.logger.info("[生成完成] id: {s}, gen: {d}, queue/ms: {d:.1}, ttft/ms: {d:.1}, decode/s: {d:.1}, decode/tok/s: {d:.1}, hit_eos: {}, hit_context_limit: {}, prefix_hit: {d}, prefix_saved: {d}, spec_rounds: {d}, spec_accepted: {d}/{d}", .{
+                run.id, res.tokens.len, queue_ms, wait_ms, res.decode_ms / 1000.0, dec_tps, res.hit_eos, res.hit_context_limit, res.prefix_hit, res.prefix_saved, res.spec_rounds, res.spec_accepted, res.spec_proposed,
             });
         }
         if (@TypeOf(e.*) == wk.engines.qwen35.Engine and wk.engines.qwen35.prefix_stat) {

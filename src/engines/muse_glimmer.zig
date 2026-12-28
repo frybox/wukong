@@ -457,6 +457,9 @@ const Job = struct {
     /// 执行此作业的并发槽位。stage 线程串行处理作业，KV 与采样器按
     /// 槽位隔离后，不同槽的作业可以在流水线间交错而不互相覆盖。
     slot: usize = 0,
+    /// 预填充块（`runChunksRowsCancel` 提交）。末 stage 完成时按此
+    /// 递增 `Engine.prefill_done[slot]`，供提交线程上报进度。
+    prefill: bool = false,
     want_logits: bool = false,
     /// 验证批：对全部 `n` 行写 logits 到 `Stage.logits_rows`（草稿验证用）。
     all_logits: bool = false,
@@ -502,6 +505,17 @@ const JobQueue = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         while (self.count == 0 and !self.closed) self.cv.waitUncancelable(self.io, &self.mu);
+        if (self.count == 0) return null;
+        const j = self.items[self.head];
+        self.head = (self.head + 1) % self.items.len;
+        self.count -= 1;
+        self.cv.broadcast(self.io);
+        return j;
+    }
+    /// 非阻塞取队首；没有作业时返回 null（提交线程轮询完成队列用）。
+    fn tryPop(self: *JobQueue) ?*Job {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         if (self.count == 0) return null;
         const j = self.items[self.head];
         self.head = (self.head + 1) % self.items.len;
@@ -620,8 +634,12 @@ pub var prefix_cache_enabled = true;
 const SlotState = struct {
     sampler: sampler.Sampler = sampler.Sampler.init(.{}),
     /// HTTP 服务层登记的预填充完成回调（`Job.onPrefill`），其它入口保持 null。
-    prefill_cb: ?*const fn (?*anyopaque, f64) void = null,
+    prefill_cb: ?*const fn (?*anyopaque, f64, usize) void = null,
     prefill_ctx: ?*anyopaque = null,
+    /// 长预填充期间的进度回调（`Job.onPrefillProgress`）：累计已处理
+    /// token 与累计耗时，由 `runChunksRowsCancel` 每 5 秒调用一次。
+    prefill_progress_cb: ?*const fn (?*anyopaque, usize, f64) void = null,
+    prefill_progress_ctx: ?*anyopaque = null,
     /// 前缀复用的 token 序列与有效 KV 长度。
     prefix_tokens: std.ArrayList(u32) = .empty,
     prefix_len: usize = 0,
@@ -639,6 +657,9 @@ pub const Engine = struct {
     /// 作业，槽之间只通过 KV、采样器、前缀与完成队列隔离。
     num_slots: usize = 1,
     slot_states: []SlotState = &.{},
+    /// 每槽已由末 stage 处理完的预填充 token 数（原子计数），提交线程
+    /// 在等待末块完成时按此上报 `[正在填充]` 进度。
+    prefill_done: []std.atomic.Value(usize) = &.{},
     /// 上下文上限（KV cache 深度），与 `common.Driver.max_seq` 一致。
     limit: usize = 0,
     max_seq: usize = 0,
@@ -818,6 +839,12 @@ pub const Engine = struct {
             for (e.slot_states) |*s| s.prefix_tokens.deinit(alloc);
             alloc.free(e.slot_states);
             e.slot_states = &.{};
+        }
+        e.prefill_done = try alloc.alloc(std.atomic.Value(usize), e.num_slots);
+        for (e.prefill_done) |*v| v.* = .init(0);
+        errdefer {
+            alloc.free(e.prefill_done);
+            e.prefill_done = &.{};
         }
         const loaded_source = try model_source.load(alloc, io, path);
         const loaded_ptr = try alloc.create(model_source.ModelSource.Loaded);
@@ -1201,6 +1228,10 @@ pub const Engine = struct {
             e.alloc.free(e.slot_states);
             e.slot_states = &.{};
         }
+        if (e.prefill_done.len != 0) {
+            e.alloc.free(e.prefill_done);
+            e.prefill_done = &.{};
+        }
         if (e.jobs.len != 0) {
             for (e.jobs) |j| {
                 e.alloc.free(j.tokens);
@@ -1479,6 +1510,9 @@ pub const Engine = struct {
         const k = e.chunk;
         const host_embed = e.kind != .cpu and e.plan.embed_stage == null;
         var i: usize = 0;
+        const start = Io.Clock.Timestamp.now(e.io, .awake);
+        var last_report = start;
+        e.prefill_done[slot].store(0, .release);
         while (i < tokens.len) {
             if (common.cancelled(cancel)) break;
             const n = @min(k, tokens.len - i);
@@ -1489,6 +1523,7 @@ pub const Engine = struct {
             }
             j.n = n;
             j.slot = slot;
+            j.prefill = true;
             j.pos0 = pos0 + @as(u32, @intCast(i));
             j.want_logits = (i + n == tokens.len);
             j.all_logits = false;
@@ -1498,15 +1533,24 @@ pub const Engine = struct {
             if (host_embed) hostEmbedJob(e, j);
             e.stages[0].in_q.push(j);
             i += n;
+            // 提交阶段同样上报：stage 0 的输入队列满时 push 阻塞，提交
+            // 节奏与处理速度一致；只在等待阶段上报会让进度延迟到末尾。
+            e.reportPrefillProgress(slot, start, &last_report, e.prefill_done[slot].load(.acquire));
         }
         if (i < tokens.len) {
             // 取消发生在提交完所有块之前：没有 want_logits 作业，排空流水线。
             e.drainInFlight();
             return .{ .written = i, .cancelled = true };
         }
-        const done = e.done_qs[slot].pop().?;
-        e.free_q.push(done);
-        return .{ .written = i, .cancelled = common.cancelled(cancel) };
+        // 等待末块完成：轮询完成队列并按末 stage 的处理计数上报进度。
+        while (true) {
+            if (e.done_qs[slot].tryPop()) |done| {
+                e.free_q.push(done);
+                return .{ .written = i, .cancelled = common.cancelled(cancel) };
+            }
+            e.reportPrefillProgress(slot, start, &last_report, e.prefill_done[slot].load(.acquire));
+            e.io.sleep(Io.Duration.fromNanoseconds(100 * std.time.ns_per_ms), .awake) catch {};
+        }
     }
 
     fn runDecode(e: *Engine, token: u32, pos: u32, slot: usize) void {
@@ -1740,7 +1784,7 @@ pub const Engine = struct {
         }
         var next: u32 = e.sampleSlot(slot);
         const mid_ts = Io.Clock.Timestamp.now(io, .awake);
-        e.reportPrefill(slot, @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6);
+        e.reportPrefill(slot, @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6, 0);
 
         var gen: std.ArrayList(u32) = .empty;
         errdefer gen.deinit(a);
@@ -1929,9 +1973,9 @@ pub const Engine = struct {
     }
 
     /// 预填充完成、首 token 采样后通知 HTTP 服务层，打印“生成开始”日志。
-    fn reportPrefill(e: *Engine, slot: usize, ms: f64) void {
+    fn reportPrefill(e: *Engine, slot: usize, ms: f64, hit: usize) void {
         const s = &e.slot_states[slot];
-        if (s.prefill_cb) |cb| cb(s.prefill_ctx, ms);
+        if (s.prefill_cb) |cb| cb(s.prefill_ctx, ms, hit);
     }
 
     /// 当前并发槽位数（`LoadOptions.slots`，至少 1）。
@@ -1953,11 +1997,39 @@ pub const Engine = struct {
     pub fn setSlotPrefillCb(
         e: *Engine,
         slot: usize,
-        cb: ?*const fn (?*anyopaque, f64) void,
+        cb: ?*const fn (?*anyopaque, f64, usize) void,
         ctx: ?*anyopaque,
     ) void {
         e.slot_states[slot].prefill_cb = cb;
         e.slot_states[slot].prefill_ctx = ctx;
+    }
+
+    /// 设置指定槽的预填充进度回调（HTTP worker 在每个作业开始时登记）。
+    pub fn setSlotPrefillProgressCb(
+        e: *Engine,
+        slot: usize,
+        cb: ?*const fn (?*anyopaque, usize, f64) void,
+        ctx: ?*anyopaque,
+    ) void {
+        e.slot_states[slot].prefill_progress_cb = cb;
+        e.slot_states[slot].prefill_progress_ctx = ctx;
+    }
+
+    /// 距上次报告满 5 秒时上报累计已处理 token（`done`，由末 stage
+    /// 完成计数传入）与累计耗时；`last` 由调用方持有并在报告后刷新。
+    fn reportPrefillProgress(
+        e: *Engine,
+        slot: usize,
+        start: Io.Clock.Timestamp,
+        last: *Io.Clock.Timestamp,
+        done: usize,
+    ) void {
+        const s = &e.slot_states[slot];
+        const cb = s.prefill_progress_cb orelse return;
+        const now = Io.Clock.Timestamp.now(e.io, .awake);
+        if (last.durationTo(now).raw.nanoseconds < 5 * std.time.ns_per_s) return;
+        last.* = now;
+        cb(s.prefill_progress_ctx, done, @as(f64, @floatFromInt(start.durationTo(now).raw.nanoseconds)) / 1e6);
     }
 
     pub fn generate(
@@ -2000,7 +2072,7 @@ pub const Engine = struct {
         }
         var next: u32 = e.sampleSlot(slot);
         const mid_ts = Io.Clock.Timestamp.now(io, .awake);
-        e.reportPrefill(slot, @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6);
+        e.reportPrefill(slot, @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6, 0);
         var gen: std.ArrayList(u32) = .empty;
         errdefer gen.deinit(a);
         var pos: usize = prompt.len;
@@ -2069,7 +2141,7 @@ pub const Engine = struct {
         state.last_prefix_hit = hit;
         state.last_prefix_saved = if (prefix_cache_enabled) state.prefix_len else 0;
         const prefill_ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
-        e.reportPrefill(slot, prefill_ms);
+        e.reportPrefill(slot, prefill_ms, hit);
         if (pre.cancelled or pre.written != suffix.len) {
             return .{
                 .tokens = try a.alloc(u32, 0),
@@ -2223,6 +2295,7 @@ fn processJob(st: *Stage, job: *Job) void {
     if (rows == 1) forwardDecode(st, g, job) else forwardChunk(st, g, job);
 
     if (st.is_last) {
+        if (job.prefill) _ = e.prefill_done[job.slot].fetchAdd(rows, .monotonic);
         if (job.want_logits) {
             // 多槽：先把 logits 搬到本槽的缓冲再报完成，采样才不会被
             // 另一槽后续作业覆盖。host 中转经同步下载 + 上传完成。

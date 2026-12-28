@@ -913,7 +913,7 @@ pub const Engine = struct {
     arena: std.heap.ArenaAllocator,
     io: std.Io,
     /// HTTP 服务层登记的预填充完成回调（`Job.onPrefill`），其它入口保持 null。
-    prefill_cb: ?*const fn (?*anyopaque, f64) void = null,
+    prefill_cb: ?*const fn (?*anyopaque, f64, usize) void = null,
     prefill_ctx: ?*anyopaque = null,
     /// 统一模型源（GGUF 或 safetensors 目录），引擎不区分存储格式。
     loaded: *model_source.ModelSource.Loaded = undefined,
@@ -3417,8 +3417,8 @@ pub const Engine = struct {
         return e.generateRows(a, prompt, &.{}, 0, n, progress, ctx, null);
     }
     /// 预填充完成、首 token 采样后通知 HTTP 服务层，打印“生成开始”日志。
-    fn reportPrefill(e: *Engine, ms: f64) void {
-        if (e.prefill_cb) |cb| cb(e.prefill_ctx, ms);
+    fn reportPrefill(e: *Engine, ms: f64, hit: usize) void {
+        if (e.prefill_cb) |cb| cb(e.prefill_ctx, ms, hit);
     }
 
     pub fn generateRows(e: *Engine, a: A, prompt: []const u32, rows: []const common.InputRow, next: u32, n: usize, progress: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const common.Cancel) !common.GenResult {
@@ -3475,7 +3475,7 @@ pub const Engine = struct {
         }
         try e.fillCache(a, count, null);
         const mid = std.Io.Clock.Timestamp.now(e.io, .awake);
-        e.reportPrefill(@as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6);
+        e.reportPrefill(@as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6, 0);
         if (prof_on) std.debug.print("[qwen4exp-batch] get={d:.1}ms upload={d:.1}ms wave={d:.1}ms cpu={d:.1}ms merge={d:.1}ms hotfill={d:.1}ms fillcache={d:.1}ms q8pack={d:.1}ms prom(ring={d} direct={d} sync={d:.1}ms memcpy={d:.1}ms)\n", .{ @as(f64, @floatFromInt(cgw_get_ns)) / 1e6, @as(f64, @floatFromInt(cgw_upload_ns)) / 1e6, @as(f64, @floatFromInt(cgw_wave_ns)) / 1e6, @as(f64, @floatFromInt(cgw_cpu_ns)) / 1e6, @as(f64, @floatFromInt(cgw_merge_ns)) / 1e6, @as(f64, @floatFromInt(cg_hotfill_ns)) / 1e6, @as(f64, @floatFromInt(cg_fillcache_ns)) / 1e6, @as(f64, @floatFromInt(cg_q8pack_ns)) / 1e6, prom_ring_n, prom_direct_n, @as(f64, @floatFromInt(prom_sync_ns)) / 1e6, @as(f64, @floatFromInt(prom_memcpy_ns)) / 1e6 });
         if (prof_on) std.debug.print("[qwen4exp-gprefill] routes={d:.1}ms prep={d:.1}ms hot={d:.1}ms upload={d:.1}ms compute={d:.1}ms wave={d:.1}ms | layer pre={d:.1}ms mix={d:.1}ms post={d:.1}ms ffn={d:.1}ms\n", .{ @as(f64, @floatFromInt(cgp_routes_ns)) / 1e6, @as(f64, @floatFromInt(cgp_prep_ns)) / 1e6, @as(f64, @floatFromInt(cgp_hot_ns)) / 1e6, @as(f64, @floatFromInt(cgp_up_ns)) / 1e6, @as(f64, @floatFromInt(cgp_comp_ns)) / 1e6, @as(f64, @floatFromInt(cgp_wave_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lpre_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lmix_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lpost_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lffn_ns)) / 1e6 });
         if (prof_on) std.debug.print("[qwen4exp-gprefill2] lin in={d:.1}ms st={d:.1}ms delta={d:.1}ms out={d:.1}ms | attn qkv={d:.1}ms kv={d:.1}ms core={d:.1}ms (sel={d:.1} idx={d:.1}) out={d:.1}ms | ffn dense={d:.1}ms expert={d:.1}ms | input={d:.1}ms\n", .{ @as(f64, @floatFromInt(cgp_lin_in_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_st_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_delta_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_out_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_qkv_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_kv_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_core_ns)) / 1e6, @as(f64, @floatFromInt(cgp_sel_ns)) / 1e6, @as(f64, @floatFromInt(cgp_idx_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_out_ns)) / 1e6, @as(f64, @floatFromInt(cgp_ffn_dense_ns)) / 1e6, @as(f64, @floatFromInt(cgp_ffn_expert_ns)) / 1e6, @as(f64, @floatFromInt(cgp_input_ns)) / 1e6 });
@@ -7657,7 +7657,7 @@ const CudaGraph = struct {
             break :blk @as(u32, 0);
         };
         const mid = std.Io.Clock.Timestamp.now(e.io, .awake);
-        e.reportPrefill(@as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6);
+        e.reportPrefill(@as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6, 0);
         if (prof_on) std.debug.print("[qwen4exp-batch] get={d:.1}ms upload={d:.1}ms wave={d:.1}ms cpu={d:.1}ms merge={d:.1}ms hotfill={d:.1}ms fillcache={d:.1}ms q8pack={d:.1}ms prom(ring={d} direct={d} sync={d:.1}ms memcpy={d:.1}ms)\n", .{ @as(f64, @floatFromInt(cgw_get_ns)) / 1e6, @as(f64, @floatFromInt(cgw_upload_ns)) / 1e6, @as(f64, @floatFromInt(cgw_wave_ns)) / 1e6, @as(f64, @floatFromInt(cgw_cpu_ns)) / 1e6, @as(f64, @floatFromInt(cgw_merge_ns)) / 1e6, @as(f64, @floatFromInt(cg_hotfill_ns)) / 1e6, @as(f64, @floatFromInt(cg_fillcache_ns)) / 1e6, @as(f64, @floatFromInt(cg_q8pack_ns)) / 1e6, prom_ring_n, prom_direct_n, @as(f64, @floatFromInt(prom_sync_ns)) / 1e6, @as(f64, @floatFromInt(prom_memcpy_ns)) / 1e6 });
         if (prof_on) std.debug.print("[qwen4exp-gprefill] routes={d:.1}ms prep={d:.1}ms hot={d:.1}ms upload={d:.1}ms compute={d:.1}ms wave={d:.1}ms | layer pre={d:.1}ms mix={d:.1}ms post={d:.1}ms ffn={d:.1}ms\n", .{ @as(f64, @floatFromInt(cgp_routes_ns)) / 1e6, @as(f64, @floatFromInt(cgp_prep_ns)) / 1e6, @as(f64, @floatFromInt(cgp_hot_ns)) / 1e6, @as(f64, @floatFromInt(cgp_up_ns)) / 1e6, @as(f64, @floatFromInt(cgp_comp_ns)) / 1e6, @as(f64, @floatFromInt(cgp_wave_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lpre_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lmix_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lpost_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lffn_ns)) / 1e6 });
         if (prof_on) std.debug.print("[qwen4exp-gprefill2] lin in={d:.1}ms st={d:.1}ms delta={d:.1}ms out={d:.1}ms | attn qkv={d:.1}ms kv={d:.1}ms core={d:.1}ms (sel={d:.1} idx={d:.1}) out={d:.1}ms | ffn dense={d:.1}ms expert={d:.1}ms | input={d:.1}ms\n", .{ @as(f64, @floatFromInt(cgp_lin_in_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_st_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_delta_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_out_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_qkv_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_kv_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_core_ns)) / 1e6, @as(f64, @floatFromInt(cgp_sel_ns)) / 1e6, @as(f64, @floatFromInt(cgp_idx_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_out_ns)) / 1e6, @as(f64, @floatFromInt(cgp_ffn_dense_ns)) / 1e6, @as(f64, @floatFromInt(cgp_ffn_expert_ns)) / 1e6, @as(f64, @floatFromInt(cgp_input_ns)) / 1e6 });
@@ -8358,7 +8358,7 @@ const CudaGraph = struct {
             chunk_index += 1;
         }
         const mid = std.Io.Clock.Timestamp.now(io, .awake);
-        e.reportPrefill(@as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6);
+        e.reportPrefill(@as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6, 0);
         if (prefill_cancelled) return .{
             .tokens = try a.alloc(u32, 0),
             .prefill_ms = @as(f64, @floatFromInt(start.durationTo(mid).raw.nanoseconds)) / 1e6,
