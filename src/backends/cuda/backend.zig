@@ -9245,50 +9245,51 @@ test "CUDA 窗口与全注意力: f16/q8_0/q4_0 的分片加载、尾块与空�
     var got_all: [n_max]f32 = undefined;
     const scale = 1.0 / @sqrt(@as(f32, hd));
     const kinds = [_]c_int{ 0, 1, 2 };
-    for ([_]usize{ 5, 9 }) |rows| {
-    const n = rows * heads * hd;
-    const ref = ref_all[0..n];
-    const got = got_all[0..n];
-    for (kinds) |kind| {
-        const row_bytes: usize = switch (kind) {
-            0 => hd * 2,
-            1 => (hd / 32) * 34,
-            else => (hd / 32) * 18,
-        };
-        const kbytes = try alloc.alloc(u8, total_rows * row_bytes);
-        defer alloc.free(kbytes);
-        const vbytes = try alloc.alloc(u8, total_rows * row_bytes);
-        defer alloc.free(vbytes);
-        for (0..total_rows) |r| {
-            if (kind == 0) {
-                for (0..hd) |j| {
-                    const kh: f16 = @floatCast(src_k[r * hd + j]);
-                    const vh: f16 = @floatCast(src_v[r * hd + j]);
-                    std.mem.writeInt(u16, kbytes[r * row_bytes + 2 * j ..][0..2], @bitCast(kh), .little);
-                    std.mem.writeInt(u16, vbytes[r * row_bytes + 2 * j ..][0..2], @bitCast(vh), .little);
+    // 单行、5/6 行、7/8 行整块验证与 9 行尾块，覆盖每种共享瓦片布局。
+    for ([_]usize{ 1, 5, 6, 7, 8, 9 }) |rows| {
+        const n = rows * heads * hd;
+        const ref = ref_all[0..n];
+        const got = got_all[0..n];
+        for (kinds) |kind| {
+            const row_bytes: usize = switch (kind) {
+                0 => hd * 2,
+                1 => (hd / 32) * 34,
+                else => (hd / 32) * 18,
+            };
+            const kbytes = try alloc.alloc(u8, total_rows * row_bytes);
+            defer alloc.free(kbytes);
+            const vbytes = try alloc.alloc(u8, total_rows * row_bytes);
+            defer alloc.free(vbytes);
+            for (0..total_rows) |r| {
+                if (kind == 0) {
+                    for (0..hd) |j| {
+                        const kh: f16 = @floatCast(src_k[r * hd + j]);
+                        const vh: f16 = @floatCast(src_v[r * hd + j]);
+                        std.mem.writeInt(u16, kbytes[r * row_bytes + 2 * j ..][0..2], @bitCast(kh), .little);
+                        std.mem.writeInt(u16, vbytes[r * row_bytes + 2 * j ..][0..2], @bitCast(vh), .little);
+                    }
+                } else if (kind == 1) {
+                    try quant.quantizeQ8_0(src_k[r * hd ..][0..hd], kbytes[r * row_bytes ..][0..row_bytes]);
+                    try quant.quantizeQ8_0(src_v[r * hd ..][0..hd], vbytes[r * row_bytes ..][0..row_bytes]);
+                } else {
+                    try quant.quantizeQ4_0(src_k[r * hd ..][0..hd], kbytes[r * row_bytes ..][0..row_bytes]);
+                    try quant.quantizeQ4_0(src_v[r * hd ..][0..hd], vbytes[r * row_bytes ..][0..row_bytes]);
                 }
-            } else if (kind == 1) {
-                try quant.quantizeQ8_0(src_k[r * hd ..][0..hd], kbytes[r * row_bytes ..][0..row_bytes]);
-                try quant.quantizeQ8_0(src_v[r * hd ..][0..hd], vbytes[r * row_bytes ..][0..row_bytes]);
-            } else {
-                try quant.quantizeQ4_0(src_k[r * hd ..][0..hd], kbytes[r * row_bytes ..][0..row_bytes]);
-                try quant.quantizeQ4_0(src_v[r * hd ..][0..hd], vbytes[r * row_bytes ..][0..row_bytes]);
+            }
+            const dk: [*]const f32 = @ptrCast(@alignCast(try ctx.upload(kbytes)));
+            const dv: [*]const f32 = @ptrCast(@alignCast(try ctx.upload(vbytes)));
+            for ([_]c_int{ 0, 53 }) |window| {
+                try std.testing.expectEqual(0, Launch.attn_chunk_window(dq, dg, dk, dv, dst, pos0, @intCast(rows), window, heads, heads, hd, hd, scale, kind, null));
+                try MatvecContext.copyFromDevice(std.mem.sliceAsBytes(ref), out);
+                for ([_]c_int{ 1, 8, 32 }) |splits| {
+                    try std.testing.expectEqual(0, Launch.attn_flash_full(dq, dg, dk, dv, dst, part, pos0, @intCast(rows), window, heads, 1, hd, hd, scale, splits, kind, null));
+                    try MatvecContext.copyFromDevice(std.mem.sliceAsBytes(got), out);
+                    // q8_0/q4_0 在共享瓦片加载时反量化成 half 再进 tensor core；
+                    // 与逐元素 float 反量化的参照相比只差 half 舍入与归约顺序。
+                    for (ref, got) |a, b| try std.testing.expectApproxEqAbs(a, b, 0.004);
+                }
             }
         }
-        const dk: [*]const f32 = @ptrCast(@alignCast(try ctx.upload(kbytes)));
-        const dv: [*]const f32 = @ptrCast(@alignCast(try ctx.upload(vbytes)));
-        for ([_]c_int{ 0, 53 }) |window| {
-            try std.testing.expectEqual(0, Launch.attn_chunk_window(dq, dg, dk, dv, dst, pos0, @intCast(rows), window, heads, heads, hd, hd, scale, kind, null));
-            try MatvecContext.copyFromDevice(std.mem.asBytes(&ref), out);
-            for ([_]c_int{ 1, 8, 32 }) |splits| {
-                try std.testing.expectEqual(0, Launch.attn_flash_full(dq, dg, dk, dv, dst, part, pos0, @intCast(rows), window, heads, 1, hd, hd, scale, splits, kind, null));
-                try MatvecContext.copyFromDevice(std.mem.asBytes(&got), out);
-                // q8_0/q4_0 在共享瓦片加载时反量化成 half 再进 tensor core；
-                // 与逐元素 float 反量化的参照相比只差 half 舍入与归约顺序。
-                for (ref, got) |a, b| try std.testing.expectApproxEqAbs(a, b, 0.004);
-            }
-        }
-    }
     }
 }
 

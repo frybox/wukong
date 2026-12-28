@@ -1736,18 +1736,15 @@ pub const Engine = struct {
         const min_take: usize = @min(@as(usize, 5), dest.len);
         for ([_][]const u32{ prompt, generated[0 .. generated.len - suffix_len] }) |history| {
             if (history.len < suffix_len + min_take) continue;
-            // 限制逐轮扫描量，长文档只查最近 32K。
-            const recent = history[history.len -| 32768 ..];
-            var bound: usize = recent.len;
-            while (bound >= suffix_len) {
-                const i = std.mem.findLast(u32, recent[0..bound], suffix) orelse break;
-                const take = @min(dest.len, recent.len - (i + suffix_len));
-                if (take >= min_take) {
-                    @memcpy(dest[0..take], recent[i + suffix_len ..][0..take]);
-                    return take;
-                }
-                if (i == 0) break;
-                bound = i;
+            // 长文档的引用可能位于开头。先排除没有足够后续的末尾，
+            // 倒序筛选末 token，再核对整个后缀，避免逐位置比较六个 token。
+            var end = history.len - min_take;
+            while (end >= suffix_len) : (end -= 1) {
+                if (history[end - 1] != suffix[suffix_len - 1]) continue;
+                if (!std.mem.eql(u32, history[end - suffix_len .. end], suffix)) continue;
+                const take = @min(dest.len, history.len - end);
+                @memcpy(dest[0..take], history[end..][0..take]);
+                return take;
             }
         }
         return 0;
@@ -1892,7 +1889,7 @@ pub const Engine = struct {
         var ns_ingest: i96 = 0;
         // 完整接受一次长匹配后才扩到 64 行，遇到分歧立即缩短。
         var lookup_limit: usize = 31;
-        // 草稿模型提议宽度：连续两轮全接受且置信度未截断时扩宽到 7，见 nextDraftWidth。
+        // 短上下文沿用连续命中后逐步扩宽的策略，见 nextDraftWidth。
         var draft_width_state: DraftWidthState = .{};
 
         outer: while (gen.items.len < n) {
@@ -1917,7 +1914,9 @@ pub const Engine = struct {
                 gen.items.len - recent_changes[changed % recent_changes.len] <= 64)))
                 strict_until = gen.items.len + 32;
             const allow_gap = relaxed and gen.items.len >= strict_until;
-            const draft_width: usize = if (allow_gap) 15 else draft_width_state.width;
+            // 长上下文严格贪心解码中，DFlash 最多提议三项，连同锚点只验证四行。
+            // 文档匹配独立使用较长的验证块，显式指定的草稿宽度仍优先。
+            const draft_width: usize = if (allow_gap) 15 else if (pos0 >= 32768 and greedy and e.kind == .cuda) 3 else draft_width_state.width;
             const avail = e.limit - pos0;
             const max_rows = @min(st.verify_rows, avail);
             const room = max_rows -| 1;
@@ -2796,6 +2795,12 @@ test "muse_glimmer: 仅从已提交历史提议，按剩余预算截断" {
     var back: [5]u32 = undefined;
     try testing.expectEqual(5, Engine.lookupContinuation(&.{}, &generated, &back));
     try testing.expectEqualSlices(u32, &.{ 10, 11, 12, 13, 14 }, &back);
+    // 匹配点在最后 32K 之前，且末尾的同名片段没有足够后续。
+    var doc: [40000]u32 = @splat(0);
+    @memcpy(doc[0..prompt.len], &prompt);
+    @memcpy(doc[doc.len - 6 ..], prompt[0..6]);
+    try testing.expectEqual(5, Engine.lookupContinuation(&doc, prompt[0..6], &chain));
+    try testing.expectEqualSlices(u32, prompt[6..11], &chain);
     // 提示词优先于已生成文本自身的重复。
     const prompt2 = [_]u32{ 1, 2, 3, 4, 5, 6, 20, 21, 22, 23, 24 };
     const gen2 = [_]u32{ 1, 2, 3, 4, 5, 6, 30, 31, 32, 33, 34, 1, 2, 3, 4, 5, 6 };

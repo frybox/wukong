@@ -3048,23 +3048,33 @@ static __device__ __forceinline__ void flash_decode_kv_block(half *tile, const u
     const __half2 d2 = __halves2half2(dh, dh);
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
-        unsigned char qs[8];
-        if constexpr (KVKIND == 1) {
-            memcpy(qs, blk + 2 + c * 8, 8);
-        } else {
-            const bool hi = c >= 2;
-            memcpy(qs, blk + 2 + (hi ? (c - 2) * 8 : c * 8), 8);
-        }
         unsigned w[4];
+        if constexpr (KVKIND == 1) {
+            // 翻转符号位后每字节为 q+128。拼入 half 的低八位得到 1024+128+q，
+            // 减去 1152 精确恢复两个有符号整数，再按原顺序乘以块尺度。
+            const __half2 bias = __float2half2_rn(1152.f);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const unsigned b0 = qs[2 * j], b1 = qs[2 * j + 1];
-            const int q0 = (KVKIND == 1) ? (int)(signed char)b0
-                : ((int)(((c >= 2) ? ((b0 >> 4) & 0x0Fu) : (b0 & 0x0Fu))) - 8);
-            const int q1 = (KVKIND == 1) ? (int)(signed char)b1
-                : ((int)(((c >= 2) ? ((b1 >> 4) & 0x0Fu) : (b1 & 0x0Fu))) - 8);
-            const __half2 h = __hmul2(d2, __floats2half2_rn((float)q0, (float)q1));
-            w[j] = *reinterpret_cast<const unsigned *>(&h);
+            for (int i = 0; i < 2; ++i) {
+                unsigned x;
+                memcpy(&x, blk + 2 + c * 8 + i * 4, 4);
+                x ^= 0x80808080u;
+#pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    const unsigned bits = __byte_perm(x, 0x64646464u, t ? 0x4342 : 0x4140);
+                    const __half2 h = __hmul2(d2, __hsub2(*reinterpret_cast<const __half2 *>(&bits), bias));
+                    w[2 * i + t] = *reinterpret_cast<const unsigned *>(&h);
+                }
+            }
+        } else {
+            const unsigned char *qs = blk + 2 + (c % 2) * 8;
+            const int shift = c >= 2 ? 4 : 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int q0 = ((qs[2 * j] >> shift) & 15) - 8;
+                const int q1 = ((qs[2 * j + 1] >> shift) & 15) - 8;
+                const __half2 h = __hmul2(d2, __floats2half2_rn((float)q0, (float)q1));
+                w[j] = *reinterpret_cast<const unsigned *>(&h);
+            }
         }
         const int dst_chunk = (b * 4 + c) ^ (p & 7);
         *reinterpret_cast<uint4 *>(tile + (size_t)p * DIM + (size_t)dst_chunk * 8) =
@@ -3144,7 +3154,7 @@ static __global__ void __launch_bounds__(64 * QROWS) attn_flash_pair_kernel(
     half (*values)[KTILE * DIM] = reinterpret_cast<half (*)[KTILE * DIM]>(reinterpret_cast<half *>(flash_smem) + 2 * KTILE * DIM);
     unsigned char *raw_k = reinterpret_cast<unsigned char *>(values + 2);
     unsigned char *raw_v = raw_k + (KVKIND == 0 ? 0 : KTILE * FLASH_RAW_ROW);
-    half (*prob)[8][16] = reinterpret_cast<half (*)[8][16]>(raw_v + (KVKIND == 0 ? 0 : KTILE * FLASH_RAW_ROW));
+    half (*prob)[16][8] = reinterpret_cast<half (*)[16][8]>(raw_v + (KVKIND == 0 ? 0 : KTILE * FLASH_RAW_ROW));
     constexpr int DIM_CHUNKS = DIM / 8;
     auto prefetch_f16 = [&](int j, int bank) {
         constexpr int total = 2 * KTILE * DIM_CHUNKS;
@@ -3262,6 +3272,7 @@ static __global__ void __launch_bounds__(64 * QROWS) attn_flash_pair_kernel(
 #pragma unroll
             for (int i = 0; i < 4; ++i) score[0][i] = (score[0][i] + score[1][i]) + (score[2][i] + score[3][i]);
             float *sc = score[0];
+            float weights[4];
             float alpha[2];
             const int klo = jj + group, khi = klo + 8;
             const bool oklo = group < count && klo < row_total && klo >= row_vis;
@@ -3288,12 +3299,18 @@ static __global__ void __launch_bounds__(64 * QROWS) attn_flash_pair_kernel(
                 for (int d = 4; d < 32; d *= 2) sum += __shfl_xor_sync(~0u, sum, d);
                 mass[hh] = mass[hh] * al + sum;
                 peak[hh] = pk;
-                prob[warp][2 * col + hh][group] = __float2half_rn(a);
-                prob[warp][2 * col + hh][group + 8] = __float2half_rn(b);
+                weights[hh] = a;
+                weights[hh + 2] = b;
             }
+            // 按 [key][头] 成对写入，再由 ldmatrix 转置成 PV 的 B 操作数。
+            half *scratch = &prob[warp][0][0];
+            auto *pairs = reinterpret_cast<half2 *>(scratch);
+            pairs[lane] = __floats2half2_rn(weights[0], weights[1]);
+            pairs[lane + 32] = __floats2half2_rn(weights[2], weights[3]);
             __syncwarp();
-            const auto *b = reinterpret_cast<const unsigned *>(prob[warp][group]);
-            const unsigned b0 = b[col], b1 = b[col + 4];
+            unsigned b0, b1;
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+                : "=r"(b0), "=r"(b1) : "r"((unsigned)__cvta_generic_to_shared(scratch + p_row * 8)) : "memory");
             const bool any_rescale = __any_sync(~0u, rescale);
 #pragma unroll
             for (int z = 0; z < DIM / 16; ++z) {
@@ -3319,7 +3336,11 @@ static __global__ void __launch_bounds__(64 * QROWS) attn_flash_pair_kernel(
                 dst[z * 16 + group] = acc[z][jj];
                 dst[z * 16 + group + 8] = acc[z][jj + 2];
             }
-            if (group == 0) { dst[DIM] = peak[jj]; dst[DIM + 1] = mass[jj]; }
+            if (group == 0) {
+                // 片内使用 exp2，公共合并内核使用 exp，峰值需恢复到自然对数尺度。
+                dst[DIM] = peak[jj] * 0.6931471805599453f;
+                dst[DIM + 1] = mass[jj];
+            }
         }
     }
 }
@@ -3366,12 +3387,13 @@ extern "C" int wk_launch_attn_flash_full(
     if (splits < 1) splits = 1;
     const int tiles_per_kv = (heads / kv + 7) / 8;
     const int pairs = (tiles_per_kv + 1) / 2;
-    // 解码保持单行 block（小 smem 换占用率）；推测验证按 5 行合并；prefill
-    // 默认 6 行：384 线程允许 168 寄存器无溢出，且 1024/2048 块宽下 grid 恰好
-    // 是 SM 数的整数倍。`$WUKONG_CUDA_FLASH_QROWS` 可覆盖 5/6 做 A/B。
+    // 解码保持单行 block。Glimmer 的 7、8 行验证用一块读完 KV，避免尾块重复扫描。
+    // 预填充默认 6 行：384 线程允许 168 寄存器无溢出，且 1024/2048 块宽下 grid 恰好
+    // 是 SM 数的整数倍。`$WUKONG_CUDA_FLASH_QROWS` 可覆盖 5/6/8 做 A/B。
     int qrows = 1;
     if (rows > 1) {
         qrows = rows <= 5 ? 5 : 6;
+        if (hd == 128 && kv_kind == 1 && heads / kv == 16 && (rows == 7 || rows == 8)) qrows = 8;
         static int env_qrows = -1;
         if (env_qrows < 0) {
             const char *e = getenv("WUKONG_CUDA_FLASH_QROWS");
