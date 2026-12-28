@@ -629,6 +629,14 @@ const Stage = struct {
 /// 是否启用 Muse 跨请求前缀复用；`WUKONG_NO_PREFIX_CACHE` 可关闭。
 pub var prefix_cache_enabled = true;
 
+/// Muse CUDA 默认启用半精度 prefill（文档中的预填充速度需要它）；
+/// `WUKONG_CUDA_FP16_PREFILL=0` 可回退量化投影。
+fn halfPrefillDefault() bool {
+    const v = process_env.get("WUKONG_CUDA_FP16_PREFILL") orelse return true;
+    const t = std.mem.trim(u8, v, " \t\r\n");
+    return !std.mem.eql(u8, t, "0");
+}
+
 /// 一个并发槽位的独立状态：采样器、前缀复用序列与预填充回调。
 /// 槽的 KV 区域在每个 stage 的 `kv` 数组里按槽隔离（`kv[slot * n_local + li]`）。
 const SlotState = struct {
@@ -645,6 +653,8 @@ const SlotState = struct {
     prefix_len: usize = 0,
     last_prefix_hit: usize = 0,
     last_prefix_saved: usize = 0,
+    /// 草稿环形 KV 已覆盖到的目标前缀长度（与 prefix_tokens 一致时可直接续用）。
+    draft_prefix_len: usize = 0,
 };
 
 pub const Engine = struct {
@@ -690,6 +700,12 @@ pub const Engine = struct {
     head_host_scratch_by_slot: [][]f32 = &.{},
     /// 采样用的 logits 区域（单槽时别名末 stage 的设备缓冲）。
     logits_buf: Buf = Buf.empty,
+    /// 非贪心推测验证：批量验证后把各行 logits 带回主机的缓冲区。
+    verify_host_logits: []f32 = &.{},
+    verify_host_scratch: []f32 = &.{},
+    /// 预填充时只把与最后这个绝对位置相交的块注入草稿环形 KV：草稿注意力只
+    /// 看最近 `window + block` 个位置，早期块注入既不会被读到又白白消耗时间。
+    draft_ingest_from: usize = 0,
     prof: bool = false,
 
     pub const max_seq_floor: usize = 16;
@@ -762,12 +778,12 @@ pub const Engine = struct {
         const dec = (3 * hidden + 3 * q_dim + 2 * kv_dim + 2 * n_ff + max_seq + hidden + 2 * vocab) * f32b;
         // chunk 缓冲（att 复用 decode 的）
         const ch = chunk * (3 * hidden + 3 * q_dim + 2 * kv_dim + 2 * n_ff) * f32b;
-        // 后端 scratch：d_act/d_out（k*widest）+ d_xq（q8_k 打包）+ d_deq + 注意力切分缓冲
-        const q8k_per_256 = 292;
-        const xq = chunk * (widest / 256 + 1) * q8k_per_256;
-        const backend_k = chunk * widest * f32b * 2 + xq + widest * f32b + (3 << 20);
+        // 后端 scratch：Muse 的激活/输出都是引擎自有的设备缓冲，CUDA 后端对
+        // 本路径启用 lazy_act_out，不再预分配 chunk 尺度的 d_act/d_out/d_xq；
+        // 这里只计解码尺度和常驻小缓冲。
+        const backend_k = widest * f32b * 2 + (3 << 20);
         // 半精度投影逐矩阵解包，工作区复用，按最宽的投影预留。
-        const half_bytes = if (chunk >= 512 and @import("../backends/cuda/backend.zig").halfPrefillEnabled())
+        const half_bytes = if (chunk >= 512 and halfPrefillDefault())
             (widest * hidden + chunk * (widest + hidden)) * @sizeOf(f16) + (4 << 20)
         else
             0;
@@ -861,7 +877,7 @@ pub const Engine = struct {
         e.cfg = try parseConfig(alloc, loaded_ptr);
         const cfg = &e.cfg;
 
-        const half_prefill = kind == .cuda and @import("../backends/cuda/backend.zig").halfPrefillEnabled();
+        const half_prefill = kind == .cuda and halfPrefillDefault();
         if (half_prefill) e.chunk = 2048;
         if (process_env.get("WUKONG_MUSE_CHUNK")) |v| {
             const n = std.fmt.parseInt(usize, v, 10) catch 0;
@@ -1206,6 +1222,8 @@ pub const Engine = struct {
         st.logits_rows = try st.exec.allocBuf(max_rows * e.cfg.vocab);
         st.norm_rows = try st.exec.allocBuf(max_rows * e.cfg.hidden);
         st.verify_rows = max_rows;
+        e.verify_host_logits = try e.alloc.alloc(f32, max_rows * e.cfg.vocab);
+        e.verify_host_scratch = try e.alloc.alloc(f32, e.cfg.vocab);
         e.draft = m;
     }
 
@@ -1232,6 +1250,10 @@ pub const Engine = struct {
             e.alloc.free(e.prefill_done);
             e.prefill_done = &.{};
         }
+        if (e.verify_host_logits.len != 0) e.alloc.free(e.verify_host_logits);
+        if (e.verify_host_scratch.len != 0) e.alloc.free(e.verify_host_scratch);
+        e.verify_host_logits = &.{};
+        e.verify_host_scratch = &.{};
         if (e.jobs.len != 0) {
             for (e.jobs) |j| {
                 e.alloc.free(j.tokens);
@@ -1310,6 +1332,8 @@ pub const Engine = struct {
                 return error.BackendUnavailable;
             }
             cb.multi_device = true;
+            cb.half_prefill = halfPrefillDefault();
+            cb.lazy_act_out = true;
             st.cuda = cb;
             st.exec = cb.exec();
             // CUDA 后端需要 io（`matvecBatchK` 的计时用 `self.io`）；`setThreads`
@@ -1749,7 +1773,9 @@ pub const Engine = struct {
             !cfg.isStop(target) and !cfg.isStop(candidate) and gap >= 0 and gap <= margin;
     }
 
-    /// 默认使用主模型贪心判定。近似判定必须显式开启，且禁用历史提议。
+    /// 草稿推测解码：贪心用 argmax 严格/近似验证，温度 > 0 用点质量草稿的
+    /// 概率拒绝采样精确验证。`use_cache` 为真时复用前缀 KV，并在草稿环形
+    /// KV 与目标前缀不一致时只回填最近一个草稿窗口的 target 特征。
     fn generateDraft(
         e: *Engine,
         a: std.mem.Allocator,
@@ -1760,18 +1786,45 @@ pub const Engine = struct {
         ctx: ?*anyopaque,
         halt: ?*const common.Cancel,
         slot: usize,
+        use_cache: bool,
     ) !common.GenResult {
         const io = e.io;
         const dr = e.draft.?;
         const st = e.stages[0];
-        // 草稿路径的验证批会写未提交的尾部行；本请求内缓存无效，结束时按
-        // 实际已提交前缀重建。后续请求命中该前缀时走 generatePlainCached。
-        e.invalidatePrefix(slot);
-        e.slot_states[slot].last_prefix_hit = 0;
-        e.slot_states[slot].last_prefix_saved = 0;
+        const slot_state = &e.slot_states[slot];
+        const greedy = slot_state.sampler.temperature <= 0;
+        var prefix_hit: usize = 0;
+        if (use_cache and rows.len == 0) {
+            prefix_hit = e.prefixHit(slot, prompt);
+            if (prefix_hit > 0) e.truncatePrefix(slot, prefix_hit) else e.invalidatePrefix(slot);
+        } else {
+            e.invalidatePrefix(slot);
+            slot_state.draft_prefix_len = 0;
+        }
+        slot_state.last_prefix_hit = prefix_hit;
+        slot_state.last_prefix_saved = 0;
+        e.draft_ingest_from = prompt.len -| (dr.cfg.window + dr.cfg.block_size);
         const start_ts = Io.Clock.Timestamp.now(io, .awake);
-        const pre = e.runChunksRowsCancel(prompt, rows, 0, slot, halt);
-        if (pre.cancelled or pre.written != prompt.len) {
+        var pre: PrefillOutcome = .{ .written = 0, .cancelled = false };
+        if (prefix_hit > 0) {
+            const suffix = prompt[prefix_hit..];
+            pre = e.runChunksRowsCancel(suffix, &.{}, @intCast(prefix_hit), slot, halt);
+            if (prefix_cache_enabled and pre.written > 0) try e.appendPrefix(slot, suffix[0..pre.written]);
+            if (!pre.cancelled and pre.written == suffix.len and slot_state.draft_prefix_len != prefix_hit) {
+                // 草稿 KV 与目标前缀不匹配（例如重复提示或换了结尾问题）：用目标
+                // 重算最后约一个草稿窗口，回填草稿环形 KV 与目标特征捕获。
+                const warm_limit = dr.cfg.window + dr.cfg.block_size;
+                const warm = @min(prompt.len, warm_limit);
+                const start = prompt.len - warm;
+                const warm_res = e.runChunksRowsCancel(prompt[start..prompt.len], &.{}, @intCast(start), slot, halt);
+                if (warm_res.cancelled or warm_res.written != warm) pre = .{ .written = 0, .cancelled = true };
+            }
+        } else {
+            pre = e.runChunksRowsCancel(prompt, rows, 0, slot, halt);
+        }
+        const expected = if (prefix_hit > 0) prompt.len - prefix_hit else prompt.len;
+        if (pre.cancelled or pre.written != expected) {
+            slot_state.draft_prefix_len = 0;
             const ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds)) / 1e6;
             return .{
                 .tokens = try a.alloc(u32, 0),
@@ -1780,11 +1833,13 @@ pub const Engine = struct {
                 .ms_per_token = 0,
                 .hit_eos = false,
                 .hit_context_limit = false,
+                .prefix_hit = prefix_hit,
             };
         }
+        slot_state.draft_prefix_len = prompt.len;
         var next: u32 = e.sampleSlot(slot);
         const mid_ts = Io.Clock.Timestamp.now(io, .awake);
-        e.reportPrefill(slot, @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6, 0);
+        e.reportPrefill(slot, @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6, prefix_hit);
 
         var gen: std.ArrayList(u32) = .empty;
         errdefer gen.deinit(a);
@@ -1803,14 +1858,14 @@ pub const Engine = struct {
         const spec_prof = process_env.get("WUKONG_MUSE_SPEC_PROF") != null;
         const margin = std.fmt.parseFloat(f32, process_env.get("WUKONG_MUSE_DRAFT_GAP") orelse "0") catch return error.InvalidDraftGap;
         if (!std.math.isFinite(margin) or margin < 0 or margin > 6) return error.InvalidDraftGap;
-        const relaxed = e.kind == .cuda and margin > 0;
+        const relaxed = e.kind == .cuda and margin > 0 and greedy;
         var strict_until: usize = 0;
         var recent_changes: [10]usize = @splat(0);
         var gaps: [64]f32 = undefined;
         var changed: usize = 0;
         var regret: f64 = 0;
         if (relaxed) std.debug.print("[muse-glimmer] 近似验证，最大分差 {d}，关闭上下文提议\n", .{margin});
-        const use_lookup = !relaxed and e.draft_max == null and e.kind == .cuda and
+        const use_lookup = !relaxed and e.draft_max == null and e.kind == .cuda and greedy and
             !std.mem.eql(u8, process_env.get("WUKONG_MUSE_LOOKUP") orelse "1", "0");
         var ns_prop: i96 = 0;
         var ns_verify: i96 = 0;
@@ -1881,23 +1936,46 @@ pub const Engine = struct {
             inputs[0] = next;
             @memcpy(inputs[1 .. k + 1], chain[0..k]);
             const t_ver = if (spec_prof) Io.Clock.Timestamp.now(io, .awake) else undefined;
-            try e.verifyBatch(inputs[0 .. k + 1], pos0, y[0 .. k + 1], if (allow_gap) &gaps else null);
-            if (spec_prof) ns_verify += t_ver.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
             var m: usize = 0;
-            var deviations: usize = 0;
-            while (m < k) : (m += 1) {
-                if (y[m] == chain[m]) {
-                    if (e.cfg.isStop(y[m])) break;
-                    continue;
+            var next_after: u32 = undefined;
+            if (greedy) {
+                try e.verifyBatch(inputs[0 .. k + 1], pos0, y[0 .. k + 1], if (allow_gap) &gaps else null);
+                if (spec_prof) ns_verify += t_ver.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
+                var deviations: usize = 0;
+                while (m < k) : (m += 1) {
+                    if (y[m] == chain[m]) {
+                        if (e.cfg.isStop(y[m])) break;
+                        continue;
+                    }
+                    if (!allow_gap or !withinGap(e.cfg, y[m], chain[m], gaps[m], margin, deviations)) break;
+                    deviations += 1;
+                    recent_changes[changed % recent_changes.len] = gen.items.len + m;
+                    changed += 1;
+                    regret += gaps[m];
                 }
-                if (!allow_gap or !withinGap(e.cfg, y[m], chain[m], gaps[m], margin, deviations)) break;
-                deviations += 1;
-                recent_changes[changed % recent_changes.len] = gen.items.len + m;
-                changed += 1;
-                regret += gaps[m];
+                next_after = y[m];
+            } else {
+                const vocab = e.cfg.vocab;
+                try e.verifyBatchLogits(inputs[0 .. k + 1], pos0, e.verify_host_logits[0 .. (k + 1) * vocab]);
+                if (spec_prof) ns_verify += t_ver.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.nanoseconds;
+                while (m < k) : (m += 1) {
+                    const row_logits = e.verify_host_logits[m * vocab ..][0..vocab];
+                    const verdict = slot_state.sampler.acceptPoint(row_logits, e.verify_host_scratch, chain[m]);
+                    if (!verdict.ok) {
+                        next_after = verdict.tok;
+                        break;
+                    }
+                    if (e.cfg.isStop(chain[m])) {
+                        next_after = chain[m];
+                        break;
+                    }
+                }
+                if (m == k) {
+                    const last_logits = e.verify_host_logits[k * vocab ..][0..vocab];
+                    next_after = slot_state.sampler.sample(last_logits, e.verify_host_scratch);
+                }
             }
             lookup_limit = if (m == k and k >= 31) 63 else 31;
-            const next_after: u32 = y[m];
             rounds += 1;
             proposed += k;
             accepted += m;
@@ -1954,7 +2032,10 @@ pub const Engine = struct {
             e.invalidatePrefix(slot);
             try e.appendPrefix(slot, prompt);
             try e.appendPrefix(slot, gen.items[0..committed]);
-            e.slot_states[slot].last_prefix_saved = e.slot_states[slot].prefix_len;
+            slot_state.last_prefix_saved = slot_state.prefix_len;
+            slot_state.draft_prefix_len = slot_state.prefix_len;
+        } else {
+            slot_state.draft_prefix_len = 0;
         }
         const total = gen.items.len;
         return .{
@@ -1964,12 +2045,33 @@ pub const Engine = struct {
             .ms_per_token = decode_ms / @as(f64, @floatFromInt(@max(total, 1))),
             .hit_eos = eos,
             .hit_context_limit = !eos and hit_limit,
-            .prefix_saved = e.slot_states[slot].last_prefix_saved,
+            .prefix_hit = prefix_hit,
+            .prefix_saved = slot_state.last_prefix_saved,
             .spec_proposed = proposed,
             .spec_accepted = accepted,
             .spec_rounds = rounds,
             .spec_pos_reached = pos_reached,
         };
+    }
+
+    fn verifyBatchLogits(e: *Engine, tokens: []const u32, pos0: usize, out_host: []f32) !void {
+        const st = e.stages[0];
+        const rows = tokens.len;
+        if (rows == 0 or rows > st.verify_rows or out_host.len < rows * e.cfg.vocab) return error.InvalidBatchSize;
+        const j = e.free_q.pop() orelse return error.JobPoolExhausted;
+        j.n = rows;
+        j.slot = 0;
+        j.pos0 = @intCast(pos0);
+        j.want_logits = true;
+        j.all_logits = true;
+        j.skip_ingest = true;
+        j.input_rows = &.{};
+        @memcpy(j.tokens[0..rows], tokens);
+        st.in_q.push(j);
+        const done = e.done_qs[0].pop() orelse return error.JobPoolExhausted;
+        e.free_q.push(done);
+        const logits = st.logits_rows.span(0, rows * e.cfg.vocab);
+        st.exec.copyOut(backend.StepCtx{}, out_host[0 .. rows * e.cfg.vocab], logits);
     }
 
     /// 预填充完成、首 token 采样后通知 HTTP 服务层，打印“生成开始”日志。
@@ -2057,6 +2159,7 @@ pub const Engine = struct {
         const io = e.io;
         // 带输入行的请求包含视觉 embedding，输入与 token id 不再一一对应。
         e.invalidatePrefix(slot);
+        e.draft_ingest_from = 0;
         const start_ts = Io.Clock.Timestamp.now(io, .awake);
         const pre = e.runChunksRowsCancel(prompt, rows, 0, slot, halt);
         if (pre.cancelled or pre.written != prompt.len) {
@@ -2125,6 +2228,8 @@ pub const Engine = struct {
         slot: usize,
     ) !common.GenResult {
         const io = e.io;
+        e.slot_states[slot].draft_prefix_len = 0;
+        e.draft_ingest_from = 0;
         const start_ts = Io.Clock.Timestamp.now(io, .awake);
         const hit: usize = e.prefixHit(slot, prompt);
         if (hit > 0) {
@@ -2234,13 +2339,9 @@ pub const Engine = struct {
                 if (row.embedding.len != 0 and row.embedding.len != e.cfg.hidden) return error.InvalidEmbeddingWidth;
             }
         }
-        if (e.draft != null and e.slot_states[slot].sampler.temperature <= 0) {
+        if (e.draft != null) {
             if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
-            // 草稿路径不保存 draft 逐槽状态；命中 target 前缀时直接用普通缓存
-            // 路径跳过已计算前缀，避免重跑整段 prefill。
-            if (rows.len == 0 and e.prefixHit(slot, prompt) > 0)
-                return e.generatePlainCached(a, prompt, n, on_token, ctx, halt, slot);
-            return e.generateDraft(a, prompt, rows, n, on_token, ctx, halt, slot);
+            return e.generateDraft(a, prompt, rows, n, on_token, ctx, halt, slot, rows.len == 0);
         }
         if (rows.len != 0) {
             if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
@@ -2336,7 +2437,8 @@ fn layerDecode(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, slo
     const mh = st.mlp_h.span(0, n_ff);
     const mh1 = st.mlp_h1.span(0, n_ff);
 
-    if (st.engine.draft) |dr| if (dr.tapIndex(global_layer)) |ti| dr.captureTap(ex, g, ti, x, 1);
+    if (st.engine.draft) |dr| if (dr.tapIndex(global_layer)) |ti|
+        if (@as(usize, pos) + 1 > st.engine.draft_ingest_from) dr.captureTap(ex, g, ti, x, 1);
     // ---- 注意力 ----
     ex.rmsnorm(g, x1, x, lw.attn_norm, c.rms_eps);
     ex.matvec(g, q, lw.attn_q, x1);
@@ -2396,7 +2498,8 @@ fn layerChunk(st: *Stage, g: backend.StepCtx, li: usize, global_layer: u32, slot
     const mh = st.mlpK.span(0, k * n_ff);
     const mh1 = st.mlpK1.span(0, k * n_ff);
 
-    if (st.engine.draft) |dr| if (dr.tapIndex(global_layer)) |ti| dr.captureTap(ex, g, ti, x, k);
+    if (st.engine.draft) |dr| if (dr.tapIndex(global_layer)) |ti|
+        if (@as(usize, pos0) + k > st.engine.draft_ingest_from) dr.captureTap(ex, g, ti, x, k);
     ex.rmsnormRows(g, x1, x, lw.attn_norm, k, c.rms_eps);
     ex.matvecBatchK(g, q, lw.attn_q, x1, k);
     ex.matvecBatchK(g, kk, lw.attn_k, x1, k);
@@ -2505,6 +2608,10 @@ fn forwardDecode(st: *Stage, g: backend.StepCtx, job: *Job) void {
     for (st.layers, 0..) |_, li| {
         layerDecode(st, g, li, st.layer_begin + @as(u32, @intCast(li)), job.slot, job.pos0);
     }
+    if (e.draft) |dr| {
+        // 长度为 1 的预填充块走单行前向，但仍需把该 token 注入草稿环形 KV。
+        if (job.prefill and !job.skip_ingest and @as(usize, job.pos0) + 1 > e.draft_ingest_from) dr.ingest(job.pos0, 0, 1) catch {};
+    }
     if (st.is_last) {
         if (job.want_logits) {
             if (st.has_head) headDevice(st, g, st.x) else headHostLast(e, st, g, st.x, job.slot);
@@ -2560,7 +2667,7 @@ fn forwardChunk(st: *Stage, g: backend.StepCtx, job: *Job) void {
     }
     // 草稿上下文注入：本块已提交位置的 target 层特征写入草稿 KV。
     if (e.draft) |dr| {
-        if (!job.skip_ingest) dr.ingest(job.pos0, 0, k) catch |err| {
+        if (!job.skip_ingest and @as(usize, job.pos0) + k > e.draft_ingest_from) dr.ingest(job.pos0, 0, k) catch |err| {
             std.debug.print("[muse-glimmer] draft ingest 失败：{s}\n", .{@errorName(err)});
         };
     }

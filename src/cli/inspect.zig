@@ -122,7 +122,9 @@ pub fn run(
     defer g.deinit();
 
     if (chat_template or render_path != null) {
-        const source = g.getString("tokenizer.chat_template") orelse {
+        const arch = g.getString("general.architecture") orelse "";
+        const is_muse = std.mem.eql(u8, arch, "muse-glimmer");
+        const source = if (is_muse) "" else g.getString("tokenizer.chat_template") orelse {
             try err_out.print("error: {s} has no string tokenizer.chat_template\n", .{path});
             return error.MissingChatTemplate;
         };
@@ -135,7 +137,10 @@ pub fn run(
                 try err_out.print("invalid JSON in {s}: {s}\n", .{ json_path, @errorName(e) });
                 return e;
             };
-            const parts = try chat.render(arena, source, context, err_out);
+            const parts = if (is_muse)
+                try wk.chat_template.renderMuse(arena, context, "")
+            else
+                try chat.render(arena, source, context, err_out);
             if (chat_ids) {
                 var tokenizer = try wk.tokenizer.Tokenizer.initFromGguf(arena, &g);
                 defer tokenizer.deinit();

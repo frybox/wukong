@@ -151,6 +151,7 @@ pub const Model = struct {
                 return error.BackendUnavailable;
             }
             cb.multi_device = true;
+            cb.lazy_act_out = true;
             m.cuda = cb;
             m.exec = cb.exec();
             m.exec.setThreads(m.io, if (threads == 0) 1 else threads);

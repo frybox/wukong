@@ -85,48 +85,23 @@ pub const Sampler = struct {
     /// Draw one token.  `scratch` must hold `logits.len` floats when
     /// `top_k` is active (k-th order statistic via quickselect, order of
     /// scratch is destroyed); pass an empty slice otherwise.
-    pub fn sample(self: *Sampler, logits: []const f32, scratch: []f32) u32 {
+    const DistInfo = struct { maxv: f32, thresh: f32, sum: f64 };
+
+    /// 与 `sample` 共用的 temperature → top-k → top-p 阈值与归一化质量。
+    fn prepareDist(self: *Sampler, logits: []const f32, scratch: []f32) DistInfo {
         const n = logits.len;
-        if (self.temperature <= 0) {
-            var best: u32 = 0;
-            var bv = -std.math.floatMax(f32);
-            for (logits, 0..) |v, i| {
-                if (v > bv) {
-                    bv = v;
-                    best = @intCast(i);
-                }
-            }
-            return best;
-        }
-
         const t = self.temperature;
-
-        // Running max for a numerically-stable softmax.
         var maxv: f32 = logits[0];
         for (logits[1..]) |v| {
             if (v > maxv) maxv = v;
         }
-
-        // Top-k threshold: the k-th largest logit.  Ties at the threshold are
-        // all kept (standard, and keeps CPU/CUDA behaviour identical).
         var thresh: f32 = -std.math.floatMax(f32);
         const k = self.top_k;
         if (k > 0 and k < n) {
             if (scratch.len < n) @panic("sampler: scratch too small for top_k");
             @memcpy(scratch, logits);
-            thresh = kthLargest(scratch, k - 1);
+            thresh = kthLargest(scratch[0..n], k - 1);
         }
-
-        // Nucleus (top-p).  Applied as a RAISED THRESHOLD on the same
-        // `v >= thresh` comparison the draw uses, so it composes with top-k
-        // without materialising an ordering: find the smallest cutoff whose
-        // surviving mass reaches `top_p` of what top-k left.  The device
-        // implementation (`sample.cu` `k_top_p`) binary-searches the ordered
-        // float keys instead of walking candidates, but it computes the same
-        // value -- the two are cross-checked by /tmp/gate_sample.cu.
-        //
-        // `>= 1` is a no-op (all of the mass is always kept), and any value <= 0
-        // disables the filter, matching how `top_k == 0` means "off".
         if (self.top_p > 0 and self.top_p < 1) {
             var total: f64 = 0;
             for (logits) |v| {
@@ -134,10 +109,6 @@ pub const Sampler = struct {
             }
             if (total > 0) {
                 const target = total * @as(f64, self.top_p);
-                // Collect the survivors, descending, and take the value at which
-                // the cumulative mass first reaches the target.  The number of
-                // survivors is bounded by `top_k` when top-k is on, and by
-                // `logits.len` otherwise -- the same size `scratch` already holds.
                 if (scratch.len < logits.len) @panic("sampler: scratch too small for top_p");
                 var ns: usize = 0;
                 for (logits) |v| {
@@ -145,10 +116,6 @@ pub const Sampler = struct {
                     scratch[ns] = v;
                     ns += 1;
                 }
-                // Insertion-free descending pass: repeatedly take the largest
-                // remaining value.  O(n*survivors) in the worst case, which is why
-                // this only runs when top_p is explicitly enabled; the p=0 default
-                // never reaches here.
                 var acc: f64 = 0;
                 var cut: f32 = thresh;
                 var taken: usize = 0;
@@ -169,27 +136,88 @@ pub const Sampler = struct {
                 if (cut > thresh) thresh = cut;
             }
         }
-
-        // Mass over the surviving candidates (f64 accumulation: 248k terms).
         var sum: f64 = 0;
         for (logits) |v| {
             if (v >= thresh) sum += std.math.exp(@as(f32, (v - maxv) / t));
         }
+        return .{ .maxv = maxv, .thresh = thresh, .sum = sum };
+    }
 
+    pub fn sample(self: *Sampler, logits: []const f32, scratch: []f32) u32 {
+        const n = logits.len;
+        if (self.temperature <= 0) {
+            var best: u32 = 0;
+            var bv = -std.math.floatMax(f32);
+            for (logits, 0..) |v, i| {
+                if (v > bv) {
+                    bv = v;
+                    best = @intCast(i);
+                }
+            }
+            return best;
+        }
+        const info = self.prepareDist(logits, scratch);
+        const t = self.temperature;
         const coin: f64 = @as(f64, self.nextF32());
         var acc: f64 = 0;
         var i: u32 = 0;
         while (i < n) : (i += 1) {
-            if (logits[i] < thresh) continue;
-            acc += std.math.exp(@as(f32, (logits[i] - maxv) / t));
-            if (coin < acc / sum) return i;
+            if (logits[i] < info.thresh) continue;
+            acc += std.math.exp(@as(f32, (logits[i] - info.maxv) / t));
+            if (coin < acc / info.sum) return i;
         }
-        // Fallback: last surviving index (coin could sit just below the f64
-        // rounding of the total mass).
         while (i > 0) : (i -= 1) {
-            if (logits[i - 1] >= thresh) return i - 1;
+            if (logits[i - 1] >= info.thresh) return i - 1;
         }
         return 0;
+    }
+
+    pub const PointAccept = struct { tok: u32, ok: bool };
+
+    /// 点质量草稿（q = δ_d）的目标验证。接受概率为目标的 p(d)；拒绝时用
+    /// 同一个均匀数从 `(p - p(d)δ_d)/(1-p(d))` 抽残差 token。恰好消耗一个
+    /// 随机数，边际分布与直接 `sample` 相同。
+    pub fn acceptPoint(self: *Sampler, logits: []const f32, scratch: []f32, d: u32) PointAccept {
+        const n = logits.len;
+        if (d >= n) return .{ .tok = 0, .ok = false };
+        if (self.temperature <= 0) {
+            var best: u32 = 0;
+            var bv = -std.math.floatMax(f32);
+            for (logits, 0..) |v, i| {
+                if (v > bv) {
+                    bv = v;
+                    best = @intCast(i);
+                }
+            }
+            return .{ .tok = if (best == d) d else best, .ok = best == d };
+        }
+        const info = self.prepareDist(logits, scratch);
+        const t = self.temperature;
+        var pd: f32 = 0;
+        if (logits[d] >= info.thresh and info.sum > 0) {
+            pd = @floatCast(std.math.exp(@as(f32, (logits[d] - info.maxv) / t)) / info.sum);
+        }
+        if (!(pd > 0)) pd = 0;
+        if (pd > 1) pd = 1;
+        const u: f64 = @as(f64, self.nextF32());
+        if (u < @as(f64, pd)) return .{ .tok = d, .ok = true };
+        const rest = 1.0 - @as(f64, pd);
+        const coin: f64 = if (rest > 1e-9) (u - @as(f64, pd)) / rest else 0;
+        var total: f64 = 0;
+        var fallback: u32 = 0;
+        for (logits, 0..) |v, idx| {
+            if (idx == d or v < info.thresh) continue;
+            fallback = @intCast(idx);
+            total += std.math.exp(@as(f32, (v - info.maxv) / t));
+        }
+        if (!(total > 0)) return .{ .tok = fallback, .ok = false };
+        var acc: f64 = 0;
+        for (logits, 0..) |v, idx| {
+            if (idx == d or v < info.thresh) continue;
+            acc += std.math.exp(@as(f32, (v - info.maxv) / t));
+            if (coin < acc / total) return .{ .tok = @intCast(idx), .ok = false };
+        }
+        return .{ .tok = fallback, .ok = false };
     }
 
     /// 推测解码（温度 > 0）用的候选列表容量。与 `backends/cuda/kernels/xd.h` 的
@@ -788,4 +816,38 @@ test "sampler: top-k with k >= n behaves like pure temperature" {
     const l: [4]f32 = .{ 0, 1, 2, 3 };
     var s = Sampler.init(.{ .temperature = 1.0, .top_k = 100, .seed = 3 });
     _ = s.sample(&l, &[_]f32{}); // must not touch scratch
+}
+
+test "acceptPoint: point-mass draft rejection is exact and consumes one draw" {
+    const logits = [_]f32{ 1.0, 2.0, 0.0, -1.0 };
+    var greedy = Sampler.init(.{ .temperature = 0, .seed = 1 });
+    var scratch: [logits.len]f32 = undefined;
+    const ok = greedy.acceptPoint(&logits, &scratch, 1);
+    try std.testing.expect(ok.ok);
+    try std.testing.expectEqual(@as(u32, 1), ok.tok);
+    const bad = greedy.acceptPoint(&logits, &scratch, 0);
+    try std.testing.expect(!bad.ok);
+    try std.testing.expectEqual(@as(u32, 1), bad.tok);
+
+    var s = Sampler.init(.{ .temperature = 1.0, .seed = 99 });
+    var count: [4]usize = @splat(0);
+    const trials = 60000;
+    for (0..trials) |_| {
+        const a = s.acceptPoint(&logits, &scratch, 1);
+        try std.testing.expect(a.tok < logits.len);
+        count[a.tok] += 1;
+    }
+    var total: f64 = 0;
+    for (logits) |v| total += @exp(v - 2.0);
+    for (logits, 0..) |v, i| {
+        const p = @exp(v - 2.0) / total;
+        const emp = @as(f64, @floatFromInt(count[i])) / @as(f64, trials);
+        try std.testing.expectApproxEqAbs(p, emp, 0.01);
+    }
+
+    var a = Sampler.init(.{ .temperature = 0.7, .seed = 5 });
+    _ = a.acceptPoint(&logits, &scratch, 1);
+    var b = Sampler.init(.{ .temperature = 0.7, .seed = 5 });
+    _ = b.nextF32();
+    try std.testing.expectEqual(a.state, b.state);
 }

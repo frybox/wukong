@@ -58,6 +58,7 @@
 #include <math_constants.h>
 #include <mma.h>
 #include <cstring>
+#include <stdlib.h>
 #include "xd.h"  // XD_CTL_*: the per-step control block
 
 // Upper bound for the dynamic shared-memory scratch (`scores`, 1 float per
@@ -3038,98 +3039,148 @@ static __device__ __forceinline__ uint4 flash_decode_kv_chunk(const unsigned cha
     }
 }
 
+// 一个线程解码一个 32 元素的 KV 块（q8_0/q4_0），一次读取块 scale 后写出
+// 4 个 16 字节共享瓦片块。旧实现按 8 元素 chunk 解码，同一块的 scale 和地址
+// 会重复算 4 遍；每个 block-tile 共有 512 个块，512 线程各做一个。
 template <int DIM, int KVKIND>
-static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
+static __device__ __forceinline__ void flash_decode_kv_block(half *tile, const unsigned char *blk, int p, int b) {
+    const __half dh = __ushort_as_half((unsigned short)blk[0] | ((unsigned short)blk[1] << 8));
+    const __half2 d2 = __halves2half2(dh, dh);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        unsigned char qs[8];
+        if constexpr (KVKIND == 1) {
+            memcpy(qs, blk + 2 + c * 8, 8);
+        } else {
+            const bool hi = c >= 2;
+            memcpy(qs, blk + 2 + (hi ? (c - 2) * 8 : c * 8), 8);
+        }
+        unsigned w[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned b0 = qs[2 * j], b1 = qs[2 * j + 1];
+            const int q0 = (KVKIND == 1) ? (int)(signed char)b0
+                : ((int)(((c >= 2) ? ((b0 >> 4) & 0x0Fu) : (b0 & 0x0Fu))) - 8);
+            const int q1 = (KVKIND == 1) ? (int)(signed char)b1
+                : ((int)(((c >= 2) ? ((b1 >> 4) & 0x0Fu) : (b1 & 0x0Fu))) - 8);
+            const __half2 h = __hmul2(d2, __floats2half2_rn((float)q0, (float)q1));
+            w[j] = *reinterpret_cast<const unsigned *>(&h);
+        }
+        const int dst_chunk = (b * 4 + c) ^ (p & 7);
+        *reinterpret_cast<uint4 *>(tile + (size_t)p * DIM + (size_t)dst_chunk * 8) =
+            make_uint4(w[0], w[1], w[2], w[3]);
+    }
+}
+
+// 直接使用硬件 ex2.approx.ftz：__expf 在 sm_89 上会额外生成次正规数/范围
+// 分支，热循环里每次 exp 多出几十条指令。注意力概率的负无穷输入返回 0。
+static __device__ __forceinline__ float attn_fast_exp2(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+template <int DIM, int KVKIND, int QROWS>
+static __global__ void __launch_bounds__(64 * QROWS) attn_flash_pair_kernel(
     const float *__restrict__ q, const void *__restrict__ k, const void *__restrict__ v,
     float *__restrict__ partial, int pos0, int rows, int window,
     int heads, int kv, float scale)
 {
-    const int t = blockIdx.z;
-    const int total = pos0 + t + 1;
-    const int vis_start = (window > 0 && total > window) ? total - window : 0;
-    const int len = total - vis_start;
+    // 一个 block 同时处理 QROWS 个相邻查询行。每个查询行用两个 warp 覆盖一个
+    // kv head 下的 16 个 query 头；所有 warp 共享同一份 K/V 共享内存瓦片。
+    // KTILE 个 key 一次加载再拆成 16-key mma 子块，把每轮同步次数从 3 次降到
+    // 2 次（f16 为 1 次），并把 online softmax 的 rescale 留成可跳过的分支。
+    constexpr int THREADS = 64 * QROWS;
+    constexpr int KTILE = (QROWS == 1) ? 16 : (DIM == 128 ? 64 : 32);
+    constexpr int SUBTILES = KTILE / 16;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31,
+              group = lane >> 2, col = lane & 3;
+    const int tslot = warp >> 1;
+    const int wsub = warp & 1;
+    const int tbase = (int)blockIdx.z * QROWS;
+    const int t = tbase + tslot;
+    const bool active = t < rows;
+    // 非活动槽用最后一行做无副作用的重复计算：计算循环因此完全无分支，
+    // warp shuffle 不再生成收敛检查，只有最终写回按 active 屏蔽。
+    const int teff = active ? t : (rows - 1);
+    const int tlast = min(tbase + QROWS, rows) - 1;
+    const int total_first = pos0 + tbase + 1;
+    const int total_last = pos0 + tlast + 1;
+    const int vis_start = (window > 0 && total_first > window) ? total_first - window : 0;
+    const int len = total_last - vis_start;
     const int splits = gridDim.y;
     const int per = (((len + splits - 1) / splits) + 15) / 16 * 16;
     const int begin = vis_start + (int)blockIdx.y * per;
-    const int end = min(total, begin + per);
+    const int end = min(total_last, begin + per);
     const int heads_per_kv = heads / kv, tiles_per_kv = (heads_per_kv + 7) / 8;
     const int pairs = (tiles_per_kv + 1) / 2;
     const int kh = blockIdx.x / pairs;
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31,
-              group = lane >> 2, col = lane & 3;
-    const int tile_in_kv = (blockIdx.x % pairs) * 2 + warp;
+    const int tile_in_kv = (blockIdx.x % pairs) * 2 + wsub;
     const int valid = tile_in_kv < tiles_per_kv ? min(8, heads_per_kv - tile_in_kv * 8) : 0;
     const int base = tile_in_kv < tiles_per_kv ? kh * heads_per_kv + tile_in_kv * 8 : kh * heads_per_kv;
     const int out_stride = DIM + 2;
 
     if (begin >= end) {
-        for (int jj = 0; jj < 2; ++jj) {
-            const int hloc = 2 * col + jj;
-            if (hloc >= valid) continue;
-            float *dst = partial + (((size_t)t * heads + base + hloc) * splits + blockIdx.y) * out_stride;
+        if (active) {
+            for (int jj = 0; jj < 2; ++jj) {
+                const int hloc = 2 * col + jj;
+                if (hloc >= valid) continue;
+                float *dst = partial + (((size_t)t * heads + base + hloc) * splits + blockIdx.y) * out_stride;
 #pragma unroll
-            for (int z = 0; z < DIM / 16; ++z) {
-                dst[z * 16 + group] = 0.f;
-                dst[z * 16 + group + 8] = 0.f;
+                for (int z = 0; z < DIM / 16; ++z) {
+                    dst[z * 16 + group] = 0.f;
+                    dst[z * 16 + group + 8] = 0.f;
+                }
+                if (group == 0) { dst[DIM] = -CUDART_INF_F; dst[DIM + 1] = 0.f; }
             }
-            if (group == 0) { dst[DIM] = -CUDART_INF_F; dst[DIM + 1] = 0.f; }
         }
         return;
     }
 
-    // 每线程搬 16 字节，64 个线程一起搬四行；双缓冲让下块的读取与当前 MMA 重叠。
-    // 量化 KV 先把原始块异步搬进共享内存 raw 缓冲，再在共享内存内反量化成 half。
-    // 共享内存统一走 dynamic smem：DIM=256 + q8_0 需要约 50 KiB，超过 48 KiB
-    // 静态上限；launcher 用 cudaFuncSetAttribute 申请并传入精确大小。
     constexpr int FLASH_BLOCKS = DIM / 32;
     constexpr int FLASH_RAW_ROW = KVKIND == 1 ? FLASH_BLOCKS * 34 : FLASH_BLOCKS * 18;
-    constexpr int FLASH_RAW_BYTES = KVKIND == 0 ? 0 : 2 * 16 * FLASH_RAW_ROW;
     extern __shared__ __align__(16) unsigned char flash_smem[];
-    half (*keys)[16 * DIM] = reinterpret_cast<half (*)[16 * DIM]>(flash_smem);
-    half (*values)[16 * DIM] = reinterpret_cast<half (*)[16 * DIM]>(reinterpret_cast<half *>(flash_smem) + 2 * 16 * DIM);
+    half (*keys)[KTILE * DIM] = reinterpret_cast<half (*)[KTILE * DIM]>(flash_smem);
+    half (*values)[KTILE * DIM] = reinterpret_cast<half (*)[KTILE * DIM]>(reinterpret_cast<half *>(flash_smem) + 2 * KTILE * DIM);
     unsigned char *raw_k = reinterpret_cast<unsigned char *>(values + 2);
-    unsigned char *raw_v = raw_k + FLASH_RAW_BYTES;
-    half (*prob)[8][16] = reinterpret_cast<half (*)[8][16]>(raw_v + FLASH_RAW_BYTES);
+    unsigned char *raw_v = raw_k + (KVKIND == 0 ? 0 : KTILE * FLASH_RAW_ROW);
+    half (*prob)[8][16] = reinterpret_cast<half (*)[8][16]>(raw_v + (KVKIND == 0 ? 0 : KTILE * FLASH_RAW_ROW));
     constexpr int DIM_CHUNKS = DIM / 8;
     auto prefetch_f16 = [&](int j, int bank) {
-        constexpr int total = 16 * DIM_CHUNKS;
-#pragma unroll
-        for (int idx = tid; idx < total; idx += 64) {
-            const int p = idx / DIM_CHUNKS, chunk = idx - p * DIM_CHUNKS;
+        constexpr int total = 2 * KTILE * DIM_CHUNKS;
+        for (int idx = tid; idx < total; idx += THREADS) {
+            const int sel = idx / (KTILE * DIM_CHUNKS);
+            const int rem = idx - sel * (KTILE * DIM_CHUNKS);
+            const int p = rem / DIM_CHUNKS, chunk = rem - p * DIM_CHUNKS;
             const int row = min(j + p, end - 1);
             const size_t off = ((size_t)row * kv + kh) * (DIM / 8) + chunk;
             const int dst = p * DIM + (chunk ^ (p & 7)) * 8;
-            const auto *ks = static_cast<const uint4 *>(k) + off;
-            const auto *vs = static_cast<const uint4 *>(v) + off;
+            const auto *src = static_cast<const uint4 *>(sel ? v : k) + off;
+            half *tdst = (sel ? values[bank] : keys[bank]) + dst;
 #if __CUDA_ARCH__ >= 800
-            const unsigned kd = __cvta_generic_to_shared(keys[bank] + dst);
-            const unsigned vd = __cvta_generic_to_shared(values[bank] + dst);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(kd), "l"(ks) : "memory");
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(vd), "l"(vs) : "memory");
+            const unsigned sd = __cvta_generic_to_shared(tdst);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sd), "l"(src) : "memory");
 #else
-            *reinterpret_cast<uint4 *>(keys[bank] + dst) = *ks;
-            *reinterpret_cast<uint4 *>(values[bank] + dst) = *vs;
+            *reinterpret_cast<uint4 *>(tdst) = *src;
 #endif
         }
 #if __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
     };
-    auto prefetch_raw = [&](int j, int bank) {
+    auto prefetch_raw = [&](int j) {
         constexpr int chunks_per_row = FLASH_RAW_ROW / 8;
-        constexpr int total = 16 * 2 * chunks_per_row;
-        unsigned char *rk = raw_k + bank * 16 * FLASH_RAW_ROW;
-        unsigned char *rv = raw_v + bank * 16 * FLASH_RAW_ROW;
-        for (int idx = tid; idx < total; idx += 64) {
-            const int sel = idx / (16 * chunks_per_row);
-            const int rem = idx - sel * (16 * chunks_per_row);
+        constexpr int total = KTILE * 2 * chunks_per_row;
+        for (int idx = tid; idx < total; idx += THREADS) {
+            const int sel = idx / (KTILE * chunks_per_row);
+            const int rem = idx - sel * (KTILE * chunks_per_row);
             const int p = rem / chunks_per_row;
             const int c = rem - p * chunks_per_row;
             const int row = min(j + p, end - 1);
             const unsigned char *src = static_cast<const unsigned char *>(sel ? v : k) +
                 ((size_t)row * kv + kh) * (size_t)FLASH_BLOCKS * (KVKIND == 1 ? 34 : 18) +
                 (size_t)c * 8;
-            unsigned char *dst = (sel ? rv : rk) + (size_t)p * FLASH_RAW_ROW + (size_t)c * 8;
+            unsigned char *dst = (sel ? raw_v : raw_k) + (size_t)p * FLASH_RAW_ROW + (size_t)c * 8;
 #if __CUDA_ARCH__ >= 800
             const unsigned sd = __cvta_generic_to_shared(dst);
             asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(sd), "l"(src) : "memory");
@@ -3142,26 +3193,26 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
 #endif
     };
     auto convert_raw = [&](int bank) {
-        constexpr int total = 16 * DIM_CHUNKS;
-        const unsigned char *rk = raw_k + bank * 16 * FLASH_RAW_ROW;
-        const unsigned char *rv = raw_v + bank * 16 * FLASH_RAW_ROW;
-#pragma unroll
-        for (int idx = tid; idx < total; idx += 64) {
-            const int p = idx / DIM_CHUNKS, chunk = idx - p * DIM_CHUNKS;
-            const int dst = p * DIM + (chunk ^ (p & 7)) * 8;
-            *reinterpret_cast<uint4 *>(keys[bank] + dst) =
-                flash_decode_kv_chunk<DIM, KVKIND>(rk + (size_t)p * FLASH_RAW_ROW, chunk);
-            *reinterpret_cast<uint4 *>(values[bank] + dst) =
-                flash_decode_kv_chunk<DIM, KVKIND>(rv + (size_t)p * FLASH_RAW_ROW, chunk);
+        constexpr int BPR = DIM / 32;
+        constexpr int per_side = KTILE * BPR;
+        constexpr int total = 2 * per_side;
+        for (int idx = tid; idx < total; idx += THREADS) {
+            const int sel = idx >= per_side;
+            const int rem = idx - (sel ? per_side : 0);
+            const int p = rem / BPR, b = rem - p * BPR;
+            const unsigned char *src = (sel ? raw_v : raw_k) + (size_t)p * FLASH_RAW_ROW +
+                (size_t)b * (KVKIND == 1 ? 34 : 18);
+            half *tdst = sel ? values[bank] : keys[bank];
+            flash_decode_kv_block<DIM, KVKIND>(tdst, src, p, b);
         }
     };
     if constexpr (KVKIND == 0) {
         prefetch_f16(begin, 0);
     } else {
-        prefetch_raw(begin, 0);
+        prefetch_raw(begin);
     }
-    q += ((size_t)t * heads + base + (group < valid ? group : 0)) * DIM;
     unsigned query[DIM / 16][2];
+    q += ((size_t)teff * heads + base + (group < valid ? group : 0)) * DIM;
 #pragma unroll
     for (int z = 0; z < DIM / 16; ++z) {
 #pragma unroll
@@ -3173,101 +3224,129 @@ static __global__ void __launch_bounds__(64) attn_flash_pair_kernel(
     }
     float acc[DIM / 16][4] = {};
     float peak[2] = { -CUDART_INF_F, -CUDART_INF_F }, mass[2] = { 0.f, 0.f };
-    for (int j = begin; j < end; j += 16) {
-        const int count = min(16, end - j);
-        const int bank = ((j - begin) / 16) & 1;
+    const int row_total = pos0 + teff + 1;
+    const int row_vis = (window > 0 && row_total > window) ? row_total - window : 0;
+    const int p_row = lane % 16;
+    const float scale2 = scale * 1.4426950408889634f;
+    for (int j = begin; j < end; j += KTILE) {
+        const int step = min(KTILE, end - j);
+        const int bank = ((j - begin) / KTILE) & 1;
         const half *tile_k = keys[bank], *tile_v = values[bank];
 #if __CUDA_ARCH__ >= 800
         asm volatile("cp.async.wait_group 0;" ::: "memory");
 #endif
         if constexpr (KVKIND == 0) {
             __syncthreads();
-            if (j + 16 < end) prefetch_f16(j + 16, 1 - bank);
+            if (j + KTILE < end) prefetch_f16(j + KTILE, 1 - bank);
         } else {
             __syncthreads();
             convert_raw(bank);
-            if (j + 16 < end) prefetch_raw(j + 16, 1 - bank);
             __syncthreads();
+            if (j + KTILE < end) prefetch_raw(j + KTILE);
         }
-        float score[4] = {};
-        const int p = lane % 16;
 #pragma unroll
-        for (int z = 0; z < DIM / 16; ++z) {
-            unsigned a[4];
-            const int chunk = (2 * z + lane / 16) ^ (p % 8);
-            attn_ldsm4<false>(tile_k + p * DIM + chunk * 8, a[0], a[1], a[2], a[3]);
-            attn_mma16816(score, a, query[z][0], query[z][1]);
+        for (int s = 0; s < SUBTILES; ++s) {
+            const int off = s * 16;
+            if (off >= step) break;
+            const int jj = j + off;
+            const int count = min(16, step - off);
+            // 四组独立累加器把 8 条 mma 的串行依赖链缩到 2 条，末尾相加。
+            float score[4][4] = {};
+#pragma unroll
+            for (int z = 0; z < DIM / 16; ++z) {
+                unsigned a[4];
+                const int chunk = (2 * z + lane / 16) ^ (p_row & 7);
+                attn_ldsm4<false>(tile_k + (off + p_row) * DIM + chunk * 8, a[0], a[1], a[2], a[3]);
+                attn_mma16816(score[z & 3], a, query[z][0], query[z][1]);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) score[0][i] = (score[0][i] + score[1][i]) + (score[2][i] + score[3][i]);
+            float *sc = score[0];
+            float alpha[2];
+            const int klo = jj + group, khi = klo + 8;
+            const bool oklo = group < count && klo < row_total && klo >= row_vis;
+            const bool okhi = group + 8 < count && khi < row_total && khi >= row_vis;
+            bool rescale = false;
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                const float lo = oklo ? sc[hh] * scale2 : -CUDART_INF_F;
+                const float hi = okhi ? sc[hh + 2] * scale2 : -CUDART_INF_F;
+                const float old = peak[hh];
+                float pk = fmaxf(old, fmaxf(lo, hi));
+#pragma unroll
+                for (int d = 4; d < 32; d *= 2) pk = fmaxf(pk, __shfl_xor_sync(~0u, pk, d));
+                float al = (pk == -CUDART_INF_F) ? 0.f : 1.f;
+                if (pk != old) {
+                    rescale = true;
+                    al = (pk == -CUDART_INF_F) ? 0.f : attn_fast_exp2(old - pk);
+                }
+                alpha[hh] = al;
+                const float a = pk == -CUDART_INF_F ? 0.f : attn_fast_exp2(lo - pk);
+                const float b = pk == -CUDART_INF_F ? 0.f : attn_fast_exp2(hi - pk);
+                float sum = a + b;
+#pragma unroll
+                for (int d = 4; d < 32; d *= 2) sum += __shfl_xor_sync(~0u, sum, d);
+                mass[hh] = mass[hh] * al + sum;
+                peak[hh] = pk;
+                prob[warp][2 * col + hh][group] = __float2half_rn(a);
+                prob[warp][2 * col + hh][group + 8] = __float2half_rn(b);
+            }
+            __syncwarp();
+            const auto *b = reinterpret_cast<const unsigned *>(prob[warp][group]);
+            const unsigned b0 = b[col], b1 = b[col + 4];
+            const bool any_rescale = __any_sync(~0u, rescale);
+#pragma unroll
+            for (int z = 0; z < DIM / 16; ++z) {
+                unsigned a[4];
+                const int chunk = (2 * z + lane / 16) ^ (p_row & 7);
+                attn_ldsm4<true>(tile_v + (off + p_row) * DIM + chunk * 8, a[0], a[2], a[1], a[3]);
+                if (any_rescale) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) acc[z][i] *= alpha[i & 1];
+                }
+                attn_mma16816(acc[z], a, b0, b1);
+            }
         }
-        float alpha[2];
-#pragma unroll
-        for (int hh = 0; hh < 2; ++hh) {
-            const float lo = group < count ? score[hh] * scale : -CUDART_INF_F;
-            const float hi = group + 8 < count ? score[hh + 2] * scale : -CUDART_INF_F;
-            float pk = fmaxf(peak[hh], fmaxf(lo, hi));
-#pragma unroll
-            for (int d = 4; d < 32; d *= 2) pk = fmaxf(pk, __shfl_xor_sync(~0u, pk, d));
-            alpha[hh] = pk == -CUDART_INF_F ? 0.f : __expf(peak[hh] - pk);
-            const float a = pk == -CUDART_INF_F ? 0.f : __expf(lo - pk);
-            const float b = pk == -CUDART_INF_F ? 0.f : __expf(hi - pk);
-            float sum = a + b;
-#pragma unroll
-            for (int d = 4; d < 32; d *= 2) sum += __shfl_xor_sync(~0u, sum, d);
-            mass[hh] = mass[hh] * alpha[hh] + sum;
-            peak[hh] = pk;
-            prob[warp][2 * col + hh][group] = __float2half_rn(a);
-            prob[warp][2 * col + hh][group + 8] = __float2half_rn(b);
-        }
-        __syncwarp();
-        const auto *b = reinterpret_cast<const unsigned *>(prob[warp][group]);
-        const unsigned b0 = b[col], b1 = b[col + 4];
-#pragma unroll
-        for (int z = 0; z < DIM / 16; ++z) {
-            unsigned a[4];
-            const int chunk = (2 * z + lane / 16) ^ (p % 8);
-            attn_ldsm4<true>(tile_v + p * DIM + chunk * 8, a[0], a[2], a[1], a[3]);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) acc[z][i] *= alpha[i & 1];
-            attn_mma16816(acc[z], a, b0, b1);
-        }
-        __syncthreads();
     }
+    if (active) {
 #pragma unroll
-    for (int jj = 0; jj < 2; ++jj) {
-        if (2 * col + jj >= valid) continue;
-        const int head = base + 2 * col + jj;
-        float *dst = partial + (((size_t)t * heads + head) * splits + blockIdx.y) * out_stride;
+        for (int jj = 0; jj < 2; ++jj) {
+            if (2 * col + jj >= valid) continue;
+            const int head = base + 2 * col + jj;
+            float *dst = partial + (((size_t)t * heads + head) * splits + blockIdx.y) * out_stride;
 #pragma unroll
-        for (int z = 0; z < DIM / 16; ++z) {
-            dst[z * 16 + group] = acc[z][jj];
-            dst[z * 16 + group + 8] = acc[z][jj + 2];
+            for (int z = 0; z < DIM / 16; ++z) {
+                dst[z * 16 + group] = acc[z][jj];
+                dst[z * 16 + group + 8] = acc[z][jj + 2];
+            }
+            if (group == 0) { dst[DIM] = peak[jj]; dst[DIM + 1] = mass[jj]; }
         }
-        if (group == 0) { dst[DIM] = peak[jj]; dst[DIM + 1] = mass[jj]; }
     }
 }
 
-template <int DIM, int KVKIND>
+template <int DIM, int KVKIND, int QROWS>
 static int launch_flash_pair(const float *d_q, const float *d_kcache, const float *d_vcache,
                              float *d_partial, int pos0, int rows, int window,
                              int heads, int kv, float scale, dim3 grid, void *stream)
 {
+    constexpr int KTILE = (QROWS == 1) ? 16 : (DIM == 128 ? 64 : 32);
     constexpr int BLOCKS = DIM / 32;
     constexpr int RAW_ROW = KVKIND == 1 ? BLOCKS * 34 : BLOCKS * 18;
-    constexpr int RAW_BYTES = KVKIND == 0 ? 0 : 2 * 16 * RAW_ROW;
     constexpr size_t smem_bytes =
-        (size_t)(2 * 16 * DIM) * sizeof(half) * 2 +
-        (size_t)RAW_BYTES * 2 +
-        (size_t)(2 * 8 * 16) * sizeof(half);
+        (size_t)(2 * KTILE * DIM) * sizeof(half) * 2 +
+        (KVKIND == 0 ? 0 : (size_t)(2 * KTILE * RAW_ROW)) +
+        (size_t)(2 * QROWS * 8 * 16) * sizeof(half);
     if constexpr (smem_bytes > 48 * 1024) {
         static bool attr_done = false;
         if (!attr_done) {
-            cudaError_t rc = cudaFuncSetAttribute(attn_flash_pair_kernel<DIM, KVKIND>,
+            cudaError_t rc = cudaFuncSetAttribute(attn_flash_pair_kernel<DIM, KVKIND, QROWS>,
                                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                   (int)smem_bytes);
             if (rc != cudaSuccess) return (int)rc;
             attr_done = true;
         }
     }
-    attn_flash_pair_kernel<DIM, KVKIND><<<grid, 64, smem_bytes, (cudaStream_t)stream>>>(
+    attn_flash_pair_kernel<DIM, KVKIND, QROWS><<<grid, 64 * QROWS, smem_bytes, (cudaStream_t)stream>>>(
         d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale);
     return (int)cudaGetLastError();
 }
@@ -3287,21 +3366,78 @@ extern "C" int wk_launch_attn_flash_full(
     if (splits < 1) splits = 1;
     const int tiles_per_kv = (heads / kv + 7) / 8;
     const int pairs = (tiles_per_kv + 1) / 2;
-    dim3 grid((unsigned)(kv * pairs), (unsigned)splits, (unsigned)rows);
+    // 解码保持单行 block（小 smem 换占用率）；推测验证按 5 行合并；prefill
+    // 默认 6 行：384 线程允许 168 寄存器无溢出，且 1024/2048 块宽下 grid 恰好
+    // 是 SM 数的整数倍。`$WUKONG_CUDA_FLASH_QROWS` 可覆盖 5/6 做 A/B。
+    int qrows = 1;
+    if (rows > 1) {
+        qrows = rows <= 5 ? 5 : 6;
+        static int env_qrows = -1;
+        if (env_qrows < 0) {
+            const char *e = getenv("WUKONG_CUDA_FLASH_QROWS");
+            env_qrows = e ? atoi(e) : 0;
+        }
+        if (env_qrows == 5 || env_qrows == 6 || env_qrows == 8) qrows = env_qrows;
+    }
+    const unsigned tok_tiles = (unsigned)((rows + qrows - 1) / qrows);
+    dim3 grid((unsigned)(kv * pairs), (unsigned)splits, tok_tiles);
     int rc;
+#define WK_FLASH_CASE(DIMV, KVK, QRS) \
+    rc = launch_flash_pair<DIMV, KVK, QRS>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream)
     if (hd == 128) {
-        switch (kv_kind) {
-            case 0: rc = launch_flash_pair<128, 0>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream); break;
-            case 1: rc = launch_flash_pair<128, 1>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream); break;
-            default: rc = launch_flash_pair<128, 2>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream); break;
+        if (qrows == 1) {
+            switch (kv_kind) {
+                case 0: WK_FLASH_CASE(128, 0, 1); break;
+                case 1: WK_FLASH_CASE(128, 1, 1); break;
+                default: WK_FLASH_CASE(128, 2, 1); break;
+            }
+        } else if (qrows == 5) {
+            switch (kv_kind) {
+                case 0: WK_FLASH_CASE(128, 0, 5); break;
+                case 1: WK_FLASH_CASE(128, 1, 5); break;
+                default: WK_FLASH_CASE(128, 2, 5); break;
+            }
+        } else if (qrows == 8) {
+            switch (kv_kind) {
+                case 0: WK_FLASH_CASE(128, 0, 8); break;
+                case 1: WK_FLASH_CASE(128, 1, 8); break;
+                default: WK_FLASH_CASE(128, 2, 8); break;
+            }
+        } else {
+            switch (kv_kind) {
+                case 0: WK_FLASH_CASE(128, 0, 6); break;
+                case 1: WK_FLASH_CASE(128, 1, 6); break;
+                default: WK_FLASH_CASE(128, 2, 6); break;
+            }
         }
     } else {
-        switch (kv_kind) {
-            case 0: rc = launch_flash_pair<256, 0>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream); break;
-            case 1: rc = launch_flash_pair<256, 1>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream); break;
-            default: rc = launch_flash_pair<256, 2>(d_q, d_kcache, d_vcache, d_partial, pos0, rows, window, heads, kv, scale, grid, stream); break;
+        if (qrows == 1) {
+            switch (kv_kind) {
+                case 0: WK_FLASH_CASE(256, 0, 1); break;
+                case 1: WK_FLASH_CASE(256, 1, 1); break;
+                default: WK_FLASH_CASE(256, 2, 1); break;
+            }
+        } else if (qrows == 5) {
+            switch (kv_kind) {
+                case 0: WK_FLASH_CASE(256, 0, 5); break;
+                case 1: WK_FLASH_CASE(256, 1, 5); break;
+                default: WK_FLASH_CASE(256, 2, 5); break;
+            }
+        } else if (qrows == 8) {
+            switch (kv_kind) {
+                case 0: WK_FLASH_CASE(256, 0, 8); break;
+                case 1: WK_FLASH_CASE(256, 1, 8); break;
+                default: WK_FLASH_CASE(256, 2, 8); break;
+            }
+        } else {
+            switch (kv_kind) {
+                case 0: WK_FLASH_CASE(256, 0, 6); break;
+                case 1: WK_FLASH_CASE(256, 1, 6); break;
+                default: WK_FLASH_CASE(256, 2, 6); break;
+            }
         }
     }
+#undef WK_FLASH_CASE
     if (rc != (int)cudaSuccess) return rc;
     RelativeInputs inputs = { nullptr, nullptr, nullptr, d_gate, heads * hd, 0, 0 };
     relative_attention_merge<false><<<dim3((unsigned)heads, (unsigned)rows), 128, 0, (cudaStream_t)stream>>>(

@@ -202,6 +202,7 @@ const Kernels = struct {
     extern fn wk_launch_attn_decode_window(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_att: ?[*]f32, d_gout: ?[*]f32, slot: c_int, window: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_attn_chunk_window(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, slot0: c_int, rows: c_int, window: c_int, heads: c_int, gqa: c_int, hd: c_int, kv_dim: c_int, scale: f32, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     /// 长上下文全注意力 flash 路径：f16/q8_0/q4_0 KV、hd==128、heads/kv 为 8 的倍数。
+    extern fn wk_gpu_sm_count() callconv(.c) c_int;
     extern fn wk_launch_attn_flash_full(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_partial: ?[*]f32, pos0: c_int, rows: c_int, window: c_int, heads: c_int, kv: c_int, hd: c_int, kv_dim: c_int, scale: f32, splits: c_int, kv_kind: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_copy_rows_strided(d_dst: ?[*]f32, d_src: ?[*]const f32, rows: c_int, width: c_int, dst_stride: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     extern fn wk_launch_ring_write(d_dst: ?[*]f32, d_src: ?[*]const f32, pos: c_int, rows: c_int, width: c_int, cap: c_int, stream: ?*anyopaque) callconv(.c) c_int;
@@ -411,6 +412,7 @@ const Launch = if (cuda_linked) struct {
     const attn_decode_window = Kernels.wk_launch_attn_decode_window;
     const attn_chunk_window = Kernels.wk_launch_attn_chunk_window;
     const attn_flash_full = Kernels.wk_launch_attn_flash_full;
+    const gpu_sm_count = Kernels.wk_gpu_sm_count;
     const copy_rows_strided = Kernels.wk_launch_copy_rows_strided;
     const ring_write = Kernels.wk_launch_ring_write;
     const token_conv = Kernels.wk_launch_token_conv;
@@ -794,6 +796,9 @@ const Launch = if (cuda_linked) struct {
     fn rope_rows_pairs(d_x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, rotary_dim: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_x, rows, heads, hd, pos0, base, rotary_dim, stream };
         return stubNoCudaKernels();
+    }
+    fn gpu_sm_count() c_int {
+        return 0;
     }
     fn attn_flash_full(d_q: ?[*]const f32, d_gate: ?[*]const f32, d_kcache: ?[*]const f32, d_vcache: ?[*]const f32, d_gout: ?[*]f32, d_partial: ?[*]f32, pos0: c_int, rows: c_int, window: c_int, heads: c_int, kv: c_int, hd: c_int, kv_dim: c_int, scale: f32, splits: c_int, kv_kind: c_int, stream: ?*anyopaque) c_int {
         _ = .{ d_q, d_gate, d_kcache, d_vcache, d_gout, d_partial, pos0, rows, window, heads, kv, hd, kv_dim, scale, splits, kv_kind, stream };
@@ -1213,6 +1218,12 @@ pub const CudaBackend = struct {
     /// Mirrored into the embedded CPU fallback (it reads the same cache on
     /// the CPU net path).
     kv_type: backend.KvType = .f32,
+    /// 由引擎开启的半精度 prefill 默认值（Muse CUDA 默认启用；
+    /// `WUKONG_CUDA_FP16_PREFILL=0` 可关闭）。
+    half_prefill: bool = false,
+    /// Muse/草稿不使用 CUDA graph，预填充临时缓冲按需增长即可；不预先
+    /// 分配 chunk 尺度的 d_act/d_out/d_xq，避免占用数百 MiB 显存挤占 KV。
+    lazy_act_out: bool = false,
     cu: ?cudart.Open = null,
     /// 绑定的 CUDA 设备序号（多卡流水线每个 stage 一个后端，各绑一张卡）。
     device: c_int = 0,
@@ -2084,6 +2095,10 @@ pub const CudaBackend = struct {
         return self.cu != null;
     }
 
+    fn halfPrefillOn(self: *const CudaBackend) bool {
+        return self.half_prefill or halfPrefillEnabled();
+    }
+
     fn needHelp(self: *CudaBackend) []const u8 {
         if (!self.gpuReady()) return self.init_error;
         return "cuda backend: kernel launch failed";
@@ -2123,7 +2138,7 @@ pub const CudaBackend = struct {
 
     pub fn tryHalfSwiGlu(self: *CudaBackend, weights: [3]backend.LinearW, x: backend.Buf, out: backend.Buf, gate: backend.Buf, up: backend.Buf, tokens: usize) bool {
         if (!cuda_linked or tokens < 512 or self.dense_handle == null or self.launchStream() != null or
-            !halfPrefillEnabled()) return false;
+            !self.halfPrefillOn()) return false;
         const cols = x.len / tokens;
         const hidden = gate.len / tokens;
         if (cols % 256 != 0 or hidden % 256 != 0 or up.len != gate.len or out.len != x.len) return false;
@@ -3970,7 +3985,7 @@ pub const CudaBackend = struct {
                 }
 
                 if (k >= 512 and g.phase == .direct and self.launchStream() == null and
-                    halfPrefillEnabled() and
+                    self.halfPrefillOn() and
                     self.tryHalfProject(q.ttype, e.dev, base_act, d_out, rows, cols, k))
                 {
                     if (out_dev == null) self.downloadOut(outBuf.slice()[0 .. k * rows]);
@@ -4158,10 +4173,12 @@ pub const CudaBackend = struct {
         if (!self.gpuReady()) return error.BackendUnavailable;
         try self.uploadIqTables();
         const cu = &self.cu.?;
-        try ensureBuf(&cu.lib, &self.d_act, &self.d_act_bytes, k * max_cols * @sizeOf(f32));
-        try ensureBuf(&cu.lib, &self.d_xq, &self.d_xq_bytes, k * actBytes(.q8_k, max_cols));
-        try ensureBuf(&cu.lib, &self.d_out, &self.d_out_bytes, k * max_cols * @sizeOf(f32));
-        if (k >= 512 and halfPrefillEnabled()) _ = self.prepareDense();
+        if (!self.lazy_act_out) {
+            try ensureBuf(&cu.lib, &self.d_act, &self.d_act_bytes, k * max_cols * @sizeOf(f32));
+            try ensureBuf(&cu.lib, &self.d_xq, &self.d_xq_bytes, k * actBytes(.q8_k, max_cols));
+            try ensureBuf(&cu.lib, &self.d_out, &self.d_out_bytes, k * max_cols * @sizeOf(f32));
+        }
+        if (k >= 512 and self.halfPrefillOn()) _ = self.prepareDense();
         // The decode-graph path runs after prefill, so THIS call is where the
         // scratch reaches its final size.  Re-assert the reservation for the
         // non-K sizes too: a decode step needs `max_cols`-sized `d_deq`/`d_idx`,
@@ -8524,8 +8541,25 @@ pub const CudaBackend = struct {
         const kv = heads / gqa;
         if (kv == 0 or kv_dim != kv * hd) return false;
         if (self.capturing(g)) self.graphAbandon(g, "attn flash partial buffer is not capture-safe");
-        // 小 rows 用较多分片提高并行度；大 chunk 用 1 片避免部分和缓冲过大。
-        const splits = @max(@as(usize, 1), @min((256 + rows - 1) / rows, 32));
+        // 小 rows 按可见上下文与 SM 数选择分片：decode(QROWS=1) 每 SM 可驻留
+        // 多个 block，取 4*SM 个 block；验证/小块每 SM 一个 block，取恰好
+        // 一波填满 SM。滑动窗口 2048 时限制每片至少约 64 个 key，避免空分片
+        // 和 merge 开销。大 chunk 仍用 1 片避免部分和缓冲过大。
+        const n_tot = pos0 + rows;
+        const visible = if (window > 0 and window < n_tot) window else n_tot;
+        const pairs = (((gqa + 7) / 8) + 1) / 2;
+        const lanes_per_row = @max(@as(usize, 1), kv * pairs);
+        const sms_raw = Launch.gpu_sm_count();
+        const sms: usize = if (sms_raw > 0) @intCast(sms_raw) else 32;
+        const useful = @max(@as(usize, 1), (visible + 63) / 64);
+        var splits: usize = 1;
+        if (rows <= 1) {
+            const want = @min(@as(usize, 256), @max(@as(usize, 1), (sms * 4) / lanes_per_row));
+            splits = @max(@as(usize, 1), @min(want, useful));
+        } else if (rows <= 64) {
+            const want = @min(@as(usize, 128), @max(@as(usize, 1), sms / lanes_per_row));
+            splits = @max(@as(usize, 1), @min(want, useful));
+        }
         const part_floats = rows * heads * splits * (hd + 2);
         const cu = &(self.cu orelse return false);
         ensureBuf(&cu.lib, &self.d_att_flash, &self.d_att_flash_bytes, part_floats * @sizeOf(f32)) catch return false;
@@ -9180,21 +9214,21 @@ test "CUDA 半精度批量投影: GGUF 五种块格式与 Zig 逐项解码对拍
 test "CUDA 窗口与全注意力: f16/q8_0/q4_0 的分片加载、尾块与空分片" {
     if (!cuda_linked or build_options.cuda_turing or deviceCount() == 0) return;
     const quant = @import("../../quant_dequant.zig");
-    const rows = 5;
+    const max_rows = 9;
     const heads = 16;
     const hd = 128;
     const pos0 = 124;
-    const total_rows = pos0 + rows;
-    const n = rows * heads * hd;
+    const total_rows = pos0 + max_rows;
+    const n_max = max_rows * heads * hd;
     const alloc = std.testing.allocator;
     var ctx = try MatvecContext.init(alloc, hd, heads);
     defer ctx.deinit();
     var rng = std.Random.DefaultPrng.init(1903);
-    var q: [n]f32 = undefined;
-    var gate: [n]f32 = undefined;
+    var q_all: [n_max]f32 = undefined;
+    var gate_all: [n_max]f32 = undefined;
     var src_k: [total_rows * hd]f32 = undefined;
     var src_v: [total_rows * hd]f32 = undefined;
-    for (&q, &gate) |*a, *b| {
+    for (&q_all, &gate_all) |*a, *b| {
         a.* = rng.random().float(f32) * 2 - 1;
         b.* = rng.random().float(f32) * 4 - 2;
     }
@@ -9202,15 +9236,19 @@ test "CUDA 窗口与全注意力: f16/q8_0/q4_0 的分片加载、尾块与空�
         a.* = rng.random().float(f32) * 2 - 1;
         b.* = rng.random().float(f32) * 2 - 1;
     }
-    const dq: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&q))));
-    const dg: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&gate))));
-    const out = try ctx.allocDevice(n * 4);
+    const dq: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&q_all))));
+    const dg: [*]f32 = @ptrCast(@alignCast(try ctx.upload(std.mem.asBytes(&gate_all))));
+    const out = try ctx.allocDevice(n_max * 4);
     const dst: [*]f32 = @ptrCast(@alignCast(out));
-    const part: [*]f32 = @ptrCast(@alignCast(try ctx.allocDevice(rows * heads * 32 * (hd + 2) * 4)));
-    var ref: [n]f32 = undefined;
-    var got: [n]f32 = undefined;
+    const part: [*]f32 = @ptrCast(@alignCast(try ctx.allocDevice(max_rows * heads * 32 * (hd + 2) * 4)));
+    var ref_all: [n_max]f32 = undefined;
+    var got_all: [n_max]f32 = undefined;
     const scale = 1.0 / @sqrt(@as(f32, hd));
     const kinds = [_]c_int{ 0, 1, 2 };
+    for ([_]usize{ 5, 9 }) |rows| {
+    const n = rows * heads * hd;
+    const ref = ref_all[0..n];
+    const got = got_all[0..n];
     for (kinds) |kind| {
         const row_bytes: usize = switch (kind) {
             0 => hd * 2,
@@ -9240,16 +9278,17 @@ test "CUDA 窗口与全注意力: f16/q8_0/q4_0 的分片加载、尾块与空�
         const dk: [*]const f32 = @ptrCast(@alignCast(try ctx.upload(kbytes)));
         const dv: [*]const f32 = @ptrCast(@alignCast(try ctx.upload(vbytes)));
         for ([_]c_int{ 0, 53 }) |window| {
-            try std.testing.expectEqual(0, Launch.attn_chunk_window(dq, dg, dk, dv, dst, pos0, rows, window, heads, heads, hd, hd, scale, kind, null));
+            try std.testing.expectEqual(0, Launch.attn_chunk_window(dq, dg, dk, dv, dst, pos0, @intCast(rows), window, heads, heads, hd, hd, scale, kind, null));
             try MatvecContext.copyFromDevice(std.mem.asBytes(&ref), out);
             for ([_]c_int{ 1, 8, 32 }) |splits| {
-                try std.testing.expectEqual(0, Launch.attn_flash_full(dq, dg, dk, dv, dst, part, pos0, rows, window, heads, 1, hd, hd, scale, splits, kind, null));
+                try std.testing.expectEqual(0, Launch.attn_flash_full(dq, dg, dk, dv, dst, part, pos0, @intCast(rows), window, heads, 1, hd, hd, scale, splits, kind, null));
                 try MatvecContext.copyFromDevice(std.mem.asBytes(&got), out);
                 // q8_0/q4_0 在共享瓦片加载时反量化成 half 再进 tensor core；
                 // 与逐元素 float 反量化的参照相比只差 half 舍入与归约顺序。
                 for (ref, got) |a, b| try std.testing.expectApproxEqAbs(a, b, 0.004);
             }
         }
+    }
     }
 }
 
