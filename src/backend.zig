@@ -429,6 +429,12 @@ pub const Exec = struct {
         /// 释放 `allocKv` 交出的一个 KV 区域（多 slot 前缀缓存的淘汰/缩容用）。
         /// `Buf.empty` 或长度 0 是空操作。
         kvFree: *const fn (ctx: *anyopaque, buf: Buf) void,
+        /// 把 KV 区域从 `byte_off` 起的 `rows` 行拷到主机缓冲区 `dst`，
+        /// 每行 `row_bytes` 字节（前缀快照的捕获用）。同步完成。
+        kvCopyToHost: *const fn (ctx: *anyopaque, dst: []u8, src: Buf, byte_off: usize, row_bytes: usize, rows: usize) void,
+        /// 把主机缓冲区 `src` 的 `rows` 行写回 KV 区域的 `byte_off` 处
+        /// （前缀快照的恢复用）。同步完成。
+        kvCopyFromHost: *const fn (ctx: *anyopaque, dst: Buf, src: []const u8, byte_off: usize, row_bytes: usize, rows: usize) void,
 
         // ---- dequantization -------------------------------------------------
         /// Expand one row of a packed weight into `dst` (f32, `cols` wide).
@@ -976,6 +982,14 @@ pub const Exec = struct {
     /// 释放一个 KV 区域，见 `VTable.kvFree`。
     pub fn kvFree(self: Exec, buf: Buf) void {
         self.vtable.kvFree(self.ptr, buf);
+    }
+    /// KV 区域的 `rows` 行拷到主机，见 `VTable.kvCopyToHost`。
+    pub fn kvCopyToHost(self: Exec, dst: []u8, src: Buf, byte_off: usize, row_bytes: usize, rows: usize) void {
+        self.vtable.kvCopyToHost(self.ptr, dst, src, byte_off, row_bytes, rows);
+    }
+    /// 主机字节写回 KV 区域，见 `VTable.kvCopyFromHost`。
+    pub fn kvCopyFromHost(self: Exec, dst: Buf, src: []const u8, byte_off: usize, row_bytes: usize, rows: usize) void {
+        self.vtable.kvCopyFromHost(self.ptr, dst, src, byte_off, row_bytes, rows);
     }
     pub fn dequantRow(self: Exec, g: StepCtx, dst: Buf, w: QuantRow, row: usize) void {
         self.vtable.dequantRow(g, self.ptr, dst, w, row);

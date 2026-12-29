@@ -1218,6 +1218,26 @@ pub const CpuBackend = struct {
         }
     }
 
+    /// `VTable.kvCopyToHost`: 主机内存直拷。
+    fn vKvCopyToHost(ctx: *anyopaque, dst: []u8, src: Buf, byte_off: usize, row_bytes: usize, rows: usize) void {
+        _ = ctx;
+        if (rows == 0) return;
+        const n = rows * row_bytes;
+        std.debug.assert(byte_off + n <= src.len * @sizeOf(f32));
+        const s: [*]const u8 = @ptrCast(@alignCast(src.ptr));
+        @memcpy(dst[0..n], s[byte_off .. byte_off + n]);
+    }
+
+    /// `VTable.kvCopyFromHost`: 主机内存直拷。
+    fn vKvCopyFromHost(ctx: *anyopaque, dst: Buf, src: []const u8, byte_off: usize, row_bytes: usize, rows: usize) void {
+        _ = ctx;
+        if (rows == 0) return;
+        const n = rows * row_bytes;
+        std.debug.assert(byte_off + n <= dst.len * @sizeOf(f32));
+        const d: [*]u8 = @ptrCast(@alignCast(dst.ptr));
+        @memcpy(d[byte_off .. byte_off + n], src[0..n]);
+    }
+
     /// `VTable.kvFree`: 释放 `vAllocKv` 分配的一个区域并从 `bufs` 注销。
     fn vKvFree(ctx: *anyopaque, buf: Buf) void {
         const self: *CpuBackend = @ptrCast(@alignCast(ctx));
@@ -2045,6 +2065,8 @@ fn bufsOverlap(a: Buf, b: Buf) bool {
         .kvAppend = vKvAppend,
         .kvCopyRows = vKvCopyRows,
         .kvFree = vKvFree,
+        .kvCopyToHost = vKvCopyToHost,
+        .kvCopyFromHost = vKvCopyFromHost,
         .attnDecode = vAttnDecode,
         .attnDecodeWindow = vAttnDecodeWindow,
         .attnChunk = vAttnChunk,

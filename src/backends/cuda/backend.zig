@@ -4477,6 +4477,34 @@ pub const CudaBackend = struct {
         cpu_mod.CpuBackend.vtable.kvCopyRows(.{}, @ptrCast(&self.cpu), dst, src, dst_slot, src_slot, kv_dim, rows);
     }
 
+    /// `VTable.kvCopyToHost`: 同步 D2H 字节拷贝（前缀快照捕获）。
+    fn dKvCopyToHost(ctx: *anyopaque, dst: []u8, src: backend.Buf, byte_off: usize, row_bytes: usize, rows: usize) void {
+        const self = self_(ctx);
+        if (rows == 0) return;
+        const n = rows * row_bytes;
+        if (self.cu != null and dBufPtr(src) != null) {
+            const cu = &self.cu.?;
+            const ps: [*]const u8 = @ptrCast(@alignCast(dBufPtr(src).?));
+            _ = cu.lib.Memcpy(dst.ptr, ps + byte_off, n, cudart.MemcpyDeviceToHost);
+            return;
+        }
+        cpu_mod.CpuBackend.vtable.kvCopyToHost(@ptrCast(&self.cpu), dst, src, byte_off, row_bytes, rows);
+    }
+
+    /// `VTable.kvCopyFromHost`: 同步 H2D 字节拷贝（前缀快照恢复）。
+    fn dKvCopyFromHost(ctx: *anyopaque, dst: backend.Buf, src: []const u8, byte_off: usize, row_bytes: usize, rows: usize) void {
+        const self = self_(ctx);
+        if (rows == 0) return;
+        const n = rows * row_bytes;
+        if (self.cu != null and dBufPtr(dst) != null) {
+            const cu = &self.cu.?;
+            const pd: [*]u8 = @ptrCast(@alignCast(dBufPtr(dst).?));
+            _ = cu.lib.Memcpy(pd + byte_off, src.ptr, n, cudart.MemcpyHostToDevice);
+            return;
+        }
+        cpu_mod.CpuBackend.vtable.kvCopyFromHost(@ptrCast(&self.cpu), dst, src, byte_off, row_bytes, rows);
+    }
+
     /// `VTable.kvFree`: 释放 `vAllocKv` 分配给某个 slot 的一个区域。
     fn dKvFree(ctx: *anyopaque, buf: backend.Buf) void {
         const self = self_(ctx);
@@ -8899,6 +8927,8 @@ pub const vtable = backend.Exec.VTable{
     .kvAppend = CudaBackend.dKvAppend_body,
     .kvCopyRows = CudaBackend.dKvCopyRows,
     .kvFree = CudaBackend.dKvFree,
+    .kvCopyToHost = CudaBackend.dKvCopyToHost,
+    .kvCopyFromHost = CudaBackend.dKvCopyFromHost,
 
 };
 

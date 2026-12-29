@@ -629,6 +629,15 @@ const Stage = struct {
 /// 是否启用 Muse 跨请求前缀复用；`WUKONG_NO_PREFIX_CACHE` 可关闭。
 pub var prefix_cache_enabled = true;
 
+/// 前缀快照链：实时 KV 只保留最后一个请求，中间请求会覆盖它。快照把
+/// KV 前缀按分段存到主机内存，最新快照不匹配时按新到旧回退，直到找到
+/// 共同前缀再恢复（llama.cpp 的 context checkpoints 同类做法）。
+pub var prefix_snapshot_enabled = true;
+/// 快照之间的最小间距（token 数）；llama.cpp 默认 8192。
+pub var prefix_snapshot_min_step: usize = 8192;
+/// 快照分段占用的主机内存预算（字节），超出时淘汰最旧的快照。
+pub var prefix_snapshot_max_bytes: usize = 4 << 30;
+
 /// Muse CUDA 默认启用半精度 prefill（文档中的预填充速度需要它）；
 /// `WUKONG_CUDA_FP16_PREFILL=0` 可回退量化投影。
 fn halfPrefillDefault() bool {
@@ -636,6 +645,26 @@ fn halfPrefillDefault() bool {
     const t = std.mem.trim(u8, v, " \t\r\n");
     return !std.mem.eql(u8, t, "0");
 }
+
+/// KV 前缀的一个分段：绝对位置 `[start, start+len)` 的 K/V 字节。
+/// `data` 按 stage、层顺序是 K 块（`len` 行）后跟 V 块，块内行字节为
+/// `backend.kvRowBytes(kv_dim, kv_type)`。多个快照共享同一分段时靠
+/// `ref` 引用计数释放。
+const KvSegment = struct {
+    start: usize,
+    len: usize,
+    data: []u8,
+    ref: usize = 1,
+};
+
+/// 一个前缀快照：`tokens` 是捕获时完整的 token 序列，`segs` 是覆盖
+/// `[0, tokens.len)` 的分段下标链（从 `segments` 索引）。
+const PrefixSnapshot = struct {
+    tokens: []u32,
+    segs: []u32,
+};
+
+const SnapshotHit = struct { snap: *PrefixSnapshot, hit: usize };
 
 /// 一个并发槽位的独立状态：采样器、前缀复用序列与预填充回调。
 /// 槽的 KV 区域在每个 stage 的 `kv` 数组里按槽隔离（`kv[slot * n_local + li]`）。
@@ -651,6 +680,10 @@ const SlotState = struct {
     /// 前缀复用的 token 序列与有效 KV 长度。
     prefix_tokens: std.ArrayList(u32) = .empty,
     prefix_len: usize = 0,
+    /// 前缀快照链（新到旧追加）；分段共享，见 `PrefixSnapshot`。
+    snapshots: std.ArrayList(*PrefixSnapshot) = .empty,
+    segments: std.ArrayList(KvSegment) = .empty,
+    snap_bytes: usize = 0,
     last_prefix_hit: usize = 0,
     last_prefix_saved: usize = 0,
     /// 草稿环形 KV 已覆盖到的目标前缀长度（与 prefix_tokens 一致时可直接续用）。
@@ -1241,7 +1274,17 @@ pub const Engine = struct {
 
     pub fn deinit(e: *Engine) void {
         e.stopThreads();
-        for (e.slot_states) |*s| s.prefix_tokens.deinit(e.alloc);
+        for (e.slot_states) |*s| {
+            s.prefix_tokens.deinit(e.alloc);
+            for (s.snapshots.items) |snap| {
+                e.alloc.free(snap.tokens);
+                e.alloc.free(snap.segs);
+                e.alloc.destroy(snap);
+            }
+            s.snapshots.deinit(e.alloc);
+            for (s.segments.items) |seg| e.alloc.free(seg.data);
+            s.segments.deinit(e.alloc);
+        }
         if (e.slot_states.len != 0) {
             e.alloc.free(e.slot_states);
             e.slot_states = &.{};
@@ -1493,6 +1536,141 @@ pub const Engine = struct {
         }
         try s.prefix_tokens.append(e.alloc, token);
         s.prefix_len = s.prefix_tokens.items.len;
+    }
+
+    // ---- 前缀快照链（主机内存中的 KV 前缀分段）----
+    // 实时 KV 只属于最后一个请求；快照把前缀 KV 拷到主机内存保存，
+    // 新请求先查实时前缀，不够时按新到旧回退快照，恢复后只预填充
+    // 剩余后缀。捕获时复用最长已匹配的旧快照，只存增量分段。
+
+    fn kvRowBytes(e: *Engine) usize {
+        return backend.kvRowBytes(e.cfg.kvDim(), e.kv_type);
+    }
+
+    /// 捕获当前 `prefix_tokens` 对应的 KV 前缀为新快照；间距不足或
+    /// 已有同长度快照时跳过。调用方须在流水线空闲（预填/生成结束）
+    /// 时调用，KV 区域此时不再被写入。
+    fn captureSnapshot(e: *Engine, slot: usize) !void {
+        if (!prefix_snapshot_enabled or !prefix_cache_enabled or e.stages.len == 0) return;
+        const s = &e.slot_states[slot];
+        const n = s.prefix_len;
+        if (n == 0 or n < prefix_snapshot_min_step) return;
+        // 复用最长与当前序列完全一致的旧快照作基座，只存增量分段。
+        var base: ?*PrefixSnapshot = null;
+        for (s.snapshots.items) |snap| {
+            if (snap.tokens.len <= n and std.mem.eql(u32, snap.tokens, s.prefix_tokens.items[0..snap.tokens.len])) {
+                if (base == null or snap.tokens.len > base.?.tokens.len) base = snap;
+            }
+        }
+        const base_n = if (base) |b| b.tokens.len else 0;
+        if (base_n == n) return;
+        if (base != null and n - base_n < prefix_snapshot_min_step) return;
+        const len = n - base_n;
+        const row_bytes = e.kvRowBytes();
+        const seg_bytes = 2 * e.cfg.n_layers * len * row_bytes;
+        const data = try e.alloc.alloc(u8, seg_bytes);
+        errdefer e.alloc.free(data);
+        var off: usize = 0;
+        for (e.stages) |st| {
+            const n_local = st.layer_end - st.layer_begin;
+            for (0..n_local) |li| {
+                const region = st.kv[slot * n_local + li];
+                st.exec.kvCopyToHost(data[off .. off + len * row_bytes], region.k, base_n * row_bytes, row_bytes, len);
+                off += len * row_bytes;
+                st.exec.kvCopyToHost(data[off .. off + len * row_bytes], region.v, base_n * row_bytes, row_bytes, len);
+                off += len * row_bytes;
+            }
+        }
+        const seg_idx: u32 = @intCast(s.segments.items.len);
+        try s.segments.append(e.alloc, .{ .start = base_n, .len = len, .data = data });
+        const segs = try e.alloc.alloc(u32, (if (base) |b| b.segs.len else 0) + 1);
+        if (base) |b| {
+            @memcpy(segs[0..b.segs.len], b.segs);
+            for (b.segs) |si| s.segments.items[si].ref += 1;
+        }
+        segs[segs.len - 1] = seg_idx;
+        const snap = try e.alloc.create(PrefixSnapshot);
+        snap.* = .{
+            .tokens = try e.alloc.dupe(u32, s.prefix_tokens.items[0..n]),
+            .segs = segs,
+        };
+        try s.snapshots.append(e.alloc, snap);
+        s.snap_bytes += seg_bytes;
+        e.evictSnapshots(slot);
+    }
+
+    /// 淘汰最旧的快照直至分段占用回到预算内；分段引用计数归零时释放。
+    fn evictSnapshots(e: *Engine, slot: usize) void {
+        const s = &e.slot_states[slot];
+        while (s.snap_bytes > prefix_snapshot_max_bytes and s.snapshots.items.len > 1) {
+            const snap = s.snapshots.orderedRemove(0);
+            for (snap.segs) |si| {
+                s.segments.items[si].ref -= 1;
+                if (s.segments.items[si].ref == 0) {
+                    const bytes = s.segments.items[si].data.len;
+                    e.alloc.free(s.segments.items[si].data);
+                    s.snap_bytes -= bytes;
+                }
+            }
+            e.alloc.free(snap.tokens);
+            e.alloc.free(snap.segs);
+            e.alloc.destroy(snap);
+        }
+    }
+
+    /// 从新到旧找与 `prompt` 共同前缀最长的快照；命中长度上限为
+    /// `prompt.len - 1`（至少留一个新 token 参与预填）。
+    fn bestSnapshotHit(e: *Engine, slot: usize, prompt: []const u32) ?SnapshotHit {
+        if (!prefix_snapshot_enabled or !prefix_cache_enabled or prompt.len < 2) return null;
+        const s = &e.slot_states[slot];
+        var best: ?SnapshotHit = null;
+        for (s.snapshots.items) |snap| {
+            const limit = @min(snap.tokens.len, prompt.len - 1);
+            var i: usize = 0;
+            while (i < limit and snap.tokens[i] == prompt[i]) : (i += 1) {}
+            if (i > 0 and (best == null or i > best.?.hit)) best = .{ .snap = snap, .hit = i };
+        }
+        return best;
+    }
+
+    /// 把快照的 KV 恢复到实时区域（只恢复前 `hit` 行），并把前缀
+    /// 序列截到 `hit`。恢复后调用方从 `hit` 起预填后缀。
+    fn restoreSnapshot(e: *Engine, slot: usize, snap: *PrefixSnapshot, hit: usize) !void {
+        const s = &e.slot_states[slot];
+        if (hit == 0) return;
+        const row_bytes = e.kvRowBytes();
+        for (snap.segs) |si| {
+            const seg = s.segments.items[si];
+            if (seg.start >= hit) break;
+            const rows = @min(seg.len, hit - seg.start);
+            var off: usize = 0;
+            for (e.stages) |st| {
+                const n_local = st.layer_end - st.layer_begin;
+                for (0..n_local) |li| {
+                    const region = st.kv[slot * n_local + li];
+                    st.exec.kvCopyFromHost(region.k, seg.data[off .. off + seg.len * row_bytes], seg.start * row_bytes, row_bytes, rows);
+                    off += seg.len * row_bytes;
+                    st.exec.kvCopyFromHost(region.v, seg.data[off .. off + seg.len * row_bytes], seg.start * row_bytes, row_bytes, rows);
+                    off += seg.len * row_bytes;
+                }
+            }
+        }
+        s.prefix_tokens.clearRetainingCapacity();
+        try s.prefix_tokens.appendSlice(e.alloc, snap.tokens[0..hit]);
+        s.prefix_len = hit;
+    }
+
+    /// 实时前缀不够时尝试从快照恢复，返回应使用的命中长度。
+    fn prefixHitWithSnapshots(e: *Engine, slot: usize, prompt: []const u32) !usize {
+        var hit = e.prefixHit(slot, prompt);
+        if (hit == prompt.len -| 1) return hit;
+        if (e.bestSnapshotHit(slot, prompt)) |bs| {
+            if (bs.hit > hit) {
+                try e.restoreSnapshot(slot, bs.snap, bs.hit);
+                hit = bs.hit;
+            }
+        }
+        return hit;
     }
 
     const PrefillOutcome = struct { written: usize, cancelled: bool };
@@ -1812,7 +1990,7 @@ pub const Engine = struct {
         const greedy = slot_state.sampler.temperature <= 0;
         var prefix_hit: usize = 0;
         if (use_cache and rows.len == 0) {
-            prefix_hit = e.prefixHit(slot, prompt);
+            prefix_hit = try e.prefixHitWithSnapshots(slot, prompt);
             if (prefix_hit > 0) e.truncatePrefix(slot, prefix_hit) else e.invalidatePrefix(slot);
         } else {
             e.invalidatePrefix(slot);
@@ -1854,6 +2032,7 @@ pub const Engine = struct {
             };
         }
         slot_state.draft_prefix_len = prompt.len;
+        try e.captureSnapshot(slot);
         var next: u32 = e.sampleSlot(slot);
         const mid_ts = Io.Clock.Timestamp.now(io, .awake);
         e.reportPrefill(slot, @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6, prefix_hit);
@@ -1911,7 +2090,7 @@ pub const Engine = struct {
             // 近 64 个位置内十次偏离或检测到短周期时，至少 32 个位置使用严格验证。
             if (relaxed and gen.items.len >= strict_until and
                 (repeatedTail(gen.items) or (changed >= recent_changes.len and
-                gen.items.len - recent_changes[changed % recent_changes.len] <= 64)))
+                    gen.items.len - recent_changes[changed % recent_changes.len] <= 64)))
                 strict_until = gen.items.len + 32;
             const allow_gap = relaxed and gen.items.len >= strict_until;
             // 长上下文严格贪心解码中，DFlash 最多提议三项，连同锚点只验证四行。
@@ -2035,7 +2214,7 @@ pub const Engine = struct {
         const end_ts = Io.Clock.Timestamp.now(io, .awake);
         const prefill_ms: f64 = @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6;
         const decode_ms: f64 = @as(f64, @floatFromInt(mid_ts.durationTo(end_ts).raw.nanoseconds)) / 1e6;
-        if (relaxed) std.debug.print("[muse-gap] changed={d} generated={d} total_gap={d:.2}\n", .{changed, gen.items.len, regret});
+        if (relaxed) std.debug.print("[muse-gap] changed={d} generated={d} total_gap={d:.2}\n", .{ changed, gen.items.len, regret });
         if (spec_prof) {
             var tried: usize = 0;
             var hit: usize = 0;
@@ -2258,7 +2437,7 @@ pub const Engine = struct {
         e.slot_states[slot].draft_prefix_len = 0;
         e.draft_ingest_from = 0;
         const start_ts = Io.Clock.Timestamp.now(io, .awake);
-        const hit: usize = e.prefixHit(slot, prompt);
+        const hit: usize = try e.prefixHitWithSnapshots(slot, prompt);
         if (hit > 0) {
             e.truncatePrefix(slot, hit);
         } else {
@@ -2269,6 +2448,7 @@ pub const Engine = struct {
         if (prefix_cache_enabled and pre.written > 0) {
             try e.appendPrefix(slot, suffix[0..pre.written]);
         }
+        if (!pre.cancelled and pre.written == suffix.len) try e.captureSnapshot(slot);
         const state = &e.slot_states[slot];
         state.last_prefix_hit = hit;
         state.last_prefix_saved = if (prefix_cache_enabled) state.prefix_len else 0;
@@ -2319,6 +2499,7 @@ pub const Engine = struct {
         const decode_ms: f64 = @as(f64, @floatFromInt(gen_ns)) / 1e6;
         const total = gen.items.len;
         state.last_prefix_saved = if (prefix_cache_enabled) state.prefix_len else 0;
+        try e.captureSnapshot(slot);
         return .{
             .tokens = try gen.toOwnedSlice(a),
             .prefill_ms = prefill_ms,
@@ -3574,6 +3755,48 @@ test "muse_glimmer: 前缀缓存命中后的生成与全量预填充一致" {
     const p2 = [_]u32{ 1, 4, 2, 7, 3, 5, 6, 9 };
     const first = try cached.generate(req_a, &p1, 4, null, null);
     try testing.expect(first.tokens.len > 0);
+    const second = try cached.generate(req_a, &p2, 6, null, null);
+    try testing.expect(second.prefix_hit >= p1.len);
+    const baseline = try fresh.generate(req_a, &p2, 6, null, null);
+    try testing.expectEqualSlices(u32, baseline.tokens, second.tokens);
+}
+
+test "muse_glimmer: 干扰请求覆盖实时 KV 后从快照回退且与全量一致" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = try Tiny.init(a);
+    defer t.deinit(a);
+    try t.write(a, tmp.dir, io);
+
+    // 快照间距调到 1 以便 tiny 提示也能捕获；用后恢复默认值。
+    const saved_min_step = prefix_snapshot_min_step;
+    prefix_snapshot_min_step = 1;
+    defer prefix_snapshot_min_step = saved_min_step;
+
+    var arena_a = std.heap.ArenaAllocator.init(a);
+    defer arena_a.deinit();
+    var cached: Engine = undefined;
+    try openTinyEngine(&cached, arena_a.allocator(), io, tmp.dir);
+    defer cached.deinit();
+
+    var arena_b = std.heap.ArenaAllocator.init(a);
+    defer arena_b.deinit();
+    var fresh: Engine = undefined;
+    try openTinyEngine(&fresh, arena_b.allocator(), io, tmp.dir);
+    defer fresh.deinit();
+
+    var req_arena = std.heap.ArenaAllocator.init(a);
+    defer req_arena.deinit();
+    const req_a = req_arena.allocator();
+    const p1 = [_]u32{ 1, 4, 2, 7, 3, 5 };
+    const p2 = [_]u32{ 1, 4, 2, 7, 3, 5, 6, 9 };
+    const p_other = [_]u32{ 9, 8, 6, 3, 2, 1, 4 };
+    _ = try cached.generate(req_a, &p1, 4, null, null);
+    // 干扰请求把实时 KV 完全覆盖，单靠实时前缀无法再命中 p1。
+    _ = try cached.generate(req_a, &p_other, 4, null, null);
+    try testing.expect(cached.slot_states[0].snapshots.items.len > 0);
     const second = try cached.generate(req_a, &p2, 6, null, null);
     try testing.expect(second.prefix_hit >= p1.len);
     const baseline = try fresh.generate(req_a, &p2, 6, null, null);
