@@ -5,12 +5,52 @@
 //! `wukong-YYYY-MM-DD-2.log`……；跨日后改用新日期的基础文件。
 //! 文件在第一次写日志时才创建，未写过日志的进程不留空文件；
 //! 已存在的同日文件以追加方式写入，不截断已有内容。
+//! 文件以追加模式打开（POSIX `O_APPEND`、Windows `FILE_APPEND_DATA`）：
+//! 内核把每次写入放到文件末尾，多个进程同时写同一文件时不会覆盖。
 //! 环境变量：
 //! - `WUKONG_LOG_DIR`：覆盖默认日志目录。
 //! - `WUKONG_LOG_MAX_BYTES`：单文件大小上限（默认 10 MiB），超过后轮转。
 //! - `WUKONG_LOG_QUIET=1`：只写文件，不打印到控制台。
 const std = @import("std");
 const Io = std.Io;
+const builtin = @import("builtin");
+const is_windows = builtin.os.tag == .windows;
+
+/// 日志文件句柄：POSIX 用 libc 文件描述符，Windows 用 Win32 句柄。
+const LogHandle = if (is_windows) *anyopaque else std.c.fd_t;
+
+/// Windows 下直连 kernel32 打开追加文件；`FILE_APPEND_DATA` 使每次写入
+/// 都由内核放到文件末尾，与 POSIX 的 `O_APPEND` 语义相同。
+const win32 = if (is_windows) struct {
+    const HANDLE = *anyopaque;
+    const BOOL = c_int;
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const FILE_SHARE_READ: u32 = 0x0001;
+    const FILE_SHARE_WRITE: u32 = 0x0002;
+    const FILE_SHARE_DELETE: u32 = 0x0004;
+    const OPEN_ALWAYS: u32 = 4;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
+    extern "kernel32" fn CreateFileW(
+        lpFileName: [*:0]const u16,
+        dwDesiredAccess: u32,
+        dwShareMode: u32,
+        lpSecurityAttributes: ?*anyopaque,
+        dwCreationDisposition: u32,
+        dwFlagsAndAttributes: u32,
+        hTemplateFile: ?*anyopaque,
+    ) HANDLE;
+    extern "kernel32" fn WriteFile(
+        hFile: HANDLE,
+        lpBuffer: [*]const u8,
+        nNumberOfBytesToWrite: u32,
+        lpNumberOfBytesWritten: *u32,
+        lpOverlapped: ?*anyopaque,
+    ) BOOL;
+    extern "kernel32" fn FlushFileBuffers(hFile: HANDLE) BOOL;
+    extern "kernel32" fn GetFileSizeEx(hFile: HANDLE, lpFileSize: *i64) BOOL;
+    extern "kernel32" fn CloseHandle(hObject: HANDLE) BOOL;
+} else struct {};
 
 const default_max_bytes: u64 = 10 * 1024 * 1024;
 
@@ -25,17 +65,18 @@ pub var console_echo: bool = true;
 pub const Logger = struct {
     mu: Io.Mutex = .init,
     io: Io,
-    dir: Io.Dir,
+    dir_path: []const u8,
     quiet: bool,
     max_bytes: u64,
-    file: ?Io.File = null,
+    file: ?LogHandle = null,
     /// 当前日志文件名（相对日志目录）。
     path: []const u8 = "",
     /// 当前文件所属日期（`YYYY-MM-DD`）；`file` 为空时无意义。
     current_date: ?[10]u8 = null,
     /// 当前文件序号：0 为基础文件，1、2…… 为同日切分出的后续文件。
     current_index: u64 = 0,
-    /// 当前文件已写字节数，也是下一次按位置写入的偏移。
+    /// 当前文件已写字节数估算，仅用于轮转判断；每次写入由
+    /// 内核追加语义放到文件末尾，不依赖此值定位。
     bytes_written: u64 = 0,
     /// 拼装记录的分配器；进程级单例生命周期与进程相同。
     arena: *std.heap.ArenaAllocator,
@@ -52,22 +93,21 @@ pub const Logger = struct {
         opts: struct { dir_path: ?[]const u8 = null, max_bytes: ?u64 = null, quiet: ?bool = null },
     ) !*Logger {
         const dir_path = if (opts.dir_path) |p| p else try resolveDirPath(arena.allocator());
-        var self = try allocator.create(Logger);
+        const self = try allocator.create(Logger);
         self.* = .{
             .io = io,
-            .dir = undefined,
+            .dir_path = dir_path,
             .quiet = opts.quiet orelse envTruthy("WUKONG_LOG_QUIET"),
             .max_bytes = opts.max_bytes orelse envU64("WUKONG_LOG_MAX_BYTES", default_max_bytes),
             .arena = arena,
         };
-        self.dir = try Io.Dir.cwd().createDirPathOpen(io, dir_path, .{});
         // 只建目录、不建日志文件：文件在第一次写日志时按需创建。
+        try Io.Dir.cwd().createDirPath(io, dir_path);
         return self;
     }
 
     pub fn deinit(self: *Logger) void {
         self.closeFile();
-        self.dir.close(self.io);
     }
 
     /// 写入一条日志：`[时间] [级别] [事件] 字段`，文件与控制台同时输出。
@@ -102,12 +142,13 @@ pub const Logger = struct {
         const now = Io.Clock.Timestamp.now(self.io, .real).raw.toSeconds();
         try self.ensureFile(now, line.len + 1);
         const f = self.file.?;
-        const offset = self.bytes_written;
-        // 按位置写入并以已写字节数计偏移，天然追加到已有文件末尾，
-        // 不依赖打开时的顺序位置。
-        try Io.File.writePositionalAll(f, self.io, line, offset);
-        try Io.File.writePositionalAll(f, self.io, "\n", offset + line.len);
-        try Io.File.sync(f, self.io);
+        const buf = try self.arena.allocator().alloc(u8, line.len + 1);
+        @memcpy(buf[0..line.len], line);
+        buf[line.len] = '\n';
+        // 以追加模式打开的文件句柄：内核把每次写入放到文件末尾，
+        // 多个进程同时写同一文件时也不会覆盖已有行。
+        try appendAll(f, buf);
+        syncFile(f);
         self.bytes_written += line.len + 1;
     }
 
@@ -140,14 +181,14 @@ pub const Logger = struct {
         var index = start_index;
         while (true) {
             const name = try fileName(self.arena.allocator(), date, index);
-            const f = try self.dir.createFile(self.io, name, .{ .read = false, .truncate = false });
-            errdefer f.close(self.io);
-            const size = Io.File.length(f, self.io) catch |err| {
-                f.close(self.io);
+            const full_path = try std.fs.path.join(self.arena.allocator(), &.{ self.dir_path, name });
+            const f = try openAppend(self, full_path);
+            const size = fileLength(f) catch |err| {
+                closeHandle(f);
                 return err;
             };
             if (self.max_bytes != 0 and size != 0 and size + @as(u64, @intCast(write_len)) > self.max_bytes) {
-                f.close(self.io);
+                closeHandle(f);
                 index += 1;
                 continue;
             }
@@ -162,12 +203,94 @@ pub const Logger = struct {
 
     fn closeFile(self: *Logger) void {
         if (self.file) |f| {
-            Io.File.sync(f, self.io) catch {};
-            f.close(self.io);
+            syncFile(f);
+            closeHandle(f);
             self.file = null;
         }
     }
 };
+
+/// 以追加模式打开 `full_path`：POSIX 用 `O_APPEND`，Windows 用
+/// `FILE_APPEND_DATA`，两者都由内核保证写入落在文件末尾。
+fn openAppend(self: *Logger, full_path: []const u8) !LogHandle {
+    if (comptime is_windows) {
+        const wide = try std.unicode.utf8ToUtf16LeAllocZ(self.arena.allocator(), full_path);
+        const h = win32.CreateFileW(
+            wide.ptr,
+            win32.FILE_APPEND_DATA,
+            win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE | win32.FILE_SHARE_DELETE,
+            null,
+            win32.OPEN_ALWAYS,
+            win32.FILE_ATTRIBUTE_NORMAL,
+            null,
+        );
+        if (h == win32.INVALID_HANDLE_VALUE) return error.OpenFailed;
+        return h;
+    } else {
+        const zpath = try self.arena.allocator().alloc(u8, full_path.len + 1);
+        @memcpy(zpath[0..full_path.len], full_path);
+        zpath[full_path.len] = 0;
+        const fd = std.c.open(zpath[0..full_path.len :0], .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true }, @as(u32, 0o666));
+        if (fd < 0) return error.OpenFailed;
+        return fd;
+    }
+}
+
+/// 把 `buf` 全部写完；追加模式下内核每次写入都定位到文件末尾。
+fn appendAll(h: LogHandle, buf: []const u8) !void {
+    if (comptime is_windows) {
+        var off: usize = 0;
+        while (off < buf.len) {
+            var written: u32 = 0;
+            if (win32.WriteFile(h, buf[off..].ptr, @intCast(buf.len - off), &written, null) == 0)
+                return error.WriteFailed;
+            if (written == 0) return error.WriteFailed;
+            off += written;
+        }
+    } else {
+        var off: usize = 0;
+        while (off < buf.len) {
+            const n = std.c.write(h, buf[off..].ptr, buf.len - off);
+            if (n < 0) {
+                if (std.c.errno(n) == .INTR) continue;
+                return error.WriteFailed;
+            }
+            if (n == 0) return error.WriteFailed;
+            off += @intCast(n);
+        }
+    }
+}
+
+/// 读取当前文件长度，仅用于轮转判断。
+fn fileLength(h: LogHandle) !u64 {
+    if (comptime is_windows) {
+        var out: i64 = 0;
+        if (win32.GetFileSizeEx(h, &out) == 0) return error.LengthFailed;
+        return @intCast(out);
+    } else {
+        // Linux 下 std.c.fstat 为空定义，改用 lseek 定位到文件末尾取长度。
+        // O_APPEND 打开的句柄 lseek 后写入仍由内核放到末尾，不影响追加语义。
+        const pos = std.c.lseek(h, 0, std.c.SEEK.END);
+        if (pos < 0) return error.LengthFailed;
+        return @intCast(pos);
+    }
+}
+
+fn syncFile(h: LogHandle) void {
+    if (comptime is_windows) {
+        _ = win32.FlushFileBuffers(h);
+    } else {
+        _ = std.c.fsync(h);
+    }
+}
+
+fn closeHandle(h: LogHandle) void {
+    if (comptime is_windows) {
+        _ = win32.CloseHandle(h);
+    } else {
+        _ = std.c.close(h);
+    }
+}
 
 /// 把控制台行里的 `id: <长 id>` 压成 `id: <后 6 位>`，例如
 /// `id: chatcmpl-...89d9bb` 显示为 `id: 89d9bb`；长度不超过 6 的 id
@@ -467,6 +590,45 @@ test "已有同日基础文件已超限时写入 -1 文件" {
     var base_f = try dir.openFile(io, base, .{});
     defer base_f.close(io);
     try std.testing.expectEqual(@as(u64, 20), try base_f.length(io));
+}
+
+test "两个日志器交替写同一文件时追加而不是覆盖" {
+    const io = std.testing.io;
+    var arena_a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_a.deinit();
+    var arena_b = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_b.deinit();
+    const dir_path = ".zig-cache/wukong-log-two-writers-test";
+    defer Io.Dir.cwd().deleteTree(io, dir_path) catch {};
+    const a = try Logger.initWith(io, &arena_a, arena_a.allocator(), .{ .dir_path = dir_path, .quiet = true });
+    defer a.deinit();
+    const b = try Logger.initWith(io, &arena_b, arena_b.allocator(), .{ .dir_path = dir_path, .quiet = true });
+    defer b.deinit();
+    // 两个日志器共用同一文件，交替写入时后者不得覆盖前者的行：
+    // 追加模式下每次写入由内核放到文件末尾。
+    a.log(.info, "甲第一条", .{});
+    b.log(.info, "乙第一条", .{});
+    a.log(.info, "甲第二条", .{});
+    b.log(.info, "乙第二条", .{});
+    const names = try listNames(io, dir_path);
+    defer {
+        for (names) |nm| std.testing.allocator.free(nm);
+        std.testing.allocator.free(names);
+    }
+    try std.testing.expectEqual(@as(usize, 1), names.len);
+    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    var f = try dir.openFile(io, names[0], .{});
+    defer f.close(io);
+    var buf: [2048]u8 = undefined;
+    const got = try f.readPositionalAll(io, &buf, 0);
+    const text = buf[0..got];
+    try std.testing.expect(std.mem.containsAtLeast(u8, text, 1, "甲第一条"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text, 1, "乙第一条"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text, 1, "甲第二条"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, text, 1, "乙第二条"));
+    // 每条记录恰好一行：内容各自独立、没有互相覆盖的残缺行。
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, text, "\n"));
 }
 
 fn countFiles(io: Io, dir_path: []const u8) !usize {

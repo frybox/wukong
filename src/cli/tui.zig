@@ -1017,6 +1017,7 @@ const App = struct {
             else
                 try std.fmt.allocPrint(a, "Generation failed: {s}", .{@errorName(err)});
             try self.addNotice(.err, msg);
+            wk.logger.info("[TUI 错误] turn: {d}, error: {s}", .{ self.stats.turns + 1, @errorName(err) });
         }
         if (job.parser_error) |err| {
             const msg = if (self.lang == .zh)
@@ -1047,6 +1048,10 @@ const App = struct {
                 self.stats.spec_accepted = res.spec_accepted;
             }
             self.pushSpark(if (dec_tps > 0) dec_tps else null);
+            // 结构化回合摘要：只记计数、耗时与速率，不写消息正文。
+            wk.logger.info("[TUI 回答] turn: {d}, gen: {d}, prompt: {d}, cache: {d}, time: {d:.1}s, speed: {d:.1} tok/s, prefill: {d:.1} tok/s, hit_eos: {}, hit_context_limit: {}, spec_rounds: {d}, spec_accepted: {d}/{d}", .{
+                self.stats.turns + 1, generated, prompt_len, res.prefix_hit, res.decode_ms / 1000.0, dec_tps, pre_tps, res.hit_eos, res.hit_context_limit, res.spec_rounds, res.spec_accepted, res.spec_proposed,
+            });
 
             var meta_alloc: std.Io.Writer.Allocating = .init(a);
             defer meta_alloc.deinit();
@@ -1106,7 +1111,6 @@ const App = struct {
         }
         if (content_owned.len > 0) {
             try self.messages.append(a, .{ .role = "assistant", .content = content_owned });
-            wk.logger.info("[TUI 助手消息] {s}", .{content_owned});
         } else if (self.messages.items.len > 0 and std.mem.eql(u8, self.messages.items[self.messages.items.len - 1].role, "user")) {
             // 取消/失败且没有产出：撤回本轮用户消息，下一轮不会出现连续 user 消息。
             _ = self.messages.pop();
@@ -1405,7 +1409,7 @@ const App = struct {
 
         // 先把本轮用户消息放进对话，再按上下文上限必要时裁剪最早轮次。
         try self.messages.append(self.allocator, .{ .role = "user", .content = user_text });
-        wk.logger.info("[TUI 用户消息] {s}", .{user_text});
+        wk.logger.info("[TUI 请求] turn: {d}, chars: {d}", .{ self.stats.turns + 1, user_text.len });
         var prompt: PromptResult = undefined;
         var trimmed_any = false;
         while (true) {
