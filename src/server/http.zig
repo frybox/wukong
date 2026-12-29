@@ -195,10 +195,10 @@ const Job = struct {
         return null;
     }
     /// 长预填充期间引擎每 5 秒回调一次，报告累计新算 token 与耗时，
-    /// 以及本次命中缓存的 token 数：`prefill(cache)` 显示的合计含缓存。
+    /// 以及本次命中缓存的 token 数：`prefill/cache` 显示的合计含缓存。
     fn onPrefillProgress(ctx: ?*anyopaque, done: usize, hit: usize, elapsed_ms: f64) void {
         const self: *Job = @ptrCast(@alignCast(ctx orelse return));
-        wk.logger.info("[正在填充] id: {s}, prefill(cache): {d}({d}), time: {d:.1}s, speed: {d:.1} tok/s", .{
+        wk.logger.info("[正在填充] id: {s}, prefill/cache: {d}/{d}, time: {d:.1}s, speed: {d:.1} tok/s", .{
             self.id,
             hit + done,
             hit,
@@ -394,7 +394,7 @@ fn logGenerationStart(id: Bytes, prompt_len: usize, prefill_ms: f64, prefix_hit:
     const new_tokens: usize = prompt_len - cached;
     const pre_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(new_tokens)) * 1000.0 / prefill_ms else 0;
     const hit_pct: f64 = if (prompt_len > 0) @as(f64, @floatFromInt(cached)) * 100.0 / @as(f64, @floatFromInt(prompt_len)) else 0;
-    wk.logger.info("[填充完成] id: {s}, prompt(cache): {d}({d}), hit: {d:.1}%, time: {d:.1}s, speed: {d:.1} tok/s, stream: {}, images: {d}, stops: {d}, temp: {d:.3}, top_p: {d:.3}", .{ id, prompt_len, cached, hit_pct, prefill_ms / 1000.0, pre_tps, input.stream, input.images.len, input.stops.len, input.temperature, input.top_p });
+    wk.logger.info("[填充完成] id: {s}, prompt/cache: {d}/{d}, hit: {d:.1}%, time: {d:.1}s, speed: {d:.1} tok/s, stream: {}, images: {d}, stops: {d}, temp: {d:.3}, top_p: {d:.3}", .{ id, prompt_len, cached, hit_pct, prefill_ms / 1000.0, pre_tps, input.stream, input.images.len, input.stops.len, input.temperature, input.top_p });
 }
 /// 上下文超限时给出当前提示词 token 数与模型可用上下文，便于定位是
 /// 上下文上限问题还是请求本身过长。
