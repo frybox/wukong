@@ -675,7 +675,7 @@ const SlotState = struct {
     prefill_ctx: ?*anyopaque = null,
     /// 长预填充期间的进度回调（`Job.onPrefillProgress`）：累计已处理
     /// token 与累计耗时，由 `runChunksRowsCancel` 每 5 秒调用一次。
-    prefill_progress_cb: ?*const fn (?*anyopaque, usize, f64) void = null,
+    prefill_progress_cb: ?*const fn (?*anyopaque, usize, usize, f64) void = null,
     prefill_progress_ctx: ?*anyopaque = null,
     /// 前缀复用的 token 序列与有效 KV 长度。
     prefix_tokens: std.ArrayList(u32) = .empty,
@@ -1550,11 +1550,14 @@ pub const Engine = struct {
     /// 捕获当前 `prefix_tokens` 对应的 KV 前缀为新快照；间距不足或
     /// 已有同长度快照时跳过。调用方须在流水线空闲（预填/生成结束）
     /// 时调用，KV 区域此时不再被写入。
-    fn captureSnapshot(e: *Engine, slot: usize) !void {
+    /// `force` 为生成结束调用：回合边界总要留一份快照，不受最小间距
+    /// 限制（否则最后一轮生成的数百 token 每次都会被丢弃，下轮只能
+    /// 恢复到更早的快照）。预填结束调用仍按最小间距节流。
+    fn captureSnapshot(e: *Engine, slot: usize, force: bool) !void {
         if (!prefix_snapshot_enabled or !prefix_cache_enabled or e.stages.len == 0) return;
         const s = &e.slot_states[slot];
         const n = s.prefix_len;
-        if (n == 0 or n < prefix_snapshot_min_step) return;
+        if (n == 0 or (!force and n < prefix_snapshot_min_step)) return;
         // 复用最长与当前序列完全一致的旧快照作基座，只存增量分段。
         var base: ?*PrefixSnapshot = null;
         for (s.snapshots.items) |snap| {
@@ -1564,7 +1567,7 @@ pub const Engine = struct {
         }
         const base_n = if (base) |b| b.tokens.len else 0;
         if (base_n == n) return;
-        if (base != null and n - base_n < prefix_snapshot_min_step) return;
+        if (!force and base != null and n - base_n < prefix_snapshot_min_step) return;
         const len = n - base_n;
         const row_bytes = e.kvRowBytes();
         const seg_bytes = 2 * e.cfg.n_layers * len * row_bytes;
@@ -1737,7 +1740,7 @@ pub const Engine = struct {
             i += n;
             // 提交阶段同样上报：stage 0 的输入队列满时 push 阻塞，提交
             // 节奏与处理速度一致；只在等待阶段上报会让进度延迟到末尾。
-            e.reportPrefillProgress(slot, start, &last_report, e.prefill_done[slot].load(.acquire));
+            e.reportPrefillProgress(slot, start, &last_report, e.prefill_done[slot].load(.acquire), pos0);
         }
         if (i < tokens.len) {
             // 取消发生在提交完所有块之前：没有 want_logits 作业，排空流水线。
@@ -1750,7 +1753,7 @@ pub const Engine = struct {
                 e.free_q.push(done);
                 return .{ .written = i, .cancelled = common.cancelled(cancel) };
             }
-            e.reportPrefillProgress(slot, start, &last_report, e.prefill_done[slot].load(.acquire));
+            e.reportPrefillProgress(slot, start, &last_report, e.prefill_done[slot].load(.acquire), pos0);
             e.io.sleep(Io.Duration.fromNanoseconds(100 * std.time.ns_per_ms), .awake) catch {};
         }
     }
@@ -2032,7 +2035,7 @@ pub const Engine = struct {
             };
         }
         slot_state.draft_prefix_len = prompt.len;
-        try e.captureSnapshot(slot);
+        try e.captureSnapshot(slot, false);
         var next: u32 = e.sampleSlot(slot);
         const mid_ts = Io.Clock.Timestamp.now(io, .awake);
         e.reportPrefill(slot, @as(f64, @floatFromInt(start_ts.durationTo(mid_ts).raw.nanoseconds)) / 1e6, prefix_hit);
@@ -2316,7 +2319,7 @@ pub const Engine = struct {
     pub fn setSlotPrefillProgressCb(
         e: *Engine,
         slot: usize,
-        cb: ?*const fn (?*anyopaque, usize, f64) void,
+        cb: ?*const fn (?*anyopaque, usize, usize, f64) void,
         ctx: ?*anyopaque,
     ) void {
         e.slot_states[slot].prefill_progress_cb = cb;
@@ -2331,13 +2334,14 @@ pub const Engine = struct {
         start: Io.Clock.Timestamp,
         last: *Io.Clock.Timestamp,
         done: usize,
+        hit: usize,
     ) void {
         const s = &e.slot_states[slot];
         const cb = s.prefill_progress_cb orelse return;
         const now = Io.Clock.Timestamp.now(e.io, .awake);
         if (last.durationTo(now).raw.nanoseconds < 5 * std.time.ns_per_s) return;
         last.* = now;
-        cb(s.prefill_progress_ctx, done, @as(f64, @floatFromInt(start.durationTo(now).raw.nanoseconds)) / 1e6);
+        cb(s.prefill_progress_ctx, done, hit, @as(f64, @floatFromInt(start.durationTo(now).raw.nanoseconds)) / 1e6);
     }
 
     pub fn generate(
@@ -2448,7 +2452,7 @@ pub const Engine = struct {
         if (prefix_cache_enabled and pre.written > 0) {
             try e.appendPrefix(slot, suffix[0..pre.written]);
         }
-        if (!pre.cancelled and pre.written == suffix.len) try e.captureSnapshot(slot);
+        if (!pre.cancelled and pre.written == suffix.len) try e.captureSnapshot(slot, false);
         const state = &e.slot_states[slot];
         state.last_prefix_hit = hit;
         state.last_prefix_saved = if (prefix_cache_enabled) state.prefix_len else 0;
@@ -2499,7 +2503,7 @@ pub const Engine = struct {
         const decode_ms: f64 = @as(f64, @floatFromInt(gen_ns)) / 1e6;
         const total = gen.items.len;
         state.last_prefix_saved = if (prefix_cache_enabled) state.prefix_len else 0;
-        try e.captureSnapshot(slot);
+        try e.captureSnapshot(slot, true);
         return .{
             .tokens = try gen.toOwnedSlice(a),
             .prefill_ms = prefill_ms,
