@@ -31,6 +31,8 @@ pub const Key = union(enum) {
     f2,
     /// 左键单击，坐标为窗口内 0 起的列/行。
     click: struct { x: usize, y: usize },
+    /// 鼠标移动（无按键），坐标为窗口内 0 起的列/行，用于悬停高亮。
+    hover: struct { x: usize, y: usize },
     escape,
     paste_begin,
     paste_end,
@@ -144,8 +146,12 @@ pub const KeyParser = struct {
                 else => null,
             };
         }
-        if (final != 'M' or (b & 32) != 0 or (b & 3) != 0) return null;
-        // 左键按下：解析 x;y（SGR 为 1 起，转成 0 起）。
+        // 移动事件（带 32 位）只接受左键与无按键两种；按下事件只接受左键。
+        const motion = (b & 32) != 0;
+        if (final != 'M') return null;
+        if (!motion and (b & 3) != 0) return null;
+        if (motion and (b & 3) != 0 and (b & 3) != 3) return null;
+        // 解析 x;y（SGR 为 1 起，转成 0 起）。
         var x_end = b_end + 1;
         while (x_end < params.len and params[x_end] != ';') x_end += 1;
         if (x_end >= params.len) return null;
@@ -153,7 +159,7 @@ pub const KeyParser = struct {
         const x = std.fmt.parseInt(usize, params[b_end + 1 .. x_end], 10) catch return null;
         const y = std.fmt.parseInt(usize, params[x_end + 1 .. y_end], 10) catch return null;
         if (x == 0 or y == 0) return null;
-        return .{ .click = .{ .x = x - 1, .y = y - 1 } };
+        return if (motion) .{ .hover = .{ .x = x - 1, .y = y - 1 } } else .{ .click = .{ .x = x - 1, .y = y - 1 } };
     }
 
     pub fn next(self: *KeyParser) ?Key {
@@ -209,6 +215,8 @@ pub const KeyParser = struct {
                                 if ((btn & 3) == 1) return .scroll_down;
                             } else if ((btn & 3) == 0 and (btn & 32) == 0) {
                                 return .{ .click = .{ .x = mx, .y = my } };
+                            } else if (((btn & 3) == 0 or (btn & 3) == 3) and (btn & 32) != 0) {
+                                return .{ .hover = .{ .x = mx, .y = my } };
                             }
                             continue;
                         }
@@ -223,14 +231,20 @@ pub const KeyParser = struct {
                         const end = found orelse return null;
                         const params = rem[2..end];
                         const final = rem[end];
+                        // 先解析再消费：consume 可能清空并毒化整个缓冲区，
+                        // 之后 params 切片就失效了。
+                        const mapped: ?Key = blk: {
+                            if (final == '~' and std.mem.eql(u8, params, "200")) {
+                                self.pasting = true;
+                                break :blk .paste_begin;
+                            }
+                            if (final == '~' and std.mem.eql(u8, params, "201")) break :blk .paste_end;
+                            if (mapSgrMouse(params, final)) |k| break :blk k;
+                            if (mapCsi(params, final)) |k| break :blk k;
+                            break :blk null;
+                        };
                         self.consume(end + 1);
-                        if (final == '~' and std.mem.eql(u8, params, "200")) {
-                            self.pasting = true;
-                            return .paste_begin;
-                        }
-                        if (final == '~' and std.mem.eql(u8, params, "201")) return .paste_end;
-                        if (mapSgrMouse(params, final)) |k| return k;
-                        if (mapCsi(params, final)) |k| return k;
+                        if (mapped) |k| return k;
                         continue;
                     }
                     if (rem[1] == 'O') {
@@ -559,6 +573,37 @@ test "解析 F2、Ctrl+O/R 与 SGR 左键点击" {
     try std.testing.expectEqual(Key.f2, p.next().?);
     try std.testing.expectEqual(Key.ctrl_o, p.next().?);
     try std.testing.expectEqual(Key.ctrl_r, p.next().?);
+    try std.testing.expect(p.next() == null);
+}
+
+test "按键解析：SGR 鼠标移动事件为 hover，点击仍为 click" {
+    const a = std.testing.allocator;
+    var p = KeyParser.init(a);
+    defer p.deinit();
+    // 逐条推送：单条序列消费时会清空整个缓冲区，解析必须在消费之前完成。
+    try p.push("\x1b[<35;10;4M");
+    var k = p.next().?;
+    try std.testing.expectEqual(@as(usize, 9), k.hover.x);
+    try std.testing.expectEqual(@as(usize, 3), k.hover.y);
+    try p.push("\x1b[<32;10;4M");
+    k = p.next().?;
+    try std.testing.expectEqual(@as(usize, 9), k.hover.x);
+    try std.testing.expectEqual(@as(usize, 3), k.hover.y);
+    try p.push("\x1b[<0;10;4M");
+    k = p.next().?;
+    try std.testing.expectEqual(@as(usize, 9), k.click.x);
+    try std.testing.expectEqual(@as(usize, 3), k.click.y);
+    // 批量推送时顺序同样正确，释放 (m) 不产生事件。
+    try p.push("\x1b[<32;1;1M\x1b[<32;2;2M\x1b[<0;3;3m\x1b[<0;3;3M");
+    k = p.next().?;
+    try std.testing.expectEqual(@as(usize, 0), k.hover.x);
+    try std.testing.expectEqual(@as(usize, 0), k.hover.y);
+    k = p.next().?;
+    try std.testing.expectEqual(@as(usize, 1), k.hover.x);
+    try std.testing.expectEqual(@as(usize, 1), k.hover.y);
+    k = p.next().?;
+    try std.testing.expectEqual(@as(usize, 2), k.click.x);
+    try std.testing.expectEqual(@as(usize, 2), k.click.y);
     try std.testing.expect(p.next() == null);
 }
 

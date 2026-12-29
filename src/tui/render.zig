@@ -130,6 +130,9 @@ pub fn tr(lang: Lang, zh: []const u8, en: []const u8) []const u8 {
 
 pub const HitAction = enum { tab_monitor, tab_agent, toggle_reasoning, toggle_tools, lang_zh, lang_en };
 
+/// 鼠标悬停命中的可点击项（与 HitRegion 的 action+index 对应）。
+pub const HoverTarget = struct { action: HitAction, index: usize };
+
 /// 可点击区域（窗口坐标，0 起），由渲染层在绘制时写入，输入层点击时查表。
 pub const HitRegion = struct {
     x: usize,
@@ -247,6 +250,8 @@ pub const Scene = struct {
     lang: Lang = .zh,
     hit_sink: ?*std.ArrayList(HitRegion) = null,
     hit_allocator: std.mem.Allocator = std.heap.page_allocator,
+    /// 当前悬停命中的可点击项；对应区域以高亮样式绘制。
+    hover: ?HoverTarget = null,
     live_reasoning_open: bool = false,
     live_tools_open: bool = false,
     last_prompt: ?[]const u8 = null,
@@ -1464,16 +1469,21 @@ fn appendCollapseHeader(
     index: usize,
     p: *const Palette,
     ell: []const u8,
+    hover: ?HoverTarget,
 ) !void {
+    // 悬停时加粗、下划线并铺选区底色，提示该行可点击展开/收起。
+    var s = style;
+    if (hover != null and hover.?.action == action and hover.?.index == index) {
+        s = .{ .fg = s.fg, .bg = p.sel, .bold = true, .underline = true };
+    }
     const fitted = try width.ellipsize(allocator, text, cols, ell);
     defer allocator.free(fitted);
     try lines.append(allocator, .{
         .text = try allocator.dupe(u8, fitted),
-        .style = style,
+        .style = s,
         .hit_action = action,
         .hit_index = index,
     });
-    _ = p;
 }
 
 fn appendToolLines(
@@ -1537,7 +1547,7 @@ fn buildTranscript(
                 mark, tr(scene.lang, "思考", "Thinking"), g.dot(), rlines, line_unit,
             });
             const hstyle = if (entry.reasoning_open) sBold(p, p.mute) else sFg(p, p.mute);
-            try appendCollapseHeader(allocator, &lines, cols, head, hstyle, .toggle_reasoning, idx, p, g.ellipsis());
+            try appendCollapseHeader(allocator, &lines, cols, head, hstyle, .toggle_reasoning, idx, p, g.ellipsis(), scene.hover);
             if (entry.reasoning_open) {
                 const rstyle = grid.Style{ .fg = p.mute, .bg = p.panel, .italic = true };
                 try appendContentLines(allocator, &lines, entry.reasoning, cols, rstyle, p);
@@ -1558,7 +1568,7 @@ fn buildTranscript(
                 mark, tr(scene.lang, "工具", "Tools"), g.dot(), entry.tool_lines.len, call_unit,
             });
             const hstyle = if (entry.tools_open) sBold(p, p.warn) else sFg(p, p.warn);
-            try appendCollapseHeader(allocator, &lines, cols, head, hstyle, .toggle_tools, idx, p, g.ellipsis());
+            try appendCollapseHeader(allocator, &lines, cols, head, hstyle, .toggle_tools, idx, p, g.ellipsis(), scene.hover);
             if (entry.tools_open) try appendToolLines(allocator, &lines, entry.tool_lines, cols, p);
         }
         if (entry.meta) |m| {
@@ -1589,7 +1599,7 @@ fn buildTranscript(
                 mark, tr(scene.lang, "思考", "Thinking"), g.spinner(tick), g.dot(), rlines, line_unit,
             });
             const hstyle = if (scene.live_reasoning_open) sBold(p, p.mute) else sFg(p, p.mute);
-            try appendCollapseHeader(allocator, &lines, cols, rhead, hstyle, .toggle_reasoning, live_hit_index, p, g.ellipsis());
+            try appendCollapseHeader(allocator, &lines, cols, rhead, hstyle, .toggle_reasoning, live_hit_index, p, g.ellipsis(), scene.hover);
             if (scene.live_reasoning_open) {
                 const rstyle = grid.Style{ .fg = p.mute, .bg = p.panel, .italic = true };
                 try appendContentLines(allocator, &lines, scene.live_reasoning, cols, rstyle, p);
@@ -1607,7 +1617,7 @@ fn buildTranscript(
                 mark, tr(scene.lang, "工具", "Tools"), g.dot(), scene.live_tools.len, call_unit,
             });
             const thstyle = if (scene.live_tools_open) sBold(p, p.warn) else sFg(p, p.warn);
-            try appendCollapseHeader(allocator, &lines, cols, thead, thstyle, .toggle_tools, live_hit_index, p, g.ellipsis());
+            try appendCollapseHeader(allocator, &lines, cols, thead, thstyle, .toggle_tools, live_hit_index, p, g.ellipsis(), scene.hover);
             if (scene.live_tools_open) try appendToolLines(allocator, &lines, scene.live_tools, cols, p);
         }
     }
@@ -2441,8 +2451,15 @@ pub fn render(allocator: std.mem.Allocator, g: *grid.Grid, scene: Scene) !void {
         var x = hx;
         x += g.putText(x, hy, avail, tr(scene.lang, "悟空", "WUKONG"), sBold(p, p.accent));
         // 可点击的视图标签：监控是默认面板，对话才进入 agent。
+        // 悬停时提亮前景、加下划线，未选中项改用强调色底色，与选中态区分。
         const active_style = grid.Style{ .fg = p.bg, .bg = p.accent, .bold = true };
         const idle_style = grid.Style{ .fg = p.mute, .bg = p.sel, .bold = true };
+        const mon_hover = scene.hover != null and scene.hover.?.action == .tab_monitor;
+        const agent_hover = scene.hover != null and scene.hover.?.action == .tab_agent;
+        const zh_hover = scene.hover != null and scene.hover.?.action == .lang_zh;
+        const en_hover = scene.hover != null and scene.hover.?.action == .lang_en;
+        const hover_unselected = grid.Style{ .fg = p.fg, .bg = p.accent, .bold = true, .underline = true };
+        const hover_selected = grid.Style{ .fg = p.bg, .bg = p.accent, .bold = true, .underline = true };
         const tab_monitor = tr(scene.lang, " 监控 ", " MONITOR ");
         const tab_agent = tr(scene.lang, " 对话 ", " AGENT ");
         const tab_mw = width.utf8Width(tab_monitor);
@@ -2451,10 +2468,10 @@ pub fn render(allocator: std.mem.Allocator, g: *grid.Grid, scene: Scene) !void {
         if (avail >= brand_w + 2 + tab_mw + 1 + tab_aw + 6) {
             x += g.putText(x, hy, avail - (x - hx), "  ", base);
             const mx = x;
-            _ = g.putText(mx, hy, avail - (mx - hx), tab_monitor, if (scene.view == .monitor) active_style else idle_style);
+            _ = g.putText(mx, hy, avail - (mx - hx), tab_monitor, if (mon_hover) (if (scene.view == .monitor) hover_selected else hover_unselected) else if (scene.view == .monitor) active_style else idle_style);
             addHit(scene, mx, hy, tab_mw, 1, .tab_monitor, 0);
             const ax = mx + tab_mw + 1;
-            _ = g.putText(ax, hy, avail - (ax - hx), tab_agent, if (scene.view == .agent) active_style else idle_style);
+            _ = g.putText(ax, hy, avail - (ax - hx), tab_agent, if (agent_hover) (if (scene.view == .agent) hover_selected else hover_unselected) else if (scene.view == .agent) active_style else idle_style);
             addHit(scene, ax, hy, tab_aw, 1, .tab_agent, 0);
             x = ax + tab_aw;
             x += g.putText(x, hy, avail - (x - hx), "  ", base);
@@ -2480,11 +2497,11 @@ pub fn render(allocator: std.mem.Allocator, g: *grid.Grid, scene: Scene) !void {
         var content_right = area_right;
         if (show_lang) {
             const lang_x = area_right - lang_total;
-            _ = g.putText(lang_x, hy, lzh_w, lang_zh_text, if (scene.lang == .zh) active_style else idle_style);
+            _ = g.putText(lang_x, hy, lzh_w, lang_zh_text, if (zh_hover) (if (scene.lang == .zh) hover_selected else hover_unselected) else if (scene.lang == .zh) active_style else idle_style);
             addHit(scene, lang_x, hy, lzh_w, 1, .lang_zh, 0);
             _ = g.putText(lang_x + lzh_w, hy, 1, " ", base);
             const en_x = lang_x + lzh_w + 1;
-            _ = g.putText(en_x, hy, len_w, lang_en_text, if (scene.lang == .en) active_style else idle_style);
+            _ = g.putText(en_x, hy, len_w, lang_en_text, if (en_hover) (if (scene.lang == .en) hover_selected else hover_unselected) else if (scene.lang == .en) active_style else idle_style);
             addHit(scene, en_x, hy, len_w, 1, .lang_en, 0);
             content_right = if (lang_x > 2) lang_x - 2 else 0;
         }
@@ -3680,6 +3697,73 @@ test "思考与工具默认折叠并可点击展开" {
     try std.testing.expect(std.mem.indexOf(u8, opened, open_tools) != null);
     try std.testing.expect(std.mem.indexOf(u8, opened, "先分析隐藏推理") != null);
     try std.testing.expect(std.mem.indexOf(u8, opened, "search") != null);
+}
+
+test "悬停未选中标签与折叠标题时高亮，离开后恢复" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var g = try grid.Grid.init(a, 120, 34);
+    defer g.deinit();
+    var hits: std.ArrayList(HitRegion) = .empty;
+    defer hits.deinit(a);
+
+    // 头部：悬停未选中的语言切换时，单元格带下划线且底色与未悬停不同。
+    var scene = Scene{
+        .model_name = "m.gguf",
+        .state = .idle,
+        .stats = .{ .context_used = 30, .context_max = 4096 },
+        .glyphs = .{ .unicode = true },
+        .hit_sink = &hits,
+        .hit_allocator = a,
+    };
+    try render(aa, &g, scene);
+    var en_hit: ?HitRegion = null;
+    for (hits.items) |h| {
+        if (h.action == .lang_en) en_hit = h;
+    }
+    try std.testing.expect(en_hit != null);
+    const idle_style = g.cells[en_hit.?.y * g.w + en_hit.?.x].style;
+    try std.testing.expect(!idle_style.underline);
+    scene.hover = .{ .action = .lang_en, .index = 0 };
+    hits.clearRetainingCapacity();
+    try render(aa, &g, scene);
+    const hover_style = g.cells[en_hit.?.y * g.w + en_hit.?.x].style;
+    try std.testing.expect(hover_style.underline);
+    try std.testing.expect(hover_style.bold);
+    try std.testing.expect(!std.meta.eql(idle_style.bg, hover_style.bg));
+
+    // 折叠标题：悬停思考标题时带下划线并铺选区底色。
+    const entries = [_]Entry{
+        .{ .role = .user, .content = "问题" },
+        .{ .role = .assistant, .content = "答案", .reasoning = "隐藏推理" },
+    };
+    var agent_scene = Scene{
+        .model_name = "m.gguf",
+        .view = .agent,
+        .lang = .en,
+        .state = .idle,
+        .entries = &entries,
+        .glyphs = .{ .unicode = true },
+        .hit_sink = &hits,
+        .hit_allocator = a,
+    };
+    hits.clearRetainingCapacity();
+    try render(aa, &g, agent_scene);
+    var r_hit: ?HitRegion = null;
+    for (hits.items) |h| {
+        if (h.action == .toggle_reasoning) r_hit = h;
+    }
+    try std.testing.expect(r_hit != null);
+    try std.testing.expect(!g.cells[r_hit.?.y * g.w + r_hit.?.x].style.underline);
+    agent_scene.hover = .{ .action = .toggle_reasoning, .index = r_hit.?.index };
+    hits.clearRetainingCapacity();
+    try render(aa, &g, agent_scene);
+    const head_style = g.cells[r_hit.?.y * g.w + r_hit.?.x].style;
+    try std.testing.expect(head_style.underline);
+    try std.testing.expect(head_style.bold);
+    try std.testing.expect(head_style.bg != null);
 }
 
 test "AGENT 生成期间最近用户输入固定在大模型输出上方" {

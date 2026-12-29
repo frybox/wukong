@@ -205,7 +205,7 @@ const Terminal = struct {
             }
             term.entered = true;
             // 备选屏幕、隐藏光标、关闭自动换行（宽字符贴边不会把画面顶上去）、开启括号粘贴与滚轮上报。
-            try writeOut(io, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H");
+            try writeOut(io, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[2J\x1b[H");
             return term;
         }
         const saved = std.posix.tcgetattr(0) catch return error.NotATerminal;
@@ -225,7 +225,7 @@ const Terminal = struct {
         raw.cc[@intFromEnum(std.posix.V.TIME)] = 0;
         try std.posix.tcsetattr(0, .FLUSH, raw);
         // 备选屏幕、隐藏光标、关闭自动换行（宽字符贴边不会把画面顶上去）、开启括号粘贴与滚轮上报。
-        try writeOut(io, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H");
+        try writeOut(io, "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[2J\x1b[H");
         return .{ .saved = saved, .entered = true };
     }
 
@@ -233,7 +233,7 @@ const Terminal = struct {
         if (!self.entered) return;
         self.entered = false;
         if (comptime builtin.os.tag == .windows) {
-            writeOut(io, "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l") catch {};
+            writeOut(io, "\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l") catch {};
             if (self.win_cp_changed) {
                 _ = SetConsoleOutputCP(self.win_saved_cp);
                 self.win_cp_changed = false;
@@ -242,7 +242,7 @@ const Terminal = struct {
             if (self.win_in) |h| _ = SetConsoleMode(h, self.win_saved_in_mode);
             return;
         }
-        writeOut(io, "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l") catch {};
+        writeOut(io, "\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[?2004l\x1b[?7h\x1b[?25h\x1b[0m\x1b[?1049l") catch {};
         std.posix.tcsetattr(0, .FLUSH, self.saved) catch {};
     }
 };
@@ -689,6 +689,7 @@ const App = struct {
     view: render.View = .monitor,
     lang: render.Lang = .zh,
     hits: std.ArrayList(render.HitRegion) = .empty,
+    hover: ?render.HoverTarget = null,
     last_prompt: ?[]const u8 = null,
     live_reasoning_open: bool = false,
     live_tools_open: bool = false,
@@ -1048,9 +1049,10 @@ const App = struct {
                 self.stats.spec_accepted = res.spec_accepted;
             }
             self.pushSpark(if (dec_tps > 0) dec_tps else null);
-            // 结构化回合摘要：只记计数、耗时与速率，不写消息正文。
-            wk.logger.info("[TUI 回答] turn: {d}, gen: {d}, prompt: {d}, cache: {d}, time: {d:.1}s, speed: {d:.1} tok/s, prefill: {d:.1} tok/s, hit_eos: {}, hit_context_limit: {}, spec_rounds: {d}, spec_accepted: {d}/{d}", .{
-                self.stats.turns + 1, generated, prompt_len, res.prefix_hit, res.decode_ms / 1000.0, dec_tps, pre_tps, res.hit_eos, res.hit_context_limit, res.spec_rounds, res.spec_accepted, res.spec_proposed,
+            // 结构化回合摘要：只记计数、耗时与速率，不写消息正文。字段与 serve 保持一致。
+            const hit_pct: f64 = if (prompt_len > 0) @as(f64, @floatFromInt(res.prefix_hit)) * 100.0 / @as(f64, @floatFromInt(prompt_len)) else 0;
+            wk.logger.info("[TUI 回答] turn: {d}, gen: {d}, prompt: {d}, cache: {d}, hit: {d:.1}%, time: {d:.1}s, gen speed: {d:.1} tok/s, prefill speed: {d:.1} tok/s, hit_eos: {}, hit_context_limit: {}, spec_rounds: {d}, spec_accepted: {d}/{d}", .{
+                self.stats.turns + 1, generated, prompt_len, res.prefix_hit, hit_pct, res.decode_ms / 1000.0, dec_tps, pre_tps, res.hit_eos, res.hit_context_limit, res.spec_rounds, res.spec_accepted, res.spec_proposed,
             });
 
             var meta_alloc: std.Io.Writer.Allocating = .init(a);
@@ -1573,7 +1575,33 @@ const App = struct {
         self.dirty = true;
     }
 
+    /// 悬停时按命中表反查当前可点击项；只有悬停目标变化时才标脏重绘，
+    /// 避免移动事件洪流导致整帧反复刷新。
+    fn handleHover(self: *App, x: usize, y: usize) void {
+        var found: ?render.HoverTarget = null;
+        var i = self.hits.items.len;
+        while (i > 0) {
+            i -= 1;
+            const h = self.hits.items[i];
+            if (x >= h.x and x < h.x + h.w and y >= h.y and y < h.y + h.h) {
+                found = .{ .action = h.action, .index = h.index };
+                break;
+            }
+        }
+        if (!std.meta.eql(found, self.hover)) {
+            self.hover = found;
+            self.dirty = true;
+        }
+    }
+
     fn handleKey(self: *App, key: input.Key) !void {
+        switch (key) {
+            .hover => |c| {
+                self.handleHover(c.x, c.y);
+                return;
+            },
+            else => {},
+        }
         self.dirty = true;
         if (self.show_help) {
             // 任意键关闭帮助浮层；F1 与 Esc 行为一致。
@@ -1739,6 +1767,7 @@ const App = struct {
             .lang = self.lang,
             .hit_sink = &self.hits,
             .hit_allocator = self.allocator,
+            .hover = self.hover,
             .live_reasoning_open = self.live_reasoning_open,
             .live_tools_open = self.live_tools_open,
             .last_prompt = self.last_prompt,
