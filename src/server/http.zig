@@ -173,6 +173,9 @@ const Job = struct {
     first_token_ns: ?i96 = null,
     prefill_ms: ?f64 = null,
     prefill_hit: usize = 0,
+    /// 上次预填进度上报的新算 token 数与累计耗时，区间速度的基准。
+    last_prefill_done: usize = 0,
+    last_prefill_elapsed_ms: f64 = 0,
 
     fn init(io: Io) Job {
         return .{ .io = io, .gen_arena = .init(std.heap.page_allocator) };
@@ -196,14 +199,24 @@ const Job = struct {
     }
     /// 长预填充期间引擎每 5 秒回调一次，报告累计新算 token 与耗时，
     /// 以及本次命中缓存的 token 数：`prefill/cache` 显示的合计含缓存。
+    /// speed 取上次上报以来的区间平均速度，而非从头到尾的平均。
     fn onPrefillProgress(ctx: ?*anyopaque, done: usize, hit: usize, elapsed_ms: f64) void {
         const self: *Job = @ptrCast(@alignCast(ctx orelse return));
+        const interval_ms = elapsed_ms - self.last_prefill_elapsed_ms;
+        const speed: f64 = if (interval_ms > 0)
+            @as(f64, @floatFromInt(done - self.last_prefill_done)) / (interval_ms / 1000.0)
+        else if (elapsed_ms > 0)
+            @as(f64, @floatFromInt(done)) / (elapsed_ms / 1000.0)
+        else
+            0;
+        self.last_prefill_done = done;
+        self.last_prefill_elapsed_ms = elapsed_ms;
         wk.logger.info("[正在填充] id: {s}, prefill/cache: {d}/{d}, time: {d:.1}s, speed: {d:.1} tok/s", .{
             self.id,
             hit + done,
             hit,
             elapsed_ms / 1000.0,
-            if (elapsed_ms > 0) @as(f64, @floatFromInt(done)) / (elapsed_ms / 1000.0) else 0,
+            speed,
         });
     }
     fn deinit(self: *Job) void {
@@ -755,6 +768,7 @@ const Service = struct {
         var start_logged = false;
         var decode_start_ns: i96 = 0;
         var last_progress_ns: i96 = 0;
+        var last_progress_tok: usize = 0;
         var gen_tok: usize = 0;
         while (true) {
             job.wait(std.time.ns_per_s);
@@ -766,6 +780,7 @@ const Service = struct {
                     start_logged = true;
                     decode_start_ns = nowNs(io);
                     last_progress_ns = decode_start_ns;
+                    last_progress_tok = 0;
                 }
             }
             while (true) {
@@ -780,17 +795,22 @@ const Service = struct {
                 if (run.stopped) job.cancel.request();
                 if (run.failure != null) job.cancel.request();
             }
-            // 长解码期间每 5 秒报告累计已生成 token 与解码耗时。
+            // 长解码期间每 5 秒报告累计已生成 token 与解码耗时；
+            // speed 取上次上报以来的区间平均速度，而非从头到尾的平均。
             if (start_logged and !job.isFinished()) {
                 const now = nowNs(io);
                 if (now - last_progress_ns >= 5 * std.time.ns_per_s) {
+                    const prev_ns = last_progress_ns;
+                    const prev_tok = last_progress_tok;
                     last_progress_ns = now;
+                    last_progress_tok = gen_tok;
                     const decode_ms: f64 = @as(f64, @floatFromInt(now - decode_start_ns)) / 1e6;
+                    const interval_ms: f64 = @as(f64, @floatFromInt(now - prev_ns)) / 1e6;
                     wk.logger.info("[正在生成] id: {s}, tokens: {d}, time: {d:.1}s, speed: {d:.1} tok/s", .{
                         run.id,
                         gen_tok,
                         decode_ms / 1000.0,
-                        if (decode_ms > 0) @as(f64, @floatFromInt(gen_tok)) / (decode_ms / 1000.0) else 0,
+                        if (interval_ms > 0) @as(f64, @floatFromInt(gen_tok - prev_tok)) / (interval_ms / 1000.0) else 0,
                     });
                 }
             }
