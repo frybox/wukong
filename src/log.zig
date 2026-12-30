@@ -80,6 +80,11 @@ pub const Logger = struct {
     bytes_written: u64 = 0,
     /// 拼装记录的分配器；进程级单例生命周期与进程相同。
     arena: *std.heap.ArenaAllocator,
+    /// 旁路回调：写完文件后把消息正文转发给调用方（TUI 用它把 serve
+    /// 日志回流到监控面板的活动日志）。回调在释放锁后调用，可安全访问
+    /// 调用方状态；回调内不得再次写日志，避免死锁。
+    sink: ?*const fn (?*anyopaque, Level, []const u8) void = null,
+    sink_ctx: ?*anyopaque = null,
 
     pub fn init(io: Io, arena: *std.heap.ArenaAllocator, allocator: std.mem.Allocator) !*Logger {
         return initWith(io, arena, allocator, .{});
@@ -114,17 +119,31 @@ pub const Logger = struct {
     /// 字段为逗号分隔的 `key: value`，带单位的键写成 `queue/ms` 形式。
     /// 文件记录完整消息；控制台回显把 `id:` 后的长 id 缩短展示。
     pub fn log(self: *Logger, level: Level, comptime fmt: []const u8, args: anytype) void {
+        const message = self.formatMessage(fmt, args) catch return;
         self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        const line = self.formatLine(level, fmt, args) catch return;
-        self.writeLine(line) catch return;
+        const line = self.formatLine(level, message) catch {
+            self.mu.unlock(self.io);
+            return;
+        };
+        self.writeLine(line) catch {
+            self.mu.unlock(self.io);
+            return;
+        };
+        self.mu.unlock(self.io);
         if (!self.quiet and console_echo) {
             const display = shortenConsoleIds(self.arena.allocator(), line) catch line;
             std.debug.print("{s}\n", .{display});
         }
+        if (self.sink) |sink| sink(self.sink_ctx, level, message);
     }
 
-    fn formatLine(self: *Logger, level: Level, comptime fmt: []const u8, args: anytype) ![]const u8 {
+    fn formatMessage(self: *Logger, comptime fmt: []const u8, args: anytype) ![]const u8 {
+        var alloc_w: std.Io.Writer.Allocating = .init(self.arena.allocator());
+        try alloc_w.writer.print(fmt, args);
+        return try alloc_w.toOwnedSlice();
+    }
+
+    fn formatLine(self: *Logger, level: Level, message: []const u8) ![]const u8 {
         const now = Io.Clock.Timestamp.now(self.io, .real).raw;
         const stamp = formatStamp(now.toSeconds());
         const tag: []const u8 = switch (level) {
@@ -133,8 +152,7 @@ pub const Logger = struct {
             .err => "ERROR",
         };
         var alloc_w: std.Io.Writer.Allocating = .init(self.arena.allocator());
-        try alloc_w.writer.print("[{s}] [{s}] ", .{ &stamp, tag });
-        try alloc_w.writer.print(fmt, args);
+        try alloc_w.writer.print("[{s}] [{s}] {s}", .{ &stamp, tag, message });
         return try alloc_w.toOwnedSlice();
     }
 
@@ -485,6 +503,35 @@ test "未写日志时不创建日志文件，写后按日期建一个文件" {
     var f = try dir.openFile(io, names[0], .{});
     defer f.close(io);
     try std.testing.expect((try f.length(io)) > 0);
+}
+
+var sink_capture: std.ArrayList([]const u8) = .empty;
+
+fn testSink(ctx: ?*anyopaque, level: Level, message: []const u8) void {
+    _ = ctx;
+    _ = level;
+    // 测试的 arena 在用例结束前不释放，消息切片保持有效。
+    sink_capture.append(std.testing.allocator, message) catch {};
+}
+
+test "sink 回调收到不带时间戳的消息正文" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    sink_capture = .empty;
+    defer sink_capture.deinit(std.testing.allocator);
+    const logger = try Logger.initWith(io, &arena, arena.allocator(), .{
+        .dir_path = ".zig-cache/wukong-log-sink-test",
+        .quiet = true,
+    });
+    defer logger.deinit();
+    defer Io.Dir.cwd().deleteTree(io, ".zig-cache/wukong-log-sink-test") catch {};
+    logger.sink = testSink;
+    logger.log(.info, "服务启动 addr: {s}", .{"127.0.0.1:8080"});
+    logger.log(.warn, "accept 失败", .{});
+    try std.testing.expectEqual(@as(usize, 2), sink_capture.items.len);
+    try std.testing.expectEqualStrings("服务启动 addr: 127.0.0.1:8080", sink_capture.items[0]);
+    try std.testing.expectEqualStrings("accept 失败", sink_capture.items[1]);
 }
 
 test "日志文件按大小轮转到 -1、-2 等后缀且文件非空" {

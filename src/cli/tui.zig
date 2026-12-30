@@ -19,6 +19,8 @@ const grid_mod = tui.grid;
 const input = tui.input;
 const gpu_info = tui.gpu_info;
 const width = tui.width;
+const http = @import("../server/http.zig");
+const vision = @import("../server/vision.zig");
 
 fn nowNs(io: Io) i96 {
     return Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
@@ -604,6 +606,9 @@ fn loadModel(job: *LoadJob) !void {
         }
         if (load.draft_path) |draft| load.vram_reserve = inference.draftVramReserve(io, draft);
     }
+    if (opts.projector != null and opts.load.backend_kind == .cuda) {
+        load.vram_reserve += inference.projectorVramReserve(io, opts.projector.?);
+    }
     if (!opts.speculate and (load.draft_path != null or load.draft_max != null)) return error.UnsupportedOption;
 
     app.engine_storage = undefined;
@@ -642,6 +647,135 @@ fn loadModel(job: *LoadJob) !void {
     app.max_context = app.engine_ptr.maxContext();
     app.stats.context_max = app.max_context;
     app.loaded = true;
+}
+
+// ==== 内嵌 HTTP 服务 ====
+// 模型加载完成后，TUI 在后台线程里启动与 `wukong serve` 相同的 HTTP 服务，
+// 共用同一引擎；生成通过 `wk.engine.generation_gate` 与界面对话串行。
+// 服务日志经日志器 sink 回流到监控面板的活动日志。
+
+const EmbeddedServeJob = struct {
+    io: Io,
+    app: *App,
+    stop_requested: std.atomic.Value(bool) = .init(false),
+    started: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+};
+
+fn loggerSink(ctx: ?*anyopaque, level: wk.logger.Level, message: []const u8) void {
+    const app: *App = @ptrCast(@alignCast(ctx orelse return));
+    const kind: render.LogKind = switch (level) {
+        .info => .info,
+        .warn => .warn,
+        .err => .err,
+    };
+    app.pushLog(kind, message);
+}
+
+fn EmbeddedServeThread(comptime E: type) type {
+    return struct {
+        fn main(job: *EmbeddedServeJob, e: *E, tok: *wk.tokenizer.Tokenizer, model: []const u8, host: []const u8, port: u16, projector: ?[]const u8, threads: usize, cuda: bool) void {
+            defer job.done.store(true, .release);
+            var projector_path = projector;
+            if (projector_path == null and E == wk.engines.muse_glimmer.Engine and job.app.model_path.len > 0) {
+                const companions = inference.discoverCompanions(job.app.allocator, job.io, job.app.model_path) catch inference.Companions{};
+                projector_path = companions.projector;
+            }
+            var encoder: ?*vision.Encoder = null;
+            if (projector_path != null and (E == wk.engines.muse_glimmer.Engine or E == wk.engines.qwen35.Engine)) {
+                // 视觉编码器打开失败（如显存不足）时仍启动文本 HTTP 服务，
+                // 只影响携带图片的请求。
+                if (vision.Encoder.open(job.app.allocator, job.io, projector_path.?, threads, e.cfg.hidden, cuda)) |v| {
+                    encoder = v;
+                } else |err| {
+                    wk.logger.warn("[TUI 内嵌服务] 视觉编码器打开失败，文本服务仍启动 error: {s}", .{@errorName(err)});
+                }
+                defer if (encoder) |v| v.close();
+            }
+            if (job.stop_requested.load(.acquire)) return;
+            var server = http.Server(E).init(job.io, job.app.allocator, e, tok, model, host, port, encoder) catch |err| {
+                wk.logger.errLog("[TUI 内嵌服务启动失败] error: {s}", .{@errorName(err)});
+                return;
+            };
+            defer server.deinit();
+            server.start() catch |err| {
+                wk.logger.errLog("[TUI 内嵌服务启动失败] error: {s}", .{@errorName(err)});
+                return;
+            };
+            job.app.http_server = @ptrCast(&server);
+            job.started.store(true, .release);
+            if (job.stop_requested.load(.acquire)) server.stop();
+            server.run();
+        }
+    };
+}
+
+fn spawnEmbeddedServe(comptime E: type, app: *App, job: *EmbeddedServeJob, e: *E) bool {
+    app.http_thread = std.Thread.spawn(.{}, EmbeddedServeThread(E).main, .{
+        job,
+        e,
+        app.tok_ptr,
+        app.model_name,
+        app.opts.host,
+        app.opts.port,
+        app.opts.projector,
+        app.opts.load.threads,
+        app.opts.load.backend_kind == .cuda,
+    }) catch return false;
+    return true;
+}
+
+fn startEmbeddedServe(app: *App) void {
+    if (app.arch == .qwen3) {
+        app.pushLog(.warn, "qwen3 不提供内嵌 HTTP 服务");
+        return;
+    }
+    const job = std.heap.page_allocator.create(EmbeddedServeJob) catch return;
+    job.* = .{ .io = app.io, .app = app };
+    // 按联合体标签分派具体引擎类型；`engine_storage` 的标签与 `arch` 一致。
+    const ok = switch (app.engine_storage) {
+        .qwen35 => |*e| spawnEmbeddedServe(wk.engines.qwen35.Engine, app, job, e),
+        .qwen4exp => |*e| spawnEmbeddedServe(wk.engines.qwen4exp.Engine, app, job, e),
+        .inkling2_loop => |*e| spawnEmbeddedServe(wk.engines.inkling2_loop.Engine, app, job, e),
+        .deepseek41 => |*e| spawnEmbeddedServe(wk.engines.deepseek41.Engine, app, job, e),
+        .muse_glimmer => |*e| spawnEmbeddedServe(wk.engines.muse_glimmer.Engine, app, job, e),
+        .qwen3 => unreachable,
+    };
+    if (!ok) {
+        std.heap.page_allocator.destroy(job);
+        app.pushLog(.err, "内嵌 HTTP 服务线程启动失败");
+        return;
+    }
+    app.http_job = job;
+    app.pushLog(.info, "HTTP 服务启动中…");
+}
+
+fn stopEmbeddedServe(app: *App) void {
+    const job = app.http_job orelse return;
+    job.stop_requested.store(true, .release);
+    // 等线程进入 run() 或已结束，再关监听，避免与线程初始化竞态。
+    var waited_ms: usize = 0;
+    while (!job.started.load(.acquire) and !job.done.load(.acquire) and waited_ms < 5000) {
+        std.Thread.yield() catch {};
+        waited_ms += 1;
+    }
+    if (app.http_server) |server_ptr| {
+        switch (app.arch) {
+            .qwen35 => @as(*http.Server(wk.engines.qwen35.Engine), @ptrCast(@alignCast(server_ptr))).stop(),
+            .qwen4exp => @as(*http.Server(wk.engines.qwen4exp.Engine), @ptrCast(@alignCast(server_ptr))).stop(),
+            .inkling2_loop => @as(*http.Server(wk.engines.inkling2_loop.Engine), @ptrCast(@alignCast(server_ptr))).stop(),
+            .deepseek41 => @as(*http.Server(wk.engines.deepseek41.Engine), @ptrCast(@alignCast(server_ptr))).stop(),
+            .muse_glimmer => @as(*http.Server(wk.engines.muse_glimmer.Engine), @ptrCast(@alignCast(server_ptr))).stop(),
+            .qwen3 => {},
+        }
+    }
+    if (app.http_thread) |t| {
+        t.join();
+        app.http_thread = null;
+    }
+    app.http_server = null;
+    app.http_job = null;
+    std.heap.page_allocator.destroy(job);
 }
 
 // ==== 应用状态 ====
@@ -696,6 +830,14 @@ const App = struct {
     win_mouse_prev: u32 = 0,
 
     logs: std.ArrayList(render.LogEntry) = .empty,
+    /// 保护 `logs`：HTTP worker 线程经日志 sink 写入时与主线程绘制并发。
+    logs_mu: Io.Mutex = .init,
+    /// 被淘汰日志的文本暂存，退出时统一释放，避免绘制快照仍引用时提前free。
+    freed_texts: std.ArrayList([]const u8) = .empty,
+    /// 内嵌 HTTP 服务的后台线程与服务实例（`http.Server(E)`，由 arch 决定具体类型）。
+    http_thread: ?std.Thread = null,
+    http_job: ?*EmbeddedServeJob = null,
+    http_server: ?*anyopaque = null,
     session_origin_ns: i96 = 0,
     resources: render.Resources = .{},
     nvml: ?gpu_info.Nvml = null,
@@ -779,7 +921,9 @@ const App = struct {
         for (self.logs.items) |entry| {
             if (entry.text.len > 0) std.heap.page_allocator.free(entry.text);
         }
+        for (self.freed_texts.items) |text| std.heap.page_allocator.free(text);
         self.logs.deinit(self.allocator);
+        self.freed_texts.deinit(self.allocator);
         if (self.nvml) |*n| n.deinit();
         self.hits.deinit(self.allocator);
         if (self.last_prompt) |lp| self.allocator.free(lp);
@@ -824,12 +968,14 @@ const App = struct {
     }
 
     fn pushLog(self: *App, kind: render.LogKind, text: []const u8) void {
+        self.logs_mu.lockUncancelable(self.io);
+        defer self.logs_mu.unlock(self.io);
         const now = nowNs(self.io);
         const at_raw = @as(f64, @floatFromInt(now - self.session_origin_ns)) / 1e9;
         const copy = std.heap.page_allocator.dupe(u8, text) catch return;
         if (self.logs.items.len >= 80) {
             const old = self.logs.orderedRemove(0);
-            if (old.text.len > 0) std.heap.page_allocator.free(old.text);
+            if (old.text.len > 0) self.freed_texts.append(self.allocator, old.text) catch {};
         }
         self.logs.append(self.allocator, .{
             .text = copy,
@@ -1772,8 +1918,17 @@ const App = struct {
             .live_tools_open = self.live_tools_open,
             .last_prompt = self.last_prompt,
             .resources = self.resources,
-            .logs = self.logs.items,
+            // 快照一份：HTTP 线程可能在绘制期间追加日志，避免读到被重分配的数组。
+            .logs = self.snapshotLogs(frame),
         };
+    }
+
+    fn snapshotLogs(self: *App, frame: std.mem.Allocator) []const render.LogEntry {
+        self.logs_mu.lockUncancelable(self.io);
+        defer self.logs_mu.unlock(self.io);
+        const copy = frame.alloc(render.LogEntry, self.logs.items.len) catch return &.{};
+        @memcpy(copy, self.logs.items);
+        return copy;
     }
 };
 
@@ -2162,6 +2317,18 @@ fn printTerminalError(err_out: *Io.Writer) !void {
 }
 
 pub fn run(arena: std.mem.Allocator, io: Io, opts: inference.Options, out: *Io.Writer, err_out: *Io.Writer) !void {
+    try runInner(arena, io, opts, out, err_out);
+    // 正常退出时直接结束进程：界面与引擎已在 `runInner` 的清理里释放。
+    // 用 `_exit` 而非 `libc exit`，跳过 atexit 处理器（运行时 arena
+    // 释放等收尾）在部分环境下长时间停留的问题。
+    if (comptime builtin.os.tag == .linux) {
+        std.c._exit(0);
+    } else {
+        std.process.exit(0);
+    }
+}
+
+fn runInner(arena: std.mem.Allocator, io: Io, opts: inference.Options, out: *Io.Writer, err_out: *Io.Writer) !void {
     _ = out;
     const arch = switch (wk.engine.probeArch(arena, io, opts.path) catch |err| {
         try err_out.print("error: failed to probe '{s}': {s}\n", .{ opts.path, @errorName(err) });
@@ -2206,6 +2373,17 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: inference.Options, out: *Io.W
     defer term.leave(io);
     // 全屏 TUI 运行时只写日志文件，避免控制台回显打断界面。
     wk.logger.console_echo = false;
+    // 日志回流到监控面板的活动日志（包括内嵌 HTTP 服务的请求日志）。
+    if (wk.logger.g_logger) |logger| {
+        logger.sink = loggerSink;
+        logger.sink_ctx = @ptrCast(&app);
+    }
+    // 清理 defer 写在函数作用域：写在 `if` 块内会随块结束立即执行，
+    // 把刚设置的 sink 清掉。defer 顺序保证它先于 `defer app.deinit()` 执行。
+    defer if (wk.logger.g_logger) |logger| {
+        logger.sink = null;
+        logger.sink_ctx = null;
+    };
 
     // 加载阶段：工作线程读模型，主线程画旋转指示符并响应退出。
     app.model_path = opts.path;
@@ -2282,6 +2460,8 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: inference.Options, out: *Io.W
     app.dirty = true;
     app.logBi(.ok, "模型已加载：{s}（{s}，{s}，上下文 {d}）", "model loaded: {s} ({s}, {s}, ctx {d})", .{ app.model_name, app.arch_label, app.backend_label, app.max_context });
     app.pushLog(.info, app.tr("监控面板就绪；按 F2 或点击「对话」开始聊天", "monitor ready; press F2 or click AGENT to chat"));
+    // 模型就绪后后台启动内嵌 HTTP 服务，与 `wukong serve` 共享同一引擎。
+    startEmbeddedServe(&app);
     sampleResources(&app);
     app.next_sample_ns = nowNs(io) + 500_000_000;
 
@@ -2323,4 +2503,6 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: inference.Options, out: *Io.W
         std.heap.page_allocator.destroy(job);
         app.turn_job = null;
     }
+    // 停止内嵌 HTTP 服务并等待其线程退出，再释放引擎。
+    stopEmbeddedServe(&app);
 }

@@ -324,6 +324,10 @@ fn InferenceWorker(comptime E: type) type {
                 job.finish(null, error.Canceled);
                 return;
             }
+            // 与 TUI 的界面生成共用同一把生成锁：内嵌 serve 时两者串行，
+            // 避免同一引擎的槽位状态被并发访问。
+            wk.engine.generation_gate.lockUncancelable(self.io);
+            defer wk.engine.generation_gate.unlock(self.io);
             var gen_res: ?common.GenResult = null;
             var gen_err: ?anyerror = null;
             if (comptime (@hasDecl(E, "generateRowsSlot") and @hasDecl(E, "setSlotSampling") and @hasDecl(E, "setSlotPrefillCb"))) {
@@ -948,44 +952,103 @@ fn Connection(comptime E: type) type {
     };
 }
 
+/// HTTP 服务：监听、连接线程与推理 worker 的组合。
+/// `serve()` 是前台阻塞入口；TUI 内嵌时在后台线程里 `run()`，
+/// 退出时 `stop()` 关闭监听并等待 worker 结束。
+pub fn Server(comptime E: type) type {
+    return struct {
+        const Self = @This();
+        io: Io,
+        service: Service,
+        worker: InferenceWorker(E),
+        listener: Io.net.Server,
+        host: Bytes,
+        port: u16,
+        stopping: std.atomic.Value(bool) = .init(false),
+        stopped: std.atomic.Value(bool) = .init(false),
+
+        pub fn init(io: Io, a: Allocator, e: *E, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16, encoder: ?*vision.Encoder) !Self {
+            var diag: wk.chat_template.Diagnostic = .{};
+            const is_ds41 = E == wk.engines.deepseek41.Engine;
+            const is_muse = E == wk.engines.muse_glimmer.Engine;
+            const template_source: ?[]const u8 = if (@hasField(E, "loaded"))
+                e.loaded.chat_template
+            else
+                e.g.getString("tokenizer.chat_template");
+            const template: ?wk.chat_template.Template = if (is_ds41 or is_muse) null else try wk.chat_template.Template.compile(a, template_source orelse return error.MissingChatTemplate, &diag);
+            const muse_bos: Bytes = if (is_muse) (e.loaded.tokenizer_bos_token orelse "") else "";
+            var self: Self = .{
+                .io = io,
+                .service = .{ .encoder = encoder, .io = io, .tok = tok, .model = model, .created = Io.Timestamp.now(io, .real).toSeconds(), .template = template, .deepseek41 = is_ds41, .muse = is_muse, .muse_bos = muse_bos },
+                .worker = InferenceWorker(E).init(io, e),
+                .listener = undefined,
+                .host = host,
+                .port = port,
+            };
+            errdefer self.service.store.deinit();
+            const addr = try Io.net.IpAddress.parse(host, port);
+            self.listener = try addr.listen(io, .{ .reuse_address = true });
+            wk.logger.info("[服务启动] model: {s}, addr: {s}:{d}, context_length: {d}", .{ model, host, port, contextLimit(e) });
+            return self;
+        }
+
+        /// 启动推理 worker 线程。必须在 `Server` 的地址稳定后调用
+        /// （`init` 返回值仍可能被拷贝），worker 线程捕获 `self` 的地址。
+        pub fn start(self: *Self) !void {
+            try self.worker.start();
+        }
+
+        pub fn run(self: *Self) void {
+            const max_connections: usize = @intCast(@max(@as(u64, 1), envU64("WUKONG_MAX_CONNECTIONS", 128)));
+            while (!self.stopping.load(.acquire)) {
+                const conn = self.listener.accept(self.io) catch |err| {
+                    if (self.stopping.load(.acquire)) return;
+                    wk.logger.warn("[accept 失败] error: {s}", .{@errorName(err)});
+                    continue;
+                };
+                if (self.service.active_connections.load(.acquire) >= max_connections) {
+                    conn.close(self.io);
+                    continue;
+                }
+                _ = self.service.active_connections.fetchAdd(1, .acq_rel);
+                const thread = std.Thread.spawn(.{}, Connection(E).main, .{ &self.service, &self.worker, conn }) catch |err| {
+                    _ = self.service.active_connections.fetchSub(1, .acq_rel);
+                    conn.close(self.io);
+                    wk.logger.errLog("[启动连接线程失败] error: {s}", .{@errorName(err)});
+                    continue;
+                };
+                thread.detach();
+            }
+        }
+
+        /// 停止接受新连接；`run()` 在监听被关闭后退出。幂等。
+        pub fn stop(self: *Self) void {
+            if (self.stopped.swap(true, .acq_rel)) return;
+            self.stopping.store(true, .release);
+            // 先自连一次唤醒阻塞中的 accept()：Linux 上从另一线程关闭监听
+            // 套接字不一定能打断它。连接失败（如监听已关）时忽略。
+            if (Io.net.IpAddress.parse(self.host, self.port)) |addr| {
+                if (addr.connect(self.io, .{ .mode = .stream })) |stream| {
+                    stream.close(self.io);
+                } else |_| {}
+            } else |_| {}
+            self.listener.deinit(self.io);
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.worker.stop();
+            self.service.store.deinit();
+        }
+    };
+}
+
 pub fn serve(a: Allocator, io: Io, e: anytype, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16, encoder: ?*vision.Encoder) !void {
     const E = @TypeOf(e.*);
-    var diag: wk.chat_template.Diagnostic = .{};
-    const is_ds41 = E == wk.engines.deepseek41.Engine;
-    const is_muse = E == wk.engines.muse_glimmer.Engine;
-    const template_source: ?[]const u8 = if (@hasField(E, "loaded"))
-        e.loaded.chat_template
-    else
-        e.g.getString("tokenizer.chat_template");
-    const template: ?wk.chat_template.Template = if (is_ds41 or is_muse) null else try wk.chat_template.Template.compile(a, template_source orelse return error.MissingChatTemplate, &diag);
-    const muse_bos: Bytes = if (is_muse) (e.loaded.tokenizer_bos_token orelse "") else "";
-    var service: Service = .{ .encoder = encoder, .io = io, .tok = tok, .model = model, .created = Io.Timestamp.now(io, .real).toSeconds(), .template = template, .deepseek41 = is_ds41, .muse = is_muse, .muse_bos = muse_bos };
-    defer service.store.deinit();
-    var worker = InferenceWorker(E).init(io, e);
-    try worker.start();
-    const addr = try Io.net.IpAddress.parse(host, port);
-    var listener = try addr.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
-    wk.logger.info("[服务启动] model: {s}, addr: {s}:{d}, context_length: {d}", .{ model, host, port, contextLimit(e) });
-    const max_connections: usize = @intCast(@max(@as(u64, 1), envU64("WUKONG_MAX_CONNECTIONS", 128)));
-    while (true) {
-        const conn = listener.accept(io) catch |err| {
-            wk.logger.warn("[accept 失败] error: {s}", .{@errorName(err)});
-            continue;
-        };
-        if (service.active_connections.load(.acquire) >= max_connections) {
-            conn.close(io);
-            continue;
-        }
-        _ = service.active_connections.fetchAdd(1, .acq_rel);
-        const thread = std.Thread.spawn(.{}, Connection(E).main, .{ &service, &worker, conn }) catch |err| {
-            _ = service.active_connections.fetchSub(1, .acq_rel);
-            conn.close(io);
-            wk.logger.errLog("[启动连接线程失败] error: {s}", .{@errorName(err)});
-            continue;
-        };
-        thread.detach();
-    }
+    var server = try Server(E).init(io, a, e, tok, model, host, port, encoder);
+    const server_ptr = &server;
+    try server_ptr.start();
+    defer server_ptr.deinit();
+    server_ptr.run();
 }
 
 test "停止串跨片段时保留前缀，命中后取第一个停止位置" {

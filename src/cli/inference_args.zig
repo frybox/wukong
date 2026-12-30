@@ -150,17 +150,17 @@ pub fn run(
             opts.load.draft_path = args[i];
             continue;
         }
-        if (serving and std.mem.eql(u8, args[i], "--mmproj") and i + 1 < args.len) {
+        if ((serving or tui_cmd) and std.mem.eql(u8, args[i], "--mmproj") and i + 1 < args.len) {
             i += 1;
             opts.projector = args[i];
             continue;
         }
-        if (serving and std.mem.eql(u8, args[i], "--host") and i + 1 < args.len) {
+        if ((serving or tui_cmd) and std.mem.eql(u8, args[i], "--host") and i + 1 < args.len) {
             i += 1;
             opts.host = args[i];
             continue;
         }
-        if (serving and std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
+        if ((serving or tui_cmd) and std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
             i += 1;
             opts.port = std.fmt.parseInt(u16, args[i], 10) catch {
                 try err_out.writeAll("invalid port\n");

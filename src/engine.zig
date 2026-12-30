@@ -12,6 +12,11 @@ const common = @import("engines/common.zig");
 pub const Sampler = @import("sampler.zig").Sampler;
 pub const Architecture = enum { qwen3, qwen35, qwen4exp, inkling2_loop, deepseek41, muse_glimmer };
 
+/// 进程级生成互斥锁：TUI 内嵌 HTTP 服务时，界面对话与 HTTP 请求共用
+/// 同一引擎，槽位状态（KV、前缀缓存、采样器、预填充回调）不能并发
+/// 访问。`generateWithHalt` 与 HTTP worker 在调用引擎生成时分别加锁。
+pub var generation_gate: std.Io.Mutex = .init;
+
 pub const Probe = union(enum) { known: Architecture, unknown: []const u8 };
 
 fn architectureFromName(name: []const u8) ?Architecture {
@@ -220,7 +225,13 @@ pub const Engine = union(Architecture) {
     }
 
     /// 交互式 TUI 用：支持通过 `halt` 提前结束生成（Ctrl+C/滚动取消）。
+    /// 与 HTTP worker 共用 `generation_gate`，内嵌 serve 时两者串行生成。
     pub fn generateWithHalt(self: *Engine, a: std.mem.Allocator, prompt: []const u32, n: usize, on_token: ?*const fn (?*anyopaque, u32) void, ctx: ?*anyopaque, halt: ?*const common.Cancel) !common.GenResult {
+        const gate_io = switch (self.*) {
+            inline else => |*e| e.io,
+        };
+        generation_gate.lockUncancelable(gate_io);
+        defer generation_gate.unlock(gate_io);
         return switch (self.*) {
             .qwen3 => |*e| common.generateUntil(e.driver(), a, e.io, prompt, n, on_token, ctx, halt),
             .qwen35 => |*e| e.generateRows(a, prompt, &.{}, 0, n, on_token, ctx, halt),
