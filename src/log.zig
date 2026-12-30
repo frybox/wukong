@@ -310,10 +310,10 @@ fn closeHandle(h: LogHandle) void {
     }
 }
 
-/// 把控制台行里的 `id: <长 id>` 压成 `id: <后 6 位>`，例如
-/// `id: chatcmpl-...89d9bb` 显示为 `id: 89d9bb`；长度不超过 6 的 id
-/// 保持原样，其余字段与消息内容不变。无可缩短内容时直接返回原行。
-fn shortenConsoleIds(allocator: std.mem.Allocator, line: []const u8) ![]const u8 {
+/// 把行里的 `id: <长 id>` 压成 `id: <后 keep 位>`，例如 keep 为 4 时
+/// `id: chatcmpl-618f2a9c05fc` 显示为 `id: 05fc`；长度不超过 keep 的
+/// id 保持原样，其余字段与消息内容不变。无 `id: ` 字段时直接返回原行。
+pub fn shortenIds(allocator: std.mem.Allocator, line: []const u8, keep: usize) ![]const u8 {
     if (std.mem.indexOf(u8, line, "id: ") == null) return line;
     var alloc_w: std.Io.Writer.Allocating = .init(allocator);
     var i: usize = 0;
@@ -323,9 +323,9 @@ fn shortenConsoleIds(allocator: std.mem.Allocator, line: []const u8) ![]const u8
             var end = i + 4;
             while (end < line.len and !std.ascii.isWhitespace(line[end]) and line[end] != ',') end += 1;
             const value = line[i + 4 .. end];
-            if (value.len > 6) {
+            if (value.len > keep) {
                 try alloc_w.writer.writeAll("id: ");
-                try alloc_w.writer.writeAll(value[value.len - 6 ..]);
+                try alloc_w.writer.writeAll(value[value.len - keep ..]);
                 i = end;
                 continue;
             }
@@ -334,6 +334,11 @@ fn shortenConsoleIds(allocator: std.mem.Allocator, line: []const u8) ![]const u8
         i += 1;
     }
     return try alloc_w.toOwnedSlice();
+}
+
+/// 控制台回显用后 6 位；日志文件里仍记录完整 id。
+fn shortenConsoleIds(allocator: std.mem.Allocator, line: []const u8) ![]const u8 {
+    return shortenIds(allocator, line, 6);
 }
 
 /// `YYYY-MM-DD`（UTC；`std.time` 不提供本地时区偏移）。
@@ -451,6 +456,18 @@ test "控制台长 id 只展示后 6 位，文件行保持完整" {
     try std.testing.expectEqualStrings("id: abc123, key: 0123456789abcdef", try shortenConsoleIds(a, "id: abc123, key: 0123456789abcdef"));
     // 无 id 字段时直接返回原行。
     try std.testing.expectEqualStrings("[服务启动] model: m, addr: 127.0.0.1:8080, context_length: 163840", try shortenConsoleIds(a, "[服务启动] model: m, addr: 127.0.0.1:8080, context_length: 163840"));
+}
+
+test "活动日志用的 keep=4 只展示 id 后 4 位" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings(
+        "[生成完成] id: 05fc, gen: 12, queue: 1.0ms",
+        try shortenIds(a, "[生成完成] id: chatcmpl-618f2a9c05fc, gen: 12, queue: 1.0ms", 4),
+    );
+    // 长度不超过 4 的 id 保持原样。
+    try std.testing.expectEqualStrings("id: 05fc, gen: 12", try shortenIds(a, "id: 05fc, gen: 12", 4));
 }
 
 /// 收集目录下全部文件名（不含子目录），调用方负责释放。

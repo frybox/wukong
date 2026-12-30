@@ -669,7 +669,10 @@ fn loggerSink(ctx: ?*anyopaque, level: wk.logger.Level, message: []const u8) voi
         .warn => .warn,
         .err => .err,
     };
-    app.pushLog(kind, message);
+    // 活动日志里只展示 id 的后 4 位；日志文件仍记录完整 id。
+    const shortened = wk.logger.shortenIds(app.allocator, message, 4) catch message;
+    app.pushLog(kind, shortened);
+    if (shortened.ptr != message.ptr) app.allocator.free(shortened);
 }
 
 fn EmbeddedServeThread(comptime E: type) type {
