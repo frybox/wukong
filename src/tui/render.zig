@@ -15,6 +15,8 @@ pub const Palette = struct {
     warn: grid.Color,
     bad: grid.Color,
     sel: grid.Color,
+    /// 悬停未选中按钮的底色：比 sel 略亮，深色主题下仍保持足够对比度。
+    hover_bg: grid.Color,
     rule: grid.Color,
     violet: grid.Color,
     /// 代码块与行内代码的底色。
@@ -32,6 +34,7 @@ pub const DARK = Palette{
     .warn = .{ .r = 0xf5, .g = 0xc5, .b = 0x6b },
     .bad = .{ .r = 0xf2, .g = 0x8b, .b = 0x82 },
     .sel = .{ .r = 0x1f, .g = 0x2a, .b = 0x27 },
+    .hover_bg = .{ .r = 0x2e, .g = 0x3d, .b = 0x39 },
     .rule = .{ .r = 0x3a, .g = 0x41, .b = 0x46 },
     .violet = .{ .r = 0xa7, .g = 0x8b, .b = 0xfa },
     .code_bg = .{ .r = 0x10, .g = 0x15, .b = 0x18 },
@@ -48,6 +51,7 @@ pub const LIGHT = Palette{
     .warn = .{ .r = 0x8a, .g = 0x5a, .b = 0x00 },
     .bad = .{ .r = 0xb0, .g = 0x1a, .b = 0x2e },
     .sel = .{ .r = 0xcf, .g = 0xea, .b = 0xdf },
+    .hover_bg = .{ .r = 0xbd, .g = 0xe3, .b = 0xd2 },
     .rule = .{ .r = 0xc9, .g = 0xce, .b = 0xd3 },
     .violet = .{ .r = 0x78, .g = 0x42, .b = 0xaf },
     .code_bg = .{ .r = 0xf0, .g = 0xf3, .b = 0xf5 },
@@ -1471,10 +1475,11 @@ fn appendCollapseHeader(
     ell: []const u8,
     hover: ?HoverTarget,
 ) !void {
-    // 悬停时加粗、下划线并铺选区底色，提示该行可点击展开/收起。
+    // 悬停时加粗、下划线并把底色提亮到 hover_bg（仅略亮于 sel），
+    // 提示该行可点击展开/收起。
     var s = style;
     if (hover != null and hover.?.action == action and hover.?.index == index) {
-        s = .{ .fg = s.fg, .bg = p.sel, .bold = true, .underline = true };
+        s = .{ .fg = s.fg, .bg = p.hover_bg, .bold = true, .underline = true };
     }
     const fitted = try width.ellipsize(allocator, text, cols, ell);
     defer allocator.free(fitted);
@@ -2451,14 +2456,15 @@ pub fn render(allocator: std.mem.Allocator, g: *grid.Grid, scene: Scene) !void {
         var x = hx;
         x += g.putText(x, hy, avail, tr(scene.lang, "悟空", "WUKONG"), sBold(p, p.accent));
         // 可点击的视图标签：监控是默认面板，对话才进入 agent。
-        // 悬停时提亮前景、加下划线，未选中项改用强调色底色，与选中态区分。
+        // 悬停时前景提亮到 fg、加下划线；未选中项底色只比未悬停略亮
+        // （hover_bg），不换强调色，与选中态区分。选中项悬停沿用强调色底色。
         const active_style = grid.Style{ .fg = p.bg, .bg = p.accent, .bold = true };
         const idle_style = grid.Style{ .fg = p.mute, .bg = p.sel, .bold = true };
         const mon_hover = scene.hover != null and scene.hover.?.action == .tab_monitor;
         const agent_hover = scene.hover != null and scene.hover.?.action == .tab_agent;
         const zh_hover = scene.hover != null and scene.hover.?.action == .lang_zh;
         const en_hover = scene.hover != null and scene.hover.?.action == .lang_en;
-        const hover_unselected = grid.Style{ .fg = p.fg, .bg = p.accent, .bold = true, .underline = true };
+        const hover_unselected = grid.Style{ .fg = p.fg, .bg = p.hover_bg, .bold = true, .underline = true };
         const hover_selected = grid.Style{ .fg = p.bg, .bg = p.accent, .bold = true, .underline = true };
         const tab_monitor = tr(scene.lang, " 监控 ", " MONITOR ");
         const tab_agent = tr(scene.lang, " 对话 ", " AGENT ");
@@ -3733,8 +3739,12 @@ test "悬停未选中标签与折叠标题时高亮，离开后恢复" {
     try std.testing.expect(hover_style.underline);
     try std.testing.expect(hover_style.bold);
     try std.testing.expect(!std.meta.eql(idle_style.bg, hover_style.bg));
+    // 未选中悬停：前景提亮到全亮，底色只用略亮的 hover_bg，不换强调色。
+    try std.testing.expectEqual(DARK.fg, hover_style.fg.?);
+    try std.testing.expectEqual(DARK.hover_bg, hover_style.bg.?);
+    try std.testing.expect(!std.meta.eql(DARK.accent, hover_style.bg.?));
 
-    // 折叠标题：悬停思考标题时带下划线并铺选区底色。
+    // 折叠标题：悬停思考标题时带下划线并铺略亮的悬停底色。
     const entries = [_]Entry{
         .{ .role = .user, .content = "问题" },
         .{ .role = .assistant, .content = "答案", .reasoning = "隐藏推理" },
@@ -3763,7 +3773,7 @@ test "悬停未选中标签与折叠标题时高亮，离开后恢复" {
     const head_style = g.cells[r_hit.?.y * g.w + r_hit.?.x].style;
     try std.testing.expect(head_style.underline);
     try std.testing.expect(head_style.bold);
-    try std.testing.expect(head_style.bg != null);
+    try std.testing.expectEqual(DARK.hover_bg, head_style.bg.?);
 }
 
 test "AGENT 生成期间最近用户输入固定在大模型输出上方" {
