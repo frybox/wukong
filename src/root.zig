@@ -40,6 +40,8 @@ pub const tune_lora = @import("engines/tune/lora.zig");
 pub const tune_matmul = @import("backends/cpu/train_matmul.zig");
 pub const tune_adamw = @import("engines/tune/adamw.zig");
 pub const tune_qwen35 = @import("engines/tune/qwen35.zig");
+pub const train_ops = @import("tune/train_ops.zig");
+pub const cpu_train = @import("backends/cpu/train.zig");
 pub const cuda_train = @import("backends/cuda/train.zig");
 pub const host_ops = @import("backends/cpu/host_ops.zig");
 pub const pool = @import("backends/cpu/pool.zig");
@@ -82,6 +84,9 @@ test {
     _ = @import("backends/cpu/train_matmul.zig");
     _ = @import("engines/tune/adamw.zig");
     _ = @import("engines/tune/qwen35.zig");
+    _ = @import("tests/tune_qwen35_tests.zig");
+    _ = @import("tune/train_ops.zig");
+    _ = @import("backends/cpu/train.zig");
     _ = @import("backends/cuda/train.zig");
 }
 

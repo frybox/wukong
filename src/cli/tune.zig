@@ -10,7 +10,8 @@ const Allocator = std.mem.Allocator;
 const wk = @import("engine");
 const gguf = wk.gguf;
 const adapter_mod = wk.adapter;
-const host_ops = wk.host_ops;
+const cpu_train = wk.cpu_train;
+const train_ops = wk.train_ops;
 const tokenizer_mod = wk.tokenizer;
 const qwen35_tune = wk.tune_qwen35;
 const lora = wk.tune_lora;
@@ -96,7 +97,9 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
     }
 
     const data = try std.Io.Dir.cwd().readFileAlloc(io, model_path.?, arena, .limited(8 << 30));
-    var model = try qwen35_tune.load(arena, data, .{ .rank = rank, .alpha = alpha, .seed = seed });
+    var cpu_backend = cpu_train.Backend.init(arena);
+    const b = cpu_backend.trainBackend();
+    var model = try qwen35_tune.load(b, data, .{ .rank = rank, .alpha = alpha, .seed = seed });
     var gfile = try gguf.parse(arena, data);
     defer gfile.deinit();
     var tok = try tokenizer_mod.Tokenizer.initFromGguf(arena, &gfile);
@@ -114,22 +117,24 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
     }
 
     var states: std.AutoHashMap(usize, AdamState) = .init(arena);
-    var step: c_int = 0;
+    var step: i32 = 0;
+    // 工作区按最大窗口一次性分配，跨步复用（避免每步分配泄漏）。
+    const max_tokens = chunks.items[0].len;
+    var cache = try qwen35_tune.Cache.init(b, max_tokens, &model);
+    var grads = try qwen35_tune.buildGrads(b, max_tokens, &model);
+    const ids_usize = try arena.alloc(usize, max_tokens);
     for (0..steps) |s| {
         const chunk = chunks.items[s % chunks.items.len];
-        const ids_usize = try arena.alloc(usize, chunk.len);
         for (chunk, 0..) |id, j| ids_usize[j] = @intCast(id);
-        var cache = try qwen35_tune.Cache.init(arena, chunk.len, &model);
-        const loss = try qwen35_tune.forward(&model, arena, ids_usize, &cache, chunk.len);
-        var grads = try qwen35_tune.buildGrads(arena, chunk.len, &model);
-        try qwen35_tune.backward(&model, arena, ids_usize, &cache, &grads, chunk.len);
+        const loss = qwen35_tune.forward(b, &model, ids_usize[0..chunk.len], &cache, chunk.len);
+        qwen35_tune.backward(b, &model, ids_usize[0..chunk.len], &cache, &grads, chunk.len);
         step += 1;
-        try applyAdam(arena, &model, &grads, &states, lr, step);
+        try applyAdam(b, arena, &model, &grads, &states, lr, step);
         try out.print("step {d} loss {d:.4}\n", .{ s, loss });
         try out.flush();
     }
 
-    const layers = try exportLayers(arena, &model, alpha);
+    const layers = try exportLayers(b, arena, &model, alpha);
     const quant = if (gfile.getUint("general.file_type")) |ft| adapter_mod.fileTypeQuantName(ft) orelse "F32" else "F32";
     try adapter_mod.writeFile(arena, io, out_path, "qwen35", quant, null, alpha, .f32, layers.items);
     try out.print("adapter written: {s} ({d} layers, rank {d})\n", .{ out_path, layers.items.len, rank });
@@ -141,52 +146,56 @@ const AdamState = struct {
     v: []f32,
 };
 
-fn stepOne(arena: Allocator, states: *std.AutoHashMap(usize, AdamState), p: []f32, g: []f32, lr: f32, step: c_int) !void {
+fn stepOne(b: train_ops.TrainBackend, states: *std.AutoHashMap(usize, AdamState), p: []f32, g: []f32, lr: f32, step: i32) !void {
     const key = @intFromPtr(p.ptr);
     const st = try states.getOrPut(key);
     if (!st.found_existing) {
         st.value_ptr.* = .{
-            .m = try arena.alloc(f32, p.len),
-            .v = try arena.alloc(f32, p.len),
+            .m = try b.allocZeroF32(p.len),
+            .v = try b.allocZeroF32(p.len),
         };
-        @memset(st.value_ptr.m, 0);
-        @memset(st.value_ptr.v, 0);
     }
-    host_ops.wk_host_adamw_f32(p.ptr, g.ptr, st.value_ptr.m.ptr, st.value_ptr.v.ptr, @intCast(p.len), lr, 0.9, 0.999, 1e-8, 0.0, step);
+    b.adamw(p, g, st.value_ptr.m, st.value_ptr.v, lr, 0.9, 0.999, 1e-8, 0.0, step);
 }
 
-fn stepLora(arena: Allocator, states: *std.AutoHashMap(usize, AdamState), layer: *const lora.Layer, dA: []f32, dB: []f32, lr: f32, step: c_int) !void {
-    try stepOne(arena, states, layer.a, dA, lr, step);
-    try stepOne(arena, states, layer.b, dB, lr, step);
+fn stepLora(b: train_ops.TrainBackend, states: *std.AutoHashMap(usize, AdamState), layer: *const lora.Layer, dA: []f32, dB: []f32, lr: f32, step: i32) !void {
+    try stepOne(b, states, layer.a, dA, lr, step);
+    try stepOne(b, states, layer.b, dB, lr, step);
 }
 
 /// 与 `qwen35_tune.buildGrads` 相同的层序遍历，逐 LoRA 更新 A/B。
-fn applyAdam(arena: Allocator, model: *const qwen35_tune.Model, grads: *const qwen35_tune.Grads, states: *std.AutoHashMap(usize, AdamState), lr: f32, step: c_int) !void {
+fn applyAdam(bk: train_ops.TrainBackend, arena: Allocator, model: *const qwen35_tune.Model, grads: *const qwen35_tune.Grads, states: *std.AutoHashMap(usize, AdamState), lr: f32, step: i32) !void {
+    _ = arena;
     for (model.layers, grads.layers) |layer, *lg| {
         switch (layer.block) {
-            .gdn => |b| {
+            .gdn => |blk| {
                 const g = &lg.block.gdn;
-                try stepLora(arena, states, b.lora_qkv, g.dA_qkv, g.dB_qkv, lr, step);
-                try stepLora(arena, states, b.lora_gate, g.dA_gate, g.dB_gate, lr, step);
-                try stepLora(arena, states, b.lora_alpha, g.dA_alpha, g.dB_alpha, lr, step);
-                try stepLora(arena, states, b.lora_beta, g.dA_beta, g.dB_beta, lr, step);
-                try stepLora(arena, states, b.lora_out, g.dA_out, g.dB_out, lr, step);
+                try stepLora(bk, states, blk.lora_qkv, g.dA_qkv, g.dB_qkv, lr, step);
+                try stepLora(bk, states, blk.lora_gate, g.dA_gate, g.dB_gate, lr, step);
+                try stepLora(bk, states, blk.lora_alpha, g.dA_alpha, g.dB_alpha, lr, step);
+                try stepLora(bk, states, blk.lora_beta, g.dA_beta, g.dB_beta, lr, step);
+                try stepLora(bk, states, blk.lora_out, g.dA_out, g.dB_out, lr, step);
             },
-            .attn => |b| {
+            .attn => |blk| {
                 const g = &lg.block.attn;
-                try stepLora(arena, states, b.lora_q, g.dA_q, g.dB_q, lr, step);
-                try stepLora(arena, states, b.lora_k, g.dA_k, g.dB_k, lr, step);
-                try stepLora(arena, states, b.lora_v, g.dA_v, g.dB_v, lr, step);
-                try stepLora(arena, states, b.lora_out, g.dA_out, g.dB_out, lr, step);
+                try stepLora(bk, states, blk.lora_q, g.dA_q, g.dB_q, lr, step);
+                try stepLora(bk, states, blk.lora_k, g.dA_k, g.dB_k, lr, step);
+                try stepLora(bk, states, blk.lora_v, g.dA_v, g.dB_v, lr, step);
+                try stepLora(bk, states, blk.lora_out, g.dA_out, g.dB_out, lr, step);
             },
         }
-        try stepLora(arena, states, layer.mlp.lora_gate, lg.mlp.dA_gate, lg.mlp.dB_gate, lr, step);
-        try stepLora(arena, states, layer.mlp.lora_up, lg.mlp.dA_up, lg.mlp.dB_up, lr, step);
-        try stepLora(arena, states, layer.mlp.lora_down, lg.mlp.dA_down, lg.mlp.dB_down, lr, step);
+        try stepLora(bk, states, layer.mlp.lora_gate, lg.mlp.dA_gate, lg.mlp.dB_gate, lr, step);
+        try stepLora(bk, states, layer.mlp.lora_up, lg.mlp.dA_up, lg.mlp.dB_up, lr, step);
+        try stepLora(bk, states, layer.mlp.lora_down, lg.mlp.dA_down, lg.mlp.dB_down, lr, step);
     }
 }
 
-fn pushLayer(list: *std.ArrayList(adapter_mod.Layer), arena: Allocator, target: []const u8, layer: *const lora.Layer, alpha: f32) !void {
+fn pushLayer(bk: train_ops.TrainBackend, list: *std.ArrayList(adapter_mod.Layer), arena: Allocator, target: []const u8, layer: *const lora.Layer, alpha: f32) !void {
+    // 从后端缓冲下载到主机内存（CPU 后端即拷贝，CUDA 后端为设备→主机）。
+    const a_host = try arena.alloc(f32, layer.a.len);
+    const b_host = try arena.alloc(f32, layer.b.len);
+    bk.download(a_host, layer.a);
+    bk.download(b_host, layer.b);
     try list.append(arena, .{
         .target = try arena.dupe(u8, target),
         .rank = layer.rank,
@@ -194,33 +203,33 @@ fn pushLayer(list: *std.ArrayList(adapter_mod.Layer), arena: Allocator, target: 
         .scale = layer.scale,
         .in_dim = layer.in_dim,
         .out_dim = layer.out_dim,
-        .a = layer.a,
-        .b = layer.b,
+        .a = a_host,
+        .b = b_host,
     });
 }
 
 /// 按基座张量名导出全部 LoRA（层序与 `applyAdam` 一致）。
-fn exportLayers(arena: Allocator, model: *const qwen35_tune.Model, alpha: f32) !std.ArrayList(adapter_mod.Layer) {
+fn exportLayers(bk: train_ops.TrainBackend, arena: Allocator, model: *const qwen35_tune.Model, alpha: f32) !std.ArrayList(adapter_mod.Layer) {
     var list: std.ArrayList(adapter_mod.Layer) = .empty;
     for (model.layers, 0..) |layer, li| {
         switch (layer.block) {
-            .gdn => |b| {
-                try pushLayer(&list, arena, try std.fmt.allocPrint(arena, "blk.{d}.attn_qkv.weight", .{li}), b.lora_qkv, alpha);
-                try pushLayer(&list, arena, try std.fmt.allocPrint(arena, "blk.{d}.attn_gate.weight", .{li}), b.lora_gate, alpha);
-                try pushLayer(&list, arena, try std.fmt.allocPrint(arena, "blk.{d}.ssm_alpha.weight", .{li}), b.lora_alpha, alpha);
-                try pushLayer(&list, arena, try std.fmt.allocPrint(arena, "blk.{d}.ssm_beta.weight", .{li}), b.lora_beta, alpha);
-                try pushLayer(&list, arena, try std.fmt.allocPrint(arena, "blk.{d}.ssm_out.weight", .{li}), b.lora_out, alpha);
+            .gdn => |blk| {
+                try pushLayer(bk, &list, arena, try std.fmt.allocPrint(arena, "blk.{d}.attn_qkv.weight", .{li}), blk.lora_qkv, alpha);
+                try pushLayer(bk, &list, arena, try std.fmt.allocPrint(arena, "blk.{d}.attn_gate.weight", .{li}), blk.lora_gate, alpha);
+                try pushLayer(bk, &list, arena, try std.fmt.allocPrint(arena, "blk.{d}.ssm_alpha.weight", .{li}), blk.lora_alpha, alpha);
+                try pushLayer(bk, &list, arena, try std.fmt.allocPrint(arena, "blk.{d}.ssm_beta.weight", .{li}), blk.lora_beta, alpha);
+                try pushLayer(bk, &list, arena, try std.fmt.allocPrint(arena, "blk.{d}.ssm_out.weight", .{li}), blk.lora_out, alpha);
             },
-            .attn => |b| {
-                try pushLayer(&list, arena, try std.fmt.allocPrint(arena, "blk.{d}.attn_q.weight", .{li}), b.lora_q, alpha);
-                try pushLayer(&list, arena, try std.fmt.allocPrint(arena, "blk.{d}.attn_k.weight", .{li}), b.lora_k, alpha);
-                try pushLayer(&list, arena, try std.fmt.allocPrint(arena, "blk.{d}.attn_v.weight", .{li}), b.lora_v, alpha);
-                try pushLayer(&list, arena, try std.fmt.allocPrint(arena, "blk.{d}.attn_output.weight", .{li}), b.lora_out, alpha);
+            .attn => |blk| {
+                try pushLayer(bk, &list, arena, try std.fmt.allocPrint(arena, "blk.{d}.attn_q.weight", .{li}), blk.lora_q, alpha);
+                try pushLayer(bk, &list, arena, try std.fmt.allocPrint(arena, "blk.{d}.attn_k.weight", .{li}), blk.lora_k, alpha);
+                try pushLayer(bk, &list, arena, try std.fmt.allocPrint(arena, "blk.{d}.attn_v.weight", .{li}), blk.lora_v, alpha);
+                try pushLayer(bk, &list, arena, try std.fmt.allocPrint(arena, "blk.{d}.attn_output.weight", .{li}), blk.lora_out, alpha);
             },
         }
-        try pushLayer(&list, arena, try std.fmt.allocPrint(arena, "blk.{d}.ffn_gate.weight", .{li}), layer.mlp.lora_gate, alpha);
-        try pushLayer(&list, arena, try std.fmt.allocPrint(arena, "blk.{d}.ffn_up.weight", .{li}), layer.mlp.lora_up, alpha);
-        try pushLayer(&list, arena, try std.fmt.allocPrint(arena, "blk.{d}.ffn_down.weight", .{li}), layer.mlp.lora_down, alpha);
+        try pushLayer(bk, &list, arena, try std.fmt.allocPrint(arena, "blk.{d}.ffn_gate.weight", .{li}), layer.mlp.lora_gate, alpha);
+        try pushLayer(bk, &list, arena, try std.fmt.allocPrint(arena, "blk.{d}.ffn_up.weight", .{li}), layer.mlp.lora_up, alpha);
+        try pushLayer(bk, &list, arena, try std.fmt.allocPrint(arena, "blk.{d}.ffn_down.weight", .{li}), layer.mlp.lora_down, alpha);
     }
     return list;
 }
