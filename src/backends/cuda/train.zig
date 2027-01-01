@@ -33,6 +33,8 @@ const C = if (cuda_linked) struct {
     pub extern fn wk_train_rope_neox_bwd_f32(grad: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, rotary_dim: c_int, pos0: c_int, base: f32, stream: ?*anyopaque) callconv(.c) c_int;
     pub extern fn wk_train_embed_gather_f32(out: ?[*]f32, emb: ?[*]const f32, ids: ?[*]const c_int, tokens: c_int, hidden: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     pub extern fn wk_train_embed_scatter_add_f32(d_emb: ?[*]f32, dx: ?[*]const f32, ids: ?[*]const c_int, tokens: c_int, hidden: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_attn_fwd_f32(gout: ?[*]f32, q: ?[*]const f32, gate: ?[*]const f32, k: ?[*]const f32, v: ?[*]const f32, rows: c_int, pos0: c_int, total_keys: c_int, heads: c_int, kv_heads: c_int, hd: c_int, scale: f32, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_attn_bwd_f32(dq: ?[*]f32, dk: ?[*]f32, dv: ?[*]f32, dgate: ?[*]f32, q: ?[*]const f32, gate: ?[*]const f32, k: ?[*]const f32, v: ?[*]const f32, dy: ?[*]const f32, rows: c_int, pos0: c_int, total_keys: c_int, heads: c_int, kv_heads: c_int, hd: c_int, scale: f32, stream: ?*anyopaque) callconv(.c) c_int;
 } else struct {
     pub fn cudaMalloc(_: *?*anyopaque, _: usize) c_int {
         return 1;
@@ -81,6 +83,12 @@ const C = if (cuda_linked) struct {
         return 1;
     }
     pub fn wk_train_embed_scatter_add_f32(_: ?[*]f32, _: ?[*]const f32, _: ?[*]const c_int, _: c_int, _: c_int, _: ?*anyopaque) c_int {
+        return 1;
+    }
+    pub fn wk_train_attn_fwd_f32(_: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: c_int, _: c_int, _: c_int, _: c_int, _: f32, _: ?*anyopaque) c_int {
+        return 1;
+    }
+    pub fn wk_train_attn_bwd_f32(_: ?[*]f32, _: ?[*]f32, _: ?[*]f32, _: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: c_int, _: c_int, _: c_int, _: c_int, _: f32, _: ?*anyopaque) c_int {
         return 1;
     }
 };
@@ -278,11 +286,25 @@ pub fn embedScatterAdd(d_emb: DevBuf, dx: DevBuf, ids: DevBuf, tokens: usize, hi
     try check(C.wk_train_embed_scatter_add_f32(d_emb.f32Ptr(), dx.f32Ptr(), ids.i32Ptr(), @intCast(tokens), @intCast(hidden), null));
 }
 
+/// 因果 GQA 注意力（含输出 sigmoid 门控）前向：
+/// `gout[r,h,j] = sigmoid(gate[r,h,j]) · Σ_{t<=pos0+r} softmax(q[r,h]·k[t,kvh]·scale) v[t,kvh,j]`。
+pub fn attnForward(gout: DevBuf, q: DevBuf, gate: DevBuf, k: DevBuf, v: DevBuf, rows: usize, pos0: usize, total_keys: usize, heads: usize, kv_heads: usize, hd: usize, scale: f32) CudaError!void {
+    if (!cuda_linked) return error.CudaNotAvailable;
+    try check(C.wk_train_attn_fwd_f32(gout.f32Ptr(), q.f32Ptr(), gate.f32Ptr(), k.f32Ptr(), v.f32Ptr(), @intCast(rows), @intCast(pos0), @intCast(total_keys), @intCast(heads), @intCast(kv_heads), @intCast(hd), scale, null));
+}
+
+/// 注意力反向：`dq`/`dk`/`dv` 累加（调用方清零），`dgate` 覆写；
+/// 语义同 `wk_host_attn_backward_f32`。
+pub fn attnBackward(dq: DevBuf, dk: DevBuf, dv: DevBuf, dgate: DevBuf, q: DevBuf, gate: DevBuf, k: DevBuf, v: DevBuf, dy: DevBuf, rows: usize, pos0: usize, total_keys: usize, heads: usize, kv_heads: usize, hd: usize, scale: f32) CudaError!void {
+    if (!cuda_linked) return error.CudaNotAvailable;
+    try check(C.wk_train_attn_bwd_f32(dq.f32Ptr(), dk.f32Ptr(), dv.f32Ptr(), dgate.f32Ptr(), q.f32Ptr(), gate.f32Ptr(), k.f32Ptr(), v.f32Ptr(), dy.f32Ptr(), @intCast(rows), @intCast(pos0), @intCast(total_keys), @intCast(heads), @intCast(kv_heads), @intCast(hd), scale, null));
+}
+
 // ---------------------------------------------------------------------------
 // GPU 对拍测试：全部在 -Dcuda=true 且存在设备时运行，其余构建里跳过。
 // ---------------------------------------------------------------------------
 
-const host_ops = @import("../backends/cpu/host_ops.zig");
+const host_ops = @import("../cpu/host_ops.zig");
 
 fn closeTo(got: []const f32, want: []const f32, tol: f32) !void {
     for (got, want) |g, w| try std.testing.expectApproxEqAbs(w, g, tol * @max(1.0, @abs(w)));
@@ -692,4 +714,136 @@ test "CUDA 训练 embedding 查表与梯度散射" {
         for (0..hidden) |j| demb_ref[@as(usize, @intCast(id)) * hidden + j] += dx[t * hidden + j];
     }
     try closeTo(demb_got, demb_ref, 1e-6);
+}
+
+test "CUDA 训练因果门控注意力：前向与反向和 CPU 参考对拍" {
+    if (!cuda_linked or !deviceAvailable()) return;
+    const a = std.testing.allocator;
+    const rows = 4;
+    const heads = 4;
+    const kv_heads = 2;
+    const hd = 8;
+    const pos0 = 1;
+    const total_keys = pos0 + rows + 1; // 末尾多一个不该被任何 query 访问的 key
+    const qd = heads * hd;
+    const kvd = kv_heads * hd;
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const gqa = heads / kv_heads;
+
+    const q = try a.alloc(f32, rows * qd);
+    defer a.free(q);
+    const gate = try a.alloc(f32, rows * qd);
+    defer a.free(gate);
+    const k = try a.alloc(f32, total_keys * kvd);
+    defer a.free(k);
+    const v = try a.alloc(f32, total_keys * kvd);
+    defer a.free(v);
+    const dy = try a.alloc(f32, rows * qd);
+    defer a.free(dy);
+    fillPattern(q, 0.11);
+    fillPattern(gate, 0.23);
+    fillPattern(k, 0.37);
+    fillPattern(v, 0.41);
+    fillPattern(dy, 0.53);
+
+    // 前向标量参考（与 attn_train.forward 的注意力段同式）。
+    const gout_ref = try a.alloc(f32, rows * qd);
+    defer a.free(gout_ref);
+    const scratch_row = try a.alloc(f32, total_keys);
+    defer a.free(scratch_row);
+    for (0..rows) |r| {
+        const limit = @min(pos0 + r + 1, total_keys);
+        for (0..heads) |h| {
+            const kvh = h / gqa;
+            var mx: f32 = -std.math.inf(f32);
+            for (0..limit) |t| {
+                var acc: f32 = 0;
+                for (0..hd) |i| acc += q[r * qd + h * hd + i] * k[t * kvd + kvh * hd + i];
+                scratch_row[t] = acc * scale;
+                if (scratch_row[t] > mx) mx = scratch_row[t];
+            }
+            var sum: f32 = 0;
+            for (0..limit) |t| {
+                scratch_row[t] = @exp(scratch_row[t] - mx);
+                sum += scratch_row[t];
+            }
+            for (0..hd) |j| {
+                var pv: f32 = 0;
+                for (0..limit) |t| pv += (scratch_row[t] / sum) * v[t * kvd + kvh * hd + j];
+                const s = 1.0 / (1.0 + @exp(-gate[r * qd + h * hd + j]));
+                gout_ref[r * qd + h * hd + j] = pv * s;
+            }
+        }
+    }
+
+    // 反向参考：wk_host_attn_backward_f32（累加 dq/dk/dv，覆写 dgate）。
+    const dq_ref = try a.alloc(f32, rows * qd);
+    defer a.free(dq_ref);
+    const dk_ref = try a.alloc(f32, total_keys * kvd);
+    defer a.free(dk_ref);
+    const dv_ref = try a.alloc(f32, total_keys * kvd);
+    defer a.free(dv_ref);
+    const dgate_ref = try a.alloc(f32, rows * qd);
+    defer a.free(dgate_ref);
+    @memset(dq_ref, 0);
+    @memset(dk_ref, 0);
+    @memset(dv_ref, 0);
+    const scratch_bwd = try a.alloc(f32, 2 * total_keys + hd);
+    defer a.free(scratch_bwd);
+    host_ops.wk_host_attn_backward_f32(dq_ref.ptr, dk_ref.ptr, dv_ref.ptr, dgate_ref.ptr, q.ptr, gate.ptr, k.ptr, v.ptr, dy.ptr, rows, pos0, total_keys, heads, kv_heads, hd, scale, scratch_bwd.ptr);
+
+    const q_dev = try DevBuf.allocF32(rows * qd);
+    defer q_dev.free();
+    const gate_dev = try DevBuf.allocF32(rows * qd);
+    defer gate_dev.free();
+    const k_dev = try DevBuf.allocF32(total_keys * kvd);
+    defer k_dev.free();
+    const v_dev = try DevBuf.allocF32(total_keys * kvd);
+    defer v_dev.free();
+    const dy_dev = try DevBuf.allocF32(rows * qd);
+    defer dy_dev.free();
+    const gout_dev = try DevBuf.allocF32(rows * qd);
+    defer gout_dev.free();
+    const dq_dev = try DevBuf.allocF32(rows * qd);
+    defer dq_dev.free();
+    const dk_dev = try DevBuf.allocF32(total_keys * kvd);
+    defer dk_dev.free();
+    const dv_dev = try DevBuf.allocF32(total_keys * kvd);
+    defer dv_dev.free();
+    const dgate_dev = try DevBuf.allocF32(rows * qd);
+    defer dgate_dev.free();
+    try q_dev.uploadF32(q);
+    try gate_dev.uploadF32(gate);
+    try k_dev.uploadF32(k);
+    try v_dev.uploadF32(v);
+    try dy_dev.uploadF32(dy);
+    try dq_dev.zero();
+    try dk_dev.zero();
+    try dv_dev.zero();
+
+    try attnForward(gout_dev, q_dev, gate_dev, k_dev, v_dev, rows, pos0, total_keys, heads, kv_heads, hd, scale);
+    const gout_got = try a.alloc(f32, rows * qd);
+    defer a.free(gout_got);
+    try gout_dev.downloadF32(gout_got);
+    try closeTo(gout_got, gout_ref, 1e-4);
+
+    try attnBackward(dq_dev, dk_dev, dv_dev, dgate_dev, q_dev, gate_dev, k_dev, v_dev, dy_dev, rows, pos0, total_keys, heads, kv_heads, hd, scale);
+    const dq_got = try a.alloc(f32, rows * qd);
+    defer a.free(dq_got);
+    const dk_got = try a.alloc(f32, total_keys * kvd);
+    defer a.free(dk_got);
+    const dv_got = try a.alloc(f32, total_keys * kvd);
+    defer a.free(dv_got);
+    const dgate_got = try a.alloc(f32, rows * qd);
+    defer a.free(dgate_got);
+    try dq_dev.downloadF32(dq_got);
+    try dk_dev.downloadF32(dk_got);
+    try dv_dev.downloadF32(dv_got);
+    try dgate_dev.downloadF32(dgate_got);
+    try closeTo(dq_got, dq_ref, 1e-4);
+    try closeTo(dk_got, dk_ref, 1e-4);
+    try closeTo(dv_got, dv_ref, 1e-4);
+    try closeTo(dgate_got, dgate_ref, 1e-4);
+    // 未被任何 query 访问的末尾 key 梯度应为 0。
+    for (0..kvd) |j| try std.testing.expectEqual(@as(f32, 0), dk_ref[(total_keys - 1) * kvd + j]);
 }

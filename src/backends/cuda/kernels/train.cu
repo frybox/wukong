@@ -361,3 +361,196 @@ extern "C" int wk_train_embed_scatter_add_f32(float *d_emb, const float *dx, con
                                                                                  tokens, hidden);
     return (int)cudaGetLastError();
 }
+
+// ---------------------------------------------------------------------------
+// 因果 GQA 注意力（含输出 sigmoid 门控）前向/反向
+//
+// 语义与 `wk_host_attn_backward_f32` 及 `tune/attn_train.zig` 的注意力段一致：
+//   gout[r,h,j] = sigmoid(gate[r,h,j]) * Σ_{t<=pos0+r} softmax(q[r,h]·k[t,kvh]*scale) v[t,kvh,j]
+// q/gate/gout/dq/dgate 布局 [rows][heads*hd]；k/v 布局 [total_keys][kv_heads*hd]；
+// kvh = h / (heads / kv_heads)。反向：dq/dk/dv 累加（调用方清零），dgate 覆写。
+// 每个 (row, head) 一个 block；动态共享内存放 probs[limit]（反向另加 dpv[hd]），
+// 因此对单 block 动态共享内存上限（48 KiB）内的序列长度有效（seq <= 约 1 万）。
+// ---------------------------------------------------------------------------
+
+static __global__ void k_train_attn_fwd(float *__restrict__ gout, const float *__restrict__ q,
+                                        const float *__restrict__ gate, const float *__restrict__ k,
+                                        const float *__restrict__ v, int pos0, int total_keys,
+                                        int heads, int kv_heads, int hd, float scale) {
+    extern __shared__ float smem[];
+    __shared__ float red[32];
+    const int bh = blockIdx.x;
+    const int r = bh / heads;
+    const int h = bh % heads;
+    int limit = pos0 + r + 1;
+    if (limit > total_keys) limit = total_keys;
+    if (limit <= 0) return;
+    const int gqa = heads / kv_heads;
+    const int kvh = h / gqa;
+    const int kvd = kv_heads * hd;
+    const float *qh = q + (size_t)bh * hd;
+    const float *gh = gate + (size_t)bh * hd;
+    float *oh = gout + (size_t)bh * hd;
+
+    for (int t = threadIdx.x; t < limit; t += blockDim.x) {
+        const float *kt = k + (size_t)t * kvd + kvh * hd;
+        float acc = 0.0f;
+        for (int i = 0; i < hd; ++i) acc += qh[i] * kt[i];
+        smem[t] = acc * scale;
+    }
+    __syncthreads();
+    float mx = -3.4e38f;
+    for (int t = threadIdx.x; t < limit; t += blockDim.x) mx = fmaxf(mx, smem[t]);
+    mx = train_block_reduce_max(mx, red);
+    float sum = 0.0f;
+    for (int t = threadIdx.x; t < limit; t += blockDim.x) {
+        const float e = expf(smem[t] - mx);
+        smem[t] = e;
+        sum += e;
+    }
+    sum = train_block_reduce_sum(sum, red);
+    const float inv = 1.0f / sum;
+    for (int t = threadIdx.x; t < limit; t += blockDim.x) smem[t] *= inv;
+    __syncthreads();
+    for (int j = threadIdx.x; j < hd; j += blockDim.x) {
+        float pv = 0.0f;
+        for (int t = 0; t < limit; ++t) pv += smem[t] * v[(size_t)t * kvd + kvh * hd + j];
+        const float s = 1.0f / (1.0f + expf(-gh[j]));
+        oh[j] = pv * s;
+    }
+}
+
+static __global__ void k_train_attn_bwd(float *__restrict__ dq, float *__restrict__ dk,
+                                        float *__restrict__ dv, float *__restrict__ dgate,
+                                        const float *__restrict__ q, const float *__restrict__ gate,
+                                        const float *__restrict__ k, const float *__restrict__ v,
+                                        const float *__restrict__ dy, int pos0, int total_keys,
+                                        int heads, int kv_heads, int hd, float scale) {
+    extern __shared__ float smem[];
+    __shared__ float red[32];
+    const int bh = blockIdx.x;
+    const int r = bh / heads;
+    const int h = bh % heads;
+    int limit = pos0 + r + 1;
+    if (limit > total_keys) limit = total_keys;
+    if (limit <= 0) return;
+    const int gqa = heads / kv_heads;
+    const int kvh = h / gqa;
+    const int kvd = kv_heads * hd;
+    float *probs = smem;
+    const int dpv_off = (limit + 3) & ~3;
+    float *dpv = smem + dpv_off;
+
+    const float *qh = q + (size_t)bh * hd;
+    const float *gh = gate + (size_t)bh * hd;
+    const float *dyh = dy + (size_t)bh * hd;
+    float *dqh = dq + (size_t)bh * hd;
+    float *dgh = dgate + (size_t)bh * hd;
+
+    for (int t = threadIdx.x; t < limit; t += blockDim.x) {
+        const float *kt = k + (size_t)t * kvd + kvh * hd;
+        float acc = 0.0f;
+        for (int i = 0; i < hd; ++i) acc += qh[i] * kt[i];
+        probs[t] = acc * scale;
+    }
+    __syncthreads();
+    float mx = -3.4e38f;
+    for (int t = threadIdx.x; t < limit; t += blockDim.x) mx = fmaxf(mx, probs[t]);
+    mx = train_block_reduce_max(mx, red);
+    float sum = 0.0f;
+    for (int t = threadIdx.x; t < limit; t += blockDim.x) {
+        const float e = expf(probs[t] - mx);
+        probs[t] = e;
+        sum += e;
+    }
+    sum = train_block_reduce_sum(sum, red);
+    const float inv = 1.0f / sum;
+    for (int t = threadIdx.x; t < limit; t += blockDim.x) probs[t] *= inv;
+    __syncthreads();
+
+    // pv 与门控：dgate = dy·pv·s(1-s)，dpv = dy·s。
+    for (int j = threadIdx.x; j < hd; j += blockDim.x) {
+        float pv = 0.0f;
+        for (int t = 0; t < limit; ++t) pv += probs[t] * v[(size_t)t * kvd + kvh * hd + j];
+        const float s = 1.0f / (1.0f + expf(-gh[j]));
+        const float d = dyh[j];
+        dgh[j] = d * pv * s * (1.0f - s);
+        dpv[j] = d * s;
+    }
+    __syncthreads();
+
+    // dot = Σ_t probs[t] * dprobs[t]，dprobs[t] = dpv · v_t。
+    float part = 0.0f;
+    for (int t = threadIdx.x; t < limit; t += blockDim.x) {
+        const float *vt = v + (size_t)t * kvd + kvh * hd;
+        float acc = 0.0f;
+        for (int j = 0; j < hd; ++j) acc += dpv[j] * vt[j];
+        part += probs[t] * acc;
+    }
+    const float dot = train_block_reduce_sum(part, red);
+
+    // ds_t 覆写 probs[t]；dk/dv 跨 block 原子累加（dq 切片块独占，无需原子）。
+    for (int t = threadIdx.x; t < limit; t += blockDim.x) {
+        const float *vt = v + (size_t)t * kvd + kvh * hd;
+        float *dkt = dk + (size_t)t * kvd + kvh * hd;
+        float *dvt = dv + (size_t)t * kvd + kvh * hd;
+        float acc = 0.0f;
+        for (int j = 0; j < hd; ++j) acc += dpv[j] * vt[j];
+        const float pt = probs[t];
+        const float ds = pt * (acc - dot) * scale;
+        probs[t] = ds;
+        for (int i = 0; i < hd; ++i) {
+            atomicAdd(&dkt[i], ds * qh[i]);
+            atomicAdd(&dvt[i], pt * dpv[i]);
+        }
+    }
+    __syncthreads();
+    for (int j = threadIdx.x; j < hd; j += blockDim.x) {
+        float acc = 0.0f;
+        for (int t = 0; t < limit; ++t) acc += probs[t] * k[(size_t)t * kvd + kvh * hd + j];
+        dqh[j] += acc;
+    }
+}
+
+static int train_attn_shared_bytes(int rows, int pos0, int total_keys, int hd) {
+    int max_limit = pos0 + rows;
+    if (max_limit > total_keys) max_limit = total_keys;
+    if (max_limit <= 0) return 0;
+    return (max_limit + 3) * (int)sizeof(float) + hd * (int)sizeof(float);
+}
+
+extern "C" int wk_train_attn_fwd_f32(float *gout, const float *q, const float *gate, const float *k,
+                                     const float *v, int rows, int pos0, int total_keys, int heads,
+                                     int kv_heads, int hd, float scale, void *stream) {
+    if (rows <= 0 || total_keys <= 0 || heads <= 0 || kv_heads <= 0 || hd <= 0)
+        return (int)cudaSuccess;
+    if (heads % kv_heads != 0) return (int)cudaErrorInvalidValue;
+    int max_limit = pos0 + rows;
+    if (max_limit > total_keys) max_limit = total_keys;
+    if (max_limit <= 0) return (int)cudaSuccess;
+    const int smem = ((max_limit + 3) & ~3) * (int)sizeof(float);
+    if (smem > 48 * 1024) return (int)cudaErrorInvalidValue;
+    k_train_attn_fwd<<<rows * heads, 128, smem, (cudaStream_t)stream>>>(gout, q, gate, k, v, pos0,
+                                                                        total_keys, heads, kv_heads,
+                                                                        hd, scale);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int wk_train_attn_bwd_f32(float *dq, float *dk, float *dv, float *dgate,
+                                     const float *q, const float *gate, const float *k,
+                                     const float *v, const float *dy, int rows, int pos0,
+                                     int total_keys, int heads, int kv_heads, int hd, float scale,
+                                     void *stream) {
+    if (rows <= 0 || total_keys <= 0 || heads <= 0 || kv_heads <= 0 || hd <= 0)
+        return (int)cudaSuccess;
+    if (heads % kv_heads != 0) return (int)cudaErrorInvalidValue;
+    int max_limit = pos0 + rows;
+    if (max_limit > total_keys) max_limit = total_keys;
+    if (max_limit <= 0) return (int)cudaSuccess;
+    const int smem = train_attn_shared_bytes(rows, pos0, total_keys, hd);
+    if (smem > 48 * 1024) return (int)cudaErrorInvalidValue;
+    k_train_attn_bwd<<<rows * heads, 128, smem, (cudaStream_t)stream>>>(dq, dk, dv, dgate, q, gate,
+                                                                        k, v, dy, pos0, total_keys,
+                                                                        heads, kv_heads, hd, scale);
+    return (int)cudaGetLastError();
+}

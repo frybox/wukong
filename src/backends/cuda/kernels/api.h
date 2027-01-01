@@ -685,6 +685,16 @@ int wk_train_embed_gather_f32(float *out, const float *emb, const int *ids, int 
                               int hidden, void *stream);
 int wk_train_embed_scatter_add_f32(float *d_emb, const float *dx, const int *ids, int tokens,
                                    int hidden, void *stream);
+// 因果 GQA 注意力（含输出 sigmoid 门控）前向/反向，语义同 wk_host_attn_backward_f32。
+// q/gate/dy/dq/dgate 布局 [rows][heads*hd]；k/v [total_keys][kv_heads*hd]；
+// 反向 dq/dk/dv 累加（调用方清零）、dgate 覆写；动态共享内存上限约对应 seq<=1万。
+int wk_train_attn_fwd_f32(float *gout, const float *q, const float *gate, const float *k,
+                          const float *v, int rows, int pos0, int total_keys, int heads,
+                          int kv_heads, int hd, float scale, void *stream);
+int wk_train_attn_bwd_f32(float *dq, float *dk, float *dv, float *dgate,
+                          const float *q, const float *gate, const float *k, const float *v,
+                          const float *dy, int rows, int pos0, int total_keys, int heads,
+                          int kv_heads, int hd, float scale, void *stream);
 
 #ifdef __cplusplus
 }
