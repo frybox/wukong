@@ -11,6 +11,7 @@ const wk = @import("engine");
 const gguf = wk.gguf;
 const adapter_mod = wk.adapter;
 const cpu_train = wk.cpu_train;
+const cuda_train = wk.cuda_train;
 const train_ops = wk.train_ops;
 const tokenizer_mod = wk.tokenizer;
 const qwen35_tune = wk.tune_qwen35;
@@ -20,6 +21,7 @@ fn usage(err_out: *Io.Writer) !void {
     try err_out.writeAll(
         \\usage: wukong tune --model FILE.gguf --data FILE.txt [--steps N] [--seq-len N]
         \\                   [--rank R] [--alpha A] [--lr F] [--seed N] [--out adapter.gguf]
+        \\                   [--backend cpu|cuda]
         \\
     );
     try err_out.flush();
@@ -35,6 +37,7 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
     var alpha: f32 = 16.0;
     var lr: f32 = 0.001;
     var seed: u64 = 0;
+    var backend_name: []const u8 = "cpu";
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -86,6 +89,8 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
                 try usage(err_out);
                 return error.InvalidArgument;
             };
+        } else if (std.mem.eql(u8, a, "--backend")) {
+            backend_name = next;
         } else {
             try usage(err_out);
             return error.InvalidArgument;
@@ -95,10 +100,23 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
         try usage(err_out);
         return error.MissingArgument;
     }
+    const use_cuda = std.mem.eql(u8, backend_name, "cuda");
+    if (!use_cuda and !std.mem.eql(u8, backend_name, "cpu")) {
+        try usage(err_out);
+        return error.InvalidArgument;
+    }
 
     const data = try std.Io.Dir.cwd().readFileAlloc(io, model_path.?, arena, .limited(8 << 30));
-    var cpu_backend = cpu_train.Backend.init(arena);
-    const b = cpu_backend.trainBackend();
+    var cpu_backend: cpu_train.Backend = undefined;
+    var cuda_backend: cuda_train.Backend = undefined;
+    const b = blk: {
+        if (use_cuda) {
+            cuda_backend = try cuda_train.Backend.init(arena);
+            break :blk cuda_backend.trainBackend();
+        }
+        cpu_backend = cpu_train.Backend.init(arena);
+        break :blk cpu_backend.trainBackend();
+    };
     var model = try qwen35_tune.load(b, data, .{ .rank = rank, .alpha = alpha, .seed = seed });
     var gfile = try gguf.parse(arena, data);
     defer gfile.deinit();

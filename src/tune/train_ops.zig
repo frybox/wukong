@@ -23,6 +23,7 @@ pub const TrainOps = struct {
     scale: *const fn (ctx: *anyopaque, x: []f32, s: f32) void,
     sum: *const fn (ctx: *anyopaque, x: []const f32) f64,
     embedGather: *const fn (ctx: *anyopaque, out: []f32, emb: []const f32, ids: []const usize, hidden: usize) void,
+    setTargets: *const fn (ctx: *anyopaque, targets: []c_int, ids: []const usize, offset: usize) void,
     dequantRow: *const fn (ctx: *anyopaque, dst: []f32, row: *const gguf.QuantRow, row_index: usize) void,
     // 线性层（基座冻结权重，f32 或量化）与 LoRA 旁路
     linearForward: *const fn (ctx: *anyopaque, out: []f32, x: []const f32, w: backend.LinearW, tokens: usize, rows: usize, cols: usize) void,
@@ -98,6 +99,9 @@ pub const TrainBackend = struct {
     }
     pub fn embedGather(self: TrainBackend, out: []f32, emb: []const f32, ids: []const usize, hidden: usize) void {
         self.ops.embedGather(self.state, out, emb, ids, hidden);
+    }
+    pub fn setTargets(self: TrainBackend, targets: []c_int, ids: []const usize, offset: usize) void {
+        self.ops.setTargets(self.state, targets, ids, offset);
     }
     pub fn dequantRow(self: TrainBackend, dst: []f32, row: *const gguf.QuantRow, row_index: usize) void {
         self.ops.dequantRow(self.state, dst, row, row_index);

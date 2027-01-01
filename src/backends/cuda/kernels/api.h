@@ -717,6 +717,11 @@ int wk_train_gdn_conv_silu_bwd_f32(float *dqkv, const float *pre, const float *c
                                    int cd, void *stream);
 int wk_train_gdn_build_dqkv_f32(float *dqkv, const float *dq, const float *dk, const float *dv,
                                 int tokens, int kqd, int vdim, int cd, void *stream);
+int wk_train_interleave_qg_f32(float *qg, const float *q, const float *gate, int tokens, int heads,
+                               int hd, void *stream);
+int wk_train_mul_silu_f32(float *out, const float *x, const float *gate, int n, void *stream);
+int wk_train_mul_silu_bwd_f32(float *dx, float *dgate, const float *dy, const float *x,
+                              const float *gate, int n, void *stream);
 
 #ifdef __cplusplus
 }

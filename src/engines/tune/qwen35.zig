@@ -641,7 +641,7 @@ pub fn backward(b: B, self: *const Model, ids: []const usize, cache: *Cache, gra
         const logits = cache.logits_chunk[0 .. cr * self.vocab];
         const dlogits = cache.dlogits_chunk[0 .. cr * self.vocab];
         b.linearForward(logits, h_chunk, self.lm_head, cr, self.vocab, hidden);
-        for (0..cr) |t| cache.targets[t] = @intCast(ids[off + t + 1]);
+        b.setTargets(cache.targets[0..cr], ids, off + 1);
         b.ceChunk(dlogits, cache.losses[0..cr], logits, cache.targets[0..cr], cr, self.vocab);
         b.scale(dlogits, 1.0 / @as(f32, @floatFromInt(rows)));
         b.linearBackwardAdd(cache.dh[off * hidden ..][0 .. cr * hidden], dlogits, self.lm_head, cr, self.vocab, hidden);
@@ -705,7 +705,7 @@ fn forwardImpl(b: B, self: *const Model, ids: []const usize, cache: *Cache, toke
         const h_chunk = cache.h_final[off * hidden ..][0 .. cr * hidden];
         const logits = cache.logits_chunk[0 .. cr * self.vocab];
         b.linearForward(logits, h_chunk, self.lm_head, cr, self.vocab, hidden);
-        for (0..cr) |t| cache.targets[t] = @intCast(ids[off + t + 1]);
+        b.setTargets(cache.targets[0..cr], ids, off + 1);
         b.ceChunk(cache.dlogits_chunk[0 .. cr * self.vocab], cache.losses[0..cr], logits, cache.targets[0..cr], cr, self.vocab);
         total += b.sum(cache.losses[0..cr]);
         off += cr;

@@ -7,6 +7,11 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
+const train_ops = @import("../../tune/train_ops.zig");
+const backend = @import("../../backend.zig");
+const gguf = @import("../../gguf.zig");
+const c_alloc = std.heap.c_allocator;
+
 
 pub const cuda_linked: bool = build_options.cuda_linked;
 
@@ -20,6 +25,7 @@ const C = if (cuda_linked) struct {
     pub extern fn cudaMemset(dev_ptr: ?*anyopaque, value: c_int, count: usize) callconv(.c) c_int;
     pub extern fn cudaMemcpy(dst: ?*anyopaque, src: ?*const anyopaque, count: usize, kind: c_int) callconv(.c) c_int;
     pub extern fn cudaGetDeviceCount(count: *c_int) callconv(.c) c_int;
+    pub extern fn cudaDeviceSynchronize() callconv(.c) c_int;
 
     pub extern fn wk_train_blas_create(handle: *?*anyopaque, stream: ?*anyopaque) callconv(.c) c_int;
     pub extern fn wk_train_blas_destroy(handle: ?*anyopaque) callconv(.c) void;
@@ -43,6 +49,17 @@ const C = if (cuda_linked) struct {
     pub extern fn wk_train_gdn_gamma_bwd_f32(da: ?[*]f32, db: ?[*]f32, beta: ?[*]const f32, a_raw: ?[*]const f32, ssm_a: ?[*]const f32, dt_bias: ?[*]const f32, dbeta: ?[*]const f32, dgamma: ?[*]const f32, tokens: c_int, nv: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     pub extern fn wk_train_gdn_conv_silu_bwd_f32(dqkv: ?[*]f32, pre: ?[*]const f32, conv_w: ?[*]const f32, tokens: c_int, cd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     pub extern fn wk_train_gdn_build_dqkv_f32(dqkv: ?[*]f32, dq: ?[*]const f32, dk: ?[*]const f32, dv: ?[*]const f32, tokens: c_int, kqd: c_int, vdim: c_int, cd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_interleave_qg_f32(qg: ?[*]f32, q: ?[*]const f32, gate: ?[*]const f32, tokens: c_int, heads: c_int, hd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_mul_silu_f32(out: ?[*]f32, x: ?[*]const f32, gate: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_mul_silu_bwd_f32(dx: ?[*]f32, dgate: ?[*]f32, dy: ?[*]const f32, x: ?[*]const f32, gate: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_launch_zero_buf(buf: ?[*]f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_launch_copy_range(dst: ?[*]f32, src: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_launch_add_resid(dst: ?[*]f32, src: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_launch_scale_vec(x: ?[*]f32, s: f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_launch_rmsnorm(out: ?[*]f32, x: ?[*]const f32, w: ?[*]const f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_launch_swiglu(gate: ?[*]f32, up: ?[*]const f32, n: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_launch_rope_rows_dim(x: ?[*]f32, rows: c_int, heads: c_int, hd: c_int, pos0: c_int, base: f32, rotary_dim: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_launch_deinterleave_qg_strided(q: ?[*]f32, gate: ?[*]f32, src: ?[*]const f32, heads: c_int, hd: c_int, tokens: c_int, stream: ?*anyopaque) callconv(.c) c_int;
 } else struct {
     pub fn cudaMalloc(_: *?*anyopaque, _: usize) c_int {
         return 1;
@@ -57,6 +74,9 @@ const C = if (cuda_linked) struct {
         return 1;
     }
     pub fn cudaGetDeviceCount(_: *c_int) c_int {
+        return 1;
+    }
+    pub fn cudaDeviceSynchronize() c_int {
         return 1;
     }
     pub fn wk_train_blas_create(_: *?*anyopaque, _: ?*anyopaque) c_int {
@@ -107,6 +127,17 @@ const C = if (cuda_linked) struct {
     pub fn wk_train_gdn_gamma_bwd_f32(_: ?[*]f32, _: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: ?*anyopaque) c_int { return 1; }
     pub fn wk_train_gdn_conv_silu_bwd_f32(_: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: ?*anyopaque) c_int { return 1; }
     pub fn wk_train_gdn_build_dqkv_f32(_: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: c_int, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_train_interleave_qg_f32(_: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_train_mul_silu_f32(_: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_train_mul_silu_bwd_f32(_: ?[*]f32, _: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_launch_zero_buf(_: ?[*]f32, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_launch_copy_range(_: ?[*]f32, _: ?[*]const f32, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_launch_add_resid(_: ?[*]f32, _: ?[*]const f32, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_launch_scale_vec(_: ?[*]f32, _: f32, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_launch_rmsnorm(_: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: f32, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_launch_swiglu(_: ?[*]f32, _: ?[*]const f32, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_launch_rope_rows_dim(_: ?[*]f32, _: c_int, _: c_int, _: c_int, _: c_int, _: f32, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_launch_deinterleave_qg_strided(_: ?[*]f32, _: ?[*]f32, _: ?[*]const f32, _: c_int, _: c_int, _: c_int, _: ?*anyopaque) c_int { return 1; }
 };
 
 fn check(rc: c_int) CudaError!void {
@@ -355,6 +386,306 @@ pub fn gdnBuildDqkv(dqkv: DevBuf, dq: DevBuf, dk: DevBuf, dv: DevBuf, tokens: us
     if (!cuda_linked) return error.CudaNotAvailable;
     try check(C.wk_train_gdn_build_dqkv_f32(dqkv.f32Ptr(), dq.f32Ptr(), dk.f32Ptr(), dv.f32Ptr(), @intCast(tokens), @intCast(kqd), @intCast(vdim), @intCast(cd), null));
 }
+
+
+// ---------------------------------------------------------------------------
+// 完整 CUDA TrainBackend：实现 src/tune/train_ops.zig 的接口
+// ---------------------------------------------------------------------------
+
+pub const Backend = struct {
+    host_alloc: std.mem.Allocator,
+    blas: ?*anyopaque = null,
+    scratch: ?[*]f32 = null,
+    scratch_floats: usize = 0,
+
+    pub fn init(host_alloc: std.mem.Allocator) CudaError!Backend {
+        if (!cuda_linked) return error.CudaNotAvailable;
+        if (!deviceAvailable()) return error.CudaFailure;
+        var h: ?*anyopaque = null;
+        try check(C.wk_train_blas_create(&h, null));
+        return .{ .host_alloc = host_alloc, .blas = h };
+    }
+
+    pub fn deinit(self: *Backend) void {
+        if (self.scratch) |p| _ = C.cudaFree(@ptrCast(p));
+        if (self.blas) |h| C.wk_train_blas_destroy(h);
+        self.* = undefined;
+    }
+
+    pub fn trainBackend(self: *Backend) train_ops.TrainBackend {
+        return .{ .ops = &cuda_ops_table, .state = @ptrCast(self), .host_alloc = self.host_alloc };
+    }
+
+    fn ensureScratch(self: *Backend, n: usize) CudaError![]f32 {
+        if (self.scratch != null and self.scratch_floats >= n) return self.scratch.?[0..n];
+        if (self.scratch) |p| _ = C.cudaFree(@ptrCast(p));
+        self.scratch = null;
+        self.scratch_floats = 0;
+        var p: ?*anyopaque = null;
+        try check(C.cudaMalloc(&p, @max(n, 1) * @sizeOf(f32)));
+        self.scratch = @ptrCast(@alignCast(p.?));
+        self.scratch_floats = n;
+        return self.scratch.?[0..n];
+    }
+};
+
+fn asB(ctx: *anyopaque) *Backend {
+    return @ptrCast(@alignCast(ctx));
+}
+
+fn must(rc: c_int) void {
+    if (rc != 0) @panic("cuda train: kernel launch failed");
+}
+
+fn devAllocF32(n: usize) CudaError![]f32 {
+    if (!cuda_linked) return error.CudaNotAvailable;
+    var p: ?*anyopaque = null;
+    try check(C.cudaMalloc(&p, @max(n, 1) * @sizeOf(f32)));
+    return (@as([*]f32, @ptrCast(@alignCast(p.?))))[0..n];
+}
+
+fn opAlloc(ctx: *anyopaque, n: usize) anyerror![]f32 {
+    _ = ctx;
+    return devAllocF32(n);
+}
+
+fn opFree(_: *anyopaque, buf: []f32) void {
+    if (buf.len > 0) _ = C.cudaFree(@ptrCast(buf.ptr));
+}
+
+fn opUpload(_: *anyopaque, dst: []f32, src: []const f32) void {
+    if (dst.len < src.len) @panic("cuda upload: dst too small");
+    must(C.cudaMemcpy(@ptrCast(dst.ptr), @ptrCast(src.ptr), src.len * @sizeOf(f32), 1));
+}
+
+fn opDownload(_: *anyopaque, dst: []f32, src: []const f32) void {
+    if (dst.len < src.len) @panic("cuda download: dst too small");
+    must(C.cudaMemcpy(@ptrCast(dst.ptr), @ptrCast(src.ptr), src.len * @sizeOf(f32), 2));
+}
+
+fn opZero(_: *anyopaque, x: []f32) void {
+    must(C.wk_launch_zero_buf(x.ptr, @intCast(x.len), null));
+}
+
+fn opCopy(_: *anyopaque, dst: []f32, src: []const f32) void {
+    must(C.wk_launch_copy_range(dst.ptr, src.ptr, @intCast(src.len), null));
+}
+
+fn opAdd(_: *anyopaque, dst: []f32, src: []const f32) void {
+    must(C.wk_launch_add_resid(dst.ptr, src.ptr, @intCast(src.len), null));
+}
+
+fn opScale(_: *anyopaque, x: []f32, s: f32) void {
+    must(C.wk_launch_scale_vec(x.ptr, s, @intCast(x.len), null));
+}
+
+fn opSum(_: *anyopaque, x: []const f32) f64 {
+    if (x.len == 0) return 0;
+    const host = c_alloc.alloc(f32, x.len) catch @panic("cuda sum: oom");
+    defer c_alloc.free(host);
+    must(C.cudaMemcpy(host.ptr, @ptrCast(x.ptr), x.len * @sizeOf(f32), 2));
+    var total: f64 = 0;
+    for (host) |v| total += @as(f64, v);
+    return total;
+}
+
+fn opEmbedGather(_: *anyopaque, out: []f32, emb: []const f32, ids: []const usize, hidden: usize) void {
+    const host_ids = c_alloc.alloc(c_int, ids.len) catch @panic("cuda gather: oom");
+    defer c_alloc.free(host_ids);
+    for (ids, 0..) |id, i| host_ids[i] = @intCast(id);
+    var d_ids: ?*anyopaque = null;
+    must(C.cudaMalloc(&d_ids, @max(ids.len, 1) * @sizeOf(c_int)));
+    must(C.cudaMemcpy(d_ids, @ptrCast(host_ids.ptr), ids.len * @sizeOf(c_int), 1));
+    must(C.wk_train_embed_gather_f32(out.ptr, emb.ptr, @ptrCast(@alignCast(d_ids)), @intCast(ids.len), @intCast(hidden), null));
+    must(C.cudaDeviceSynchronize());
+    _ = C.cudaFree(d_ids);
+}
+
+fn opSetTargets(_: *anyopaque, targets: []c_int, ids: []const usize, offset: usize) void {
+    const host = c_alloc.alloc(c_int, targets.len) catch @panic("cuda targets: oom");
+    defer c_alloc.free(host);
+    for (host, 0..) |*t, i| t.* = @intCast(ids[offset + i]);
+    must(C.cudaMemcpy(@ptrCast(targets.ptr), @ptrCast(host.ptr), targets.len * @sizeOf(c_int), 1));
+}
+
+fn opDequantRow(_: *anyopaque, dst: []f32, row: *const gguf.QuantRow, row_index: usize) void {
+    // GGUF 反量化是纯数据格式解码，主机暂存借 CPU 参考解码器。
+    @import("../cpu/backend.zig").dequantRowInto(dst, row.*, row_index);
+}
+
+fn gemm(handle: ?*anyopaque, ta: c_int, tb: c_int, m: i64, n: i64, k: i64, alpha: f32, a: [*]const f32, lda: usize, b: [*]const f32, ldb: usize, beta: f32, c: [*]f32, ldc: usize) void {
+    if (m <= 0 or n <= 0 or k <= 0) return;
+    must(C.wk_train_gemm_f32(handle, ta, tb, @intCast(m), @intCast(n), @intCast(k), alpha, a, @intCast(lda), b, @intCast(ldb), beta, c, @intCast(ldc), null));
+}
+
+fn opLinearForward(ctx: *anyopaque, out: []f32, x: []const f32, w: backend.LinearW, tokens: usize, rows: usize, cols: usize) void {
+    const m = switch (w) {
+        .f32 => |v| v,
+        .quant => @panic("cuda train: quant base weights unsupported (dequantized at load)"),
+    };
+    gemm(asB(ctx).blas, 1, 0, @intCast(rows), @intCast(tokens), @intCast(cols), 1.0, m.ptr, cols, x.ptr, cols, 0.0, out.ptr, rows);
+}
+
+fn opLinearBackwardAdd(ctx: *anyopaque, dx: []f32, dy: []const f32, w: backend.LinearW, tokens: usize, rows: usize, cols: usize) void {
+    const m = switch (w) {
+        .f32 => |v| v,
+        .quant => @panic("cuda train: quant base weights unsupported"),
+    };
+    gemm(asB(ctx).blas, 0, 0, @intCast(cols), @intCast(tokens), @intCast(rows), 1.0, m.ptr, cols, dy.ptr, rows, 1.0, dx.ptr, cols);
+}
+
+fn opLoraForwardAdd(ctx: *anyopaque, out: []f32, x: []const f32, a: []const f32, bb: []const f32, tokens: usize, in_dim: usize, out_dim: usize, rank: usize, scale: f32) void {
+    const bk = asB(ctx);
+    const h = bk.ensureScratch(@max(tokens * rank, 1)) catch @panic("cuda lora: scratch");
+    gemm(bk.blas, 1, 0, @intCast(rank), @intCast(tokens), @intCast(in_dim), 1.0, a.ptr, in_dim, x.ptr, in_dim, 0.0, h.ptr, rank);
+    gemm(bk.blas, 1, 0, @intCast(out_dim), @intCast(tokens), @intCast(rank), scale, bb.ptr, rank, h.ptr, rank, 1.0, out.ptr, out_dim);
+}
+
+fn opLoraBackwardAdd(ctx: *anyopaque, dx: []f32, dA: []f32, dB: []f32, x: []const f32, dy: []const f32, a: []const f32, bb: []const f32, tokens: usize, in_dim: usize, out_dim: usize, rank: usize, scale: f32) void {
+    const bk = asB(ctx);
+    const sc = bk.ensureScratch(@max(2 * tokens * rank, 1)) catch @panic("cuda lora: scratch");
+    const h = sc[0 .. tokens * rank];
+    const g = sc[tokens * rank .. 2 * tokens * rank];
+    gemm(bk.blas, 1, 0, @intCast(rank), @intCast(tokens), @intCast(in_dim), 1.0, a.ptr, in_dim, x.ptr, in_dim, 0.0, h.ptr, rank);
+    gemm(bk.blas, 0, 0, @intCast(rank), @intCast(tokens), @intCast(out_dim), 1.0, bb.ptr, rank, dy.ptr, out_dim, 0.0, g.ptr, rank);
+    gemm(bk.blas, 0, 1, @intCast(rank), @intCast(out_dim), @intCast(tokens), scale, h.ptr, rank, dy.ptr, out_dim, 1.0, dB.ptr, rank);
+    gemm(bk.blas, 0, 1, @intCast(in_dim), @intCast(rank), @intCast(tokens), scale, x.ptr, in_dim, g.ptr, rank, 1.0, dA.ptr, in_dim);
+    gemm(bk.blas, 0, 0, @intCast(in_dim), @intCast(tokens), @intCast(rank), scale, a.ptr, in_dim, g.ptr, rank, 1.0, dx.ptr, in_dim);
+}
+
+fn opAdamw(_: *anyopaque, w: []f32, g: []const f32, m: []f32, v: []f32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, step: i32) void {
+    must(C.wk_train_adamw_f32(w.ptr, g.ptr, m.ptr, v.ptr, @intCast(w.len), lr, beta1, beta2, eps, wd, step, null));
+}
+
+fn opCeChunk(_: *anyopaque, dlogits: []f32, losses: []f32, logits: []const f32, targets: []const c_int, rows: usize, vocab: usize) void {
+    must(C.wk_train_ce_chunk_f32(dlogits.ptr, losses.ptr, logits.ptr, targets.ptr, @intCast(rows), @intCast(vocab), null));
+}
+
+fn opRmsNorm(_: *anyopaque, dst: []f32, src: []const f32, w: []const f32, rows: usize, n: usize, eps: f32) void {
+    must(C.wk_launch_rmsnorm(dst.ptr, src.ptr, w.ptr, @intCast(rows), @intCast(n), eps, null));
+}
+
+fn opRmsNormBackward(_: *anyopaque, dx: []f32, x: []const f32, w: []const f32, dy: []const f32, rows: usize, n: usize, eps: f32) void {
+    must(C.wk_train_rmsnorm_bwd_f32(dx.ptr, x.ptr, w.ptr, dy.ptr, @intCast(rows), @intCast(n), eps, null));
+}
+
+fn opL2NormBackward(_: *anyopaque, dx: []f32, x: []const f32, dy: []const f32, rows: usize, n: usize, eps: f32) void {
+    must(C.wk_train_l2norm_bwd_f32(dx.ptr, x.ptr, dy.ptr, @intCast(rows), @intCast(n), eps, null));
+}
+
+fn opSwiglu(_: *anyopaque, gate: []f32, up: []const f32, n: usize) void {
+    must(C.wk_launch_swiglu(gate.ptr, up.ptr, @intCast(n), null));
+}
+
+fn opSwigluBackward(_: *anyopaque, dgate: []f32, dup: []f32, gate: []const f32, up: []const f32, dy: []const f32, n: usize) void {
+    must(C.wk_train_swiglu_bwd_f32(dgate.ptr, dup.ptr, gate.ptr, up.ptr, dy.ptr, @intCast(n), null));
+}
+
+fn opMulSilu(_: *anyopaque, out: []f32, x: []const f32, gate: []const f32, n: usize) void {
+    must(C.wk_train_mul_silu_f32(out.ptr, x.ptr, gate.ptr, @intCast(n), null));
+}
+
+fn opMulSiluBackward(_: *anyopaque, dx: []f32, dgate: []f32, dy: []const f32, x: []const f32, gate: []const f32, n: usize) void {
+    must(C.wk_train_mul_silu_bwd_f32(dx.ptr, dgate.ptr, dy.ptr, x.ptr, gate.ptr, @intCast(n), null));
+}
+
+fn opRopeNeoxRows(_: *anyopaque, x: []f32, rows: usize, heads: usize, hd: usize, rotary_dim: usize, pos0: usize, base: f32) void {
+    must(C.wk_launch_rope_rows_dim(x.ptr, @intCast(rows), @intCast(heads), @intCast(hd), @intCast(pos0), base, @intCast(rotary_dim), null));
+}
+
+fn opRopeNeoxRowsBackward(_: *anyopaque, x: []f32, rows: usize, heads: usize, hd: usize, rotary_dim: usize, pos0: usize, base: f32) void {
+    must(C.wk_train_rope_neox_bwd_f32(x.ptr, @intCast(rows), @intCast(heads), @intCast(hd), @intCast(rotary_dim), @intCast(pos0), base, null));
+}
+
+fn opDeinterleaveQg(_: *anyopaque, q: []f32, gate: []f32, qg: []const f32, tokens: usize, heads: usize, hd: usize) void {
+    must(C.wk_launch_deinterleave_qg_strided(q.ptr, gate.ptr, qg.ptr, @intCast(heads), @intCast(hd), @intCast(tokens), null));
+}
+
+fn opInterleaveQg(_: *anyopaque, qg: []f32, q: []const f32, gate: []const f32, tokens: usize, heads: usize, hd: usize) void {
+    must(C.wk_train_interleave_qg_f32(qg.ptr, q.ptr, gate.ptr, @intCast(tokens), @intCast(heads), @intCast(hd), null));
+}
+
+fn opAttnForward(_: *anyopaque, gout: []f32, q: []const f32, gate: []const f32, k: []const f32, v: []const f32, rows: usize, pos0: usize, total_keys: usize, heads: usize, kv_heads: usize, hd: usize, scale: f32) void {
+    must(C.wk_train_attn_fwd_f32(gout.ptr, q.ptr, gate.ptr, k.ptr, v.ptr, @intCast(rows), @intCast(pos0), @intCast(total_keys), @intCast(heads), @intCast(kv_heads), @intCast(hd), scale, null));
+}
+
+fn opAttnBackward(_: *anyopaque, dq: []f32, dk: []f32, dv: []f32, dgate: []f32, q: []const f32, gate: []const f32, k: []const f32, v: []const f32, dy: []const f32, rows: usize, pos0: usize, total_keys: usize, heads: usize, kv_heads: usize, hd: usize, scale: f32) void {
+    must(C.wk_train_attn_bwd_f32(dq.ptr, dk.ptr, dv.ptr, dgate.ptr, q.ptr, gate.ptr, k.ptr, v.ptr, dy.ptr, @intCast(rows), @intCast(pos0), @intCast(total_keys), @intCast(heads), @intCast(kv_heads), @intCast(hd), scale, null));
+}
+
+fn opGdnGammaBeta(_: *anyopaque, beta: []f32, gamma: []f32, a_raw: []const f32, b_raw: []const f32, ssm_a: []const f32, dt_bias: []const f32, tokens: usize, nv: usize) void {
+    must(C.wk_train_gdn_gamma_beta_f32(beta.ptr, gamma.ptr, a_raw.ptr, b_raw.ptr, ssm_a.ptr, dt_bias.ptr, @intCast(tokens), @intCast(nv), null));
+}
+
+fn opGdnConvSilu(_: *anyopaque, qkv: []f32, pre: []f32, qkv_raw: []const f32, conv_w: []const f32, tokens: usize, cd: usize) void {
+    must(C.wk_train_gdn_conv_silu_f32(qkv.ptr, pre.ptr, qkv_raw.ptr, conv_w.ptr, @intCast(tokens), @intCast(cd), null));
+}
+
+fn opGdnL2NormQk(_: *anyopaque, qkv: []f32, q_pre: []f32, k_pre: []f32, tokens: usize, nk: usize, kd: usize, cd: usize, qscale: f32) void {
+    must(C.wk_train_gdn_l2norm_qk_f32(qkv.ptr, q_pre.ptr, k_pre.ptr, @intCast(tokens), @intCast(nk), @intCast(kd), @intCast(cd), qscale, null));
+}
+
+fn opGdnRecurrence(_: *anyopaque, gout: []f32, qkv: []const f32, beta: []const f32, gamma: []const f32, tokens: usize, nk: usize, nv: usize, kd: usize, vd: usize, cd: usize) void {
+    must(C.wk_train_gdn_recurrence_f32(gout.ptr, qkv.ptr, beta.ptr, gamma.ptr, @intCast(tokens), @intCast(nk), @intCast(nv), @intCast(kd), @intCast(vd), @intCast(cd), null));
+}
+
+fn opGdnRecurrenceBackward(_: *anyopaque, dq: []f32, dk: []f32, dv: []f32, dbeta: []f32, dgamma: []f32, dgout: []const f32, qkv: []const f32, beta: []const f32, gamma: []const f32, tokens: usize, nk: usize, nv: usize, kd: usize, vd: usize, cd: usize) void {
+    must(C.wk_train_gdn_recurrence_bwd_f32(dq.ptr, dk.ptr, dv.ptr, dbeta.ptr, dgamma.ptr, dgout.ptr, qkv.ptr, beta.ptr, gamma.ptr, @intCast(tokens), @intCast(nk), @intCast(nv), @intCast(kd), @intCast(vd), @intCast(cd), null));
+}
+
+fn opGdnGammaBackward(_: *anyopaque, da: []f32, db: []f32, beta: []const f32, a_raw: []const f32, ssm_a: []const f32, dt_bias: []const f32, dbeta: []const f32, dgamma: []const f32, tokens: usize, nv: usize) void {
+    must(C.wk_train_gdn_gamma_bwd_f32(da.ptr, db.ptr, beta.ptr, a_raw.ptr, ssm_a.ptr, dt_bias.ptr, dbeta.ptr, dgamma.ptr, @intCast(tokens), @intCast(nv), null));
+}
+
+fn opGdnConvSiluBackward(_: *anyopaque, dqkv: []f32, pre: []const f32, conv_w: []const f32, tokens: usize, cd: usize) void {
+    must(C.wk_train_gdn_conv_silu_bwd_f32(dqkv.ptr, pre.ptr, conv_w.ptr, @intCast(tokens), @intCast(cd), null));
+}
+
+fn opGdnBuildDqkv(_: *anyopaque, dqkv: []f32, dq: []const f32, dk: []const f32, dv: []const f32, tokens: usize, kqd: usize, vdim: usize, cd: usize) void {
+    must(C.wk_train_gdn_build_dqkv_f32(dqkv.ptr, dq.ptr, dk.ptr, dv.ptr, @intCast(tokens), @intCast(kqd), @intCast(vdim), @intCast(cd), null));
+}
+
+const cuda_ops_table = train_ops.TrainOps{
+    .allocF32 = opAlloc,
+    .freeF32 = opFree,
+    .upload = opUpload,
+    .download = opDownload,
+    .zero = opZero,
+    .copy = opCopy,
+    .add = opAdd,
+    .scale = opScale,
+    .sum = opSum,
+    .embedGather = opEmbedGather,
+    .setTargets = opSetTargets,
+    .dequantRow = opDequantRow,
+    .linearForward = opLinearForward,
+    .linearBackwardAdd = opLinearBackwardAdd,
+    .loraForwardAdd = opLoraForwardAdd,
+    .loraBackwardAdd = opLoraBackwardAdd,
+    .adamw = opAdamw,
+    .ceChunk = opCeChunk,
+    .rmsNorm = opRmsNorm,
+    .rmsNormBackward = opRmsNormBackward,
+    .l2NormBackward = opL2NormBackward,
+    .swiglu = opSwiglu,
+    .swigluBackward = opSwigluBackward,
+    .mulSilu = opMulSilu,
+    .mulSiluBackward = opMulSiluBackward,
+    .ropeNeoxRows = opRopeNeoxRows,
+    .ropeNeoxRowsBackward = opRopeNeoxRowsBackward,
+    .deinterleaveQg = opDeinterleaveQg,
+    .interleaveQg = opInterleaveQg,
+    .attnForward = opAttnForward,
+    .attnBackward = opAttnBackward,
+    .gdnGammaBeta = opGdnGammaBeta,
+    .gdnConvSilu = opGdnConvSilu,
+    .gdnL2NormQk = opGdnL2NormQk,
+    .gdnRecurrence = opGdnRecurrence,
+    .gdnRecurrenceBackward = opGdnRecurrenceBackward,
+    .gdnGammaBackward = opGdnGammaBackward,
+    .gdnConvSiluBackward = opGdnConvSiluBackward,
+    .gdnBuildDqkv = opGdnBuildDqkv,
+};
 
 // ---------------------------------------------------------------------------
 // GPU 对拍测试：全部在 -Dcuda=true 且存在设备时运行，其余构建里跳过。
@@ -1087,4 +1418,311 @@ test "CUDA GDN 训练算子：前向链与反向链和 CPU 后端对拍" {
     try closeTo(tmp_tn, db_c, 2e-4);
     try d_qkv.downloadF32(tmp_cd);
     try closeTo(tmp_cd, qkv_c, 2e-4);
+}
+
+test "CUDA TrainBackend 算子与 CPU 后端逐项对拍" {
+    if (!cuda_linked or !deviceAvailable()) return;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cpu_backend = @import("../cpu/train.zig");
+    var cpu = cpu_backend.Backend.init(a);
+    const cb = cpu.trainBackend();
+    var gpu = try Backend.init(a);
+    defer gpu.deinit();
+    const db = gpu.trainBackend();
+
+    const H = struct {
+        fn alloc(aa: std.mem.Allocator, n: usize, seed: f32) ![]f32 {
+            const v = try aa.alloc(f32, n);
+            fillPattern(v, seed);
+            return v;
+        }
+        fn zeros(aa: std.mem.Allocator, n: usize) ![]f32 {
+            const v = try aa.alloc(f32, n);
+            @memset(v, 0);
+            return v;
+        }
+        fn check(ref: []const f32, got: []const f32, tol: f32) void {
+            for (ref, got) |r, g| {
+                if (@abs(r - g) > tol * @max(1.0, @abs(r))) {
+                    std.debug.print("mismatch ref={d} got={d}\n", .{ r, g });
+                    @panic("cuda TrainBackend op mismatch");
+                }
+            }
+        }
+    };
+
+    // 1) linear + LoRA 前向/反向
+    {
+        const tokens = 3;
+        const in_dim = 5;
+        const out_dim = 4;
+        const rank = 2;
+        const scale: f32 = 0.75;
+        const x = try H.alloc(a, tokens * in_dim, 0.11);
+        const w = try H.alloc(a, out_dim * in_dim, 0.22);
+        const dy = try H.alloc(a, tokens * out_dim, 0.33);
+        const la = try H.alloc(a, rank * in_dim, 0.44);
+        const lb = try H.alloc(a, out_dim * rank, 0.55);
+        const out_ref = try H.zeros(a, tokens * out_dim);
+        const out_got = try H.zeros(a, tokens * out_dim);
+        const dx_ref = try H.zeros(a, tokens * in_dim);
+        const dx_got = try H.zeros(a, tokens * in_dim);
+        const dA_ref = try H.zeros(a, rank * in_dim);
+        const dA_got = try H.zeros(a, rank * in_dim);
+        const dB_ref = try H.zeros(a, out_dim * rank);
+        const dB_got = try H.zeros(a, out_dim * rank);
+        const lw = backend.LinearW{ .f32 = w };
+        cb.linearForward(out_ref, x, lw, tokens, out_dim, in_dim);
+        cb.loraForwardAdd(out_ref, x, la, lb, tokens, in_dim, out_dim, rank, scale);
+        cb.linearBackwardAdd(dx_ref, dy, lw, tokens, out_dim, in_dim);
+        cb.loraBackwardAdd(dx_ref, dA_ref, dB_ref, x, dy, la, lb, tokens, in_dim, out_dim, rank, scale);
+        const d_x = try DevBuf.allocF32(x.len); defer d_x.free();
+        const d_w = try DevBuf.allocF32(w.len); defer d_w.free();
+        const d_dy = try DevBuf.allocF32(dy.len); defer d_dy.free();
+        const d_la = try DevBuf.allocF32(la.len); defer d_la.free();
+        const d_lb = try DevBuf.allocF32(lb.len); defer d_lb.free();
+        const d_out = try DevBuf.allocF32(out_got.len); defer d_out.free();
+        const d_dx = try DevBuf.allocF32(dx_got.len); defer d_dx.free();
+        const d_dA = try DevBuf.allocF32(dA_got.len); defer d_dA.free();
+        const d_dB = try DevBuf.allocF32(dB_got.len); defer d_dB.free();
+        try d_x.uploadF32(x); try d_w.uploadF32(w); try d_dy.uploadF32(dy);
+        try d_la.uploadF32(la); try d_lb.uploadF32(lb);
+        try d_out.zero(); try d_dx.zero(); try d_dA.zero(); try d_dB.zero();
+        db.linearForward(d_out.f32Ptr()[0..out_got.len], d_x.f32Ptr()[0..x.len], .{ .f32 = d_w.f32Ptr()[0..w.len] }, tokens, out_dim, in_dim);
+        db.loraForwardAdd(d_out.f32Ptr()[0..out_got.len], d_x.f32Ptr()[0..x.len], d_la.f32Ptr()[0..la.len], d_lb.f32Ptr()[0..lb.len], tokens, in_dim, out_dim, rank, scale);
+        db.linearBackwardAdd(d_dx.f32Ptr()[0..dx_got.len], d_dy.f32Ptr()[0..dy.len], .{ .f32 = d_w.f32Ptr()[0..w.len] }, tokens, out_dim, in_dim);
+        db.loraBackwardAdd(d_dx.f32Ptr()[0..dx_got.len], d_dA.f32Ptr()[0..dA_got.len], d_dB.f32Ptr()[0..dB_got.len], d_x.f32Ptr()[0..x.len], d_dy.f32Ptr()[0..dy.len], d_la.f32Ptr()[0..la.len], d_lb.f32Ptr()[0..lb.len], tokens, in_dim, out_dim, rank, scale);
+        try d_out.downloadF32(out_got); try d_dx.downloadF32(dx_got);
+        try d_dA.downloadF32(dA_got); try d_dB.downloadF32(dB_got);
+        H.check(out_ref, out_got, 1e-5);
+        H.check(dx_ref, dx_got, 1e-5);
+        H.check(dA_ref, dA_got, 1e-5);
+        H.check(dB_ref, dB_got, 1e-5);
+    }
+
+    // 1b) 较大维度 linearForward（模拟 lm_head 形状），检查 cuBLAS 精度
+    {
+        const tokens = 2;
+        const rows = 1024;
+        const cols = 512;
+        const x = try H.alloc(a, tokens * cols, 0.17);
+        const w = try H.alloc(a, rows * cols, 0.29);
+        const out_ref = try H.zeros(a, tokens * rows);
+        const out_got = try H.zeros(a, tokens * rows);
+        cb.linearForward(out_ref, x, .{ .f32 = w }, tokens, rows, cols);
+        const d_x = try DevBuf.allocF32(x.len); defer d_x.free();
+        const d_w = try DevBuf.allocF32(w.len); defer d_w.free();
+        const d_o = try DevBuf.allocF32(out_got.len); defer d_o.free();
+        try d_x.uploadF32(x); try d_w.uploadF32(w); try d_o.zero();
+        db.linearForward(d_o.f32Ptr()[0..out_got.len], d_x.f32Ptr()[0..x.len], .{ .f32 = d_w.f32Ptr()[0..w.len] }, tokens, rows, cols);
+        try d_o.downloadF32(out_got);
+        H.check(out_ref, out_got, 1e-4);
+    }
+
+    // 1c) 大词表 CE
+    {
+        const rows = 2;
+        const vocab = 248320;
+        const logits = try H.alloc(a, rows * vocab, 0.37);
+        const targets = [_]c_int{ 5, vocab - 1 };
+        const dl_ref = try H.zeros(a, rows * vocab);
+        const losses_ref = try H.zeros(a, rows);
+        cb.ceChunk(dl_ref, losses_ref, logits, &targets, rows, vocab);
+        const d_logits = try DevBuf.allocF32(logits.len); defer d_logits.free();
+        const d_dl = try DevBuf.allocF32(dl_ref.len); defer d_dl.free();
+        const d_loss = try DevBuf.allocF32(rows); defer d_loss.free();
+        const d_tgt = try DevBuf.allocI32(rows); defer d_tgt.free();
+        try d_logits.uploadF32(logits); try d_dl.zero(); try d_tgt.uploadI32(&targets);
+        db.ceChunk(d_dl.f32Ptr()[0..dl_ref.len], d_loss.f32Ptr()[0..rows], d_logits.f32Ptr()[0..logits.len], d_tgt.i32Ptr()[0..rows], rows, vocab);
+        const losses_got = try a.alloc(f32, rows);
+        try d_loss.downloadF32(losses_got);
+        H.check(losses_ref, losses_got, 1e-4);
+    }
+    // 1d) GDN 真实头数维度前向链
+    {
+        const tokens = 4;
+        const nk = 16;
+        const nv = 16;
+        const kd = 128;
+        const vd = 128;
+        const kqd = nk * kd;
+        const vdim = nv * vd;
+        const cd = 2 * kqd + vdim;
+        const qscale = 1.0 / @sqrt(@as(f32, @floatFromInt(kd)));
+        const qkv_raw = try H.alloc(a, tokens * cd, 0.13);
+        const conv_w = try H.alloc(a, cd * 4, 0.27);
+        const a_raw = try H.alloc(a, tokens * nv, 0.31);
+        const b_raw = try H.alloc(a, tokens * nv, 0.43);
+        const ssm_a = try H.alloc(a, nv, 0.57);
+        for (ssm_a) |*v| v.* = -@abs(v.*) - 0.2;
+        const dt_bias = try H.alloc(a, nv, 0.67);
+        const beta_c = try H.zeros(a, tokens * nv);
+        const gamma_c = try H.zeros(a, tokens * nv);
+        const qkv_c = try H.zeros(a, tokens * cd);
+        const pre_c = try H.zeros(a, tokens * cd);
+        const qp_c = try H.zeros(a, tokens * kqd);
+        const kp_c = try H.zeros(a, tokens * kqd);
+        const gout_c = try H.zeros(a, tokens * vdim);
+        cb.gdnGammaBeta(beta_c, gamma_c, a_raw, b_raw, ssm_a, dt_bias, tokens, nv);
+        cb.gdnConvSilu(qkv_c, pre_c, qkv_raw, conv_w, tokens, cd);
+        cb.gdnL2NormQk(qkv_c, qp_c, kp_c, tokens, nk, kd, cd, qscale);
+        cb.gdnRecurrence(gout_c, qkv_c, beta_c, gamma_c, tokens, nk, nv, kd, vd, cd);
+        const d_qkv_raw = try DevBuf.allocF32(qkv_raw.len); defer d_qkv_raw.free();
+        const d_conv_w = try DevBuf.allocF32(conv_w.len); defer d_conv_w.free();
+        const d_a = try DevBuf.allocF32(a_raw.len); defer d_a.free();
+        const d_b = try DevBuf.allocF32(b_raw.len); defer d_b.free();
+        const d_sa = try DevBuf.allocF32(nv); defer d_sa.free();
+        const d_db = try DevBuf.allocF32(nv); defer d_db.free();
+        const d_beta = try DevBuf.allocF32(tokens * nv); defer d_beta.free();
+        const d_gamma = try DevBuf.allocF32(tokens * nv); defer d_gamma.free();
+        const d_qkv = try DevBuf.allocF32(tokens * cd); defer d_qkv.free();
+        const d_pre = try DevBuf.allocF32(tokens * cd); defer d_pre.free();
+        const d_qp = try DevBuf.allocF32(tokens * kqd); defer d_qp.free();
+        const d_kp = try DevBuf.allocF32(tokens * kqd); defer d_kp.free();
+        const d_gout = try DevBuf.allocF32(tokens * vdim); defer d_gout.free();
+        try d_qkv_raw.uploadF32(qkv_raw); try d_conv_w.uploadF32(conv_w);
+        try d_a.uploadF32(a_raw); try d_b.uploadF32(b_raw);
+        try d_sa.uploadF32(ssm_a); try d_db.uploadF32(dt_bias);
+        db.gdnGammaBeta(d_beta.f32Ptr()[0 .. tokens * nv], d_gamma.f32Ptr()[0 .. tokens * nv], d_a.f32Ptr()[0..a_raw.len], d_b.f32Ptr()[0..b_raw.len], d_sa.f32Ptr()[0..nv], d_db.f32Ptr()[0..nv], tokens, nv);
+        db.gdnConvSilu(d_qkv.f32Ptr()[0 .. tokens * cd], d_pre.f32Ptr()[0 .. tokens * cd], d_qkv_raw.f32Ptr()[0..qkv_raw.len], d_conv_w.f32Ptr()[0..conv_w.len], tokens, cd);
+        db.gdnL2NormQk(d_qkv.f32Ptr()[0 .. tokens * cd], d_qp.f32Ptr()[0 .. tokens * kqd], d_kp.f32Ptr()[0 .. tokens * kqd], tokens, nk, kd, cd, qscale);
+        db.gdnRecurrence(d_gout.f32Ptr()[0 .. tokens * vdim], d_qkv.f32Ptr()[0 .. tokens * cd], d_beta.f32Ptr()[0 .. tokens * nv], d_gamma.f32Ptr()[0 .. tokens * nv], tokens, nk, nv, kd, vd, cd);
+        const tmp_cd = try a.alloc(f32, tokens * cd);
+        const tmp_vd = try a.alloc(f32, tokens * vdim);
+        try d_qkv.downloadF32(tmp_cd);
+        H.check(qkv_c, tmp_cd, 1e-4);
+        try d_gout.downloadF32(tmp_vd);
+        H.check(gout_c, tmp_vd, 2e-4);
+    }
+    // 1e) 注意力 hd=256 前向
+    {
+        const rows = 4;
+        const heads = 8;
+        const kv_heads = 2;
+        const hd = 256;
+        const qd = heads * hd;
+        const kvd = kv_heads * hd;
+        const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+        const q = try H.alloc(a, rows * qd, 0.11);
+        const gate = try H.alloc(a, rows * qd, 0.23);
+        const k = try H.alloc(a, rows * kvd, 0.37);
+        const v = try H.alloc(a, rows * kvd, 0.41);
+        const gout_ref = try H.zeros(a, rows * qd);
+        cb.attnForward(gout_ref, q, gate, k, v, rows, 0, rows, heads, kv_heads, hd, scale);
+        const d_q = try DevBuf.allocF32(q.len); defer d_q.free();
+        const d_g = try DevBuf.allocF32(gate.len); defer d_g.free();
+        const d_k = try DevBuf.allocF32(k.len); defer d_k.free();
+        const d_v = try DevBuf.allocF32(v.len); defer d_v.free();
+        const d_o = try DevBuf.allocF32(gout_ref.len); defer d_o.free();
+        try d_q.uploadF32(q); try d_g.uploadF32(gate); try d_k.uploadF32(k); try d_v.uploadF32(v);
+        db.attnForward(d_o.f32Ptr()[0..gout_ref.len], d_q.f32Ptr()[0..q.len], d_g.f32Ptr()[0..gate.len], d_k.f32Ptr()[0..k.len], d_v.f32Ptr()[0..v.len], rows, 0, rows, heads, kv_heads, hd, scale);
+        const got = try a.alloc(f32, gout_ref.len);
+        try d_o.downloadF32(got);
+        H.check(gout_ref, got, 1e-4);
+    }
+
+    // 2) rmsNorm / swiglu / mulSilu / rope / deinterleave / embedGather
+    {
+        const rows = 2;
+        const n = 6;
+        const x = try H.alloc(a, rows * n, 0.15);
+        const w = try H.alloc(a, n, 0.25);
+        const out_ref = try H.zeros(a, rows * n);
+        const out_got = try H.zeros(a, rows * n);
+        cb.rmsNorm(out_ref, x, w, rows, n, 1e-5);
+        const d_x = try DevBuf.allocF32(x.len); defer d_x.free();
+        const d_w = try DevBuf.allocF32(w.len); defer d_w.free();
+        const d_o = try DevBuf.allocF32(out_got.len); defer d_o.free();
+        try d_x.uploadF32(x); try d_w.uploadF32(w);
+        db.rmsNorm(d_o.f32Ptr()[0..out_got.len], d_x.f32Ptr()[0..x.len], d_w.f32Ptr()[0..w.len], rows, n, 1e-5);
+        try d_o.downloadF32(out_got);
+        H.check(out_ref, out_got, 1e-5);
+    }
+    {
+        const n = 10;
+        const gate = try H.alloc(a, n, 0.35);
+        const up = try H.alloc(a, n, 0.45);
+        const gate_ref = try a.dupe(f32, gate);
+        cb.swiglu(gate_ref, up, n);
+        const dg = try DevBuf.allocF32(n); defer dg.free();
+        const du = try DevBuf.allocF32(n); defer du.free();
+        try dg.uploadF32(gate); try du.uploadF32(up);
+        db.swiglu(dg.f32Ptr()[0..n], du.f32Ptr()[0..n], n);
+        const got = try a.alloc(f32, n);
+        try dg.downloadF32(got);
+        H.check(gate_ref, got, 1e-5);
+    }
+    {
+        const n = 10;
+        const x = try H.alloc(a, n, 0.15);
+        const gate = try H.alloc(a, n, 0.65);
+        const out_ref = try H.zeros(a, n);
+        cb.mulSilu(out_ref, x, gate, n);
+        const dx = try DevBuf.allocF32(n); defer dx.free();
+        const dgt = try DevBuf.allocF32(n); defer dgt.free();
+        const dout = try DevBuf.allocF32(n); defer dout.free();
+        try dx.uploadF32(x); try dgt.uploadF32(gate);
+        db.mulSilu(dout.f32Ptr()[0..n], dx.f32Ptr()[0..x.len], dgt.f32Ptr()[0..gate.len], n);
+        const got = try a.alloc(f32, n);
+        try dout.downloadF32(got);
+        H.check(out_ref, got, 1e-5);
+    }
+    {
+        const tokens = 3;
+        const heads = 2;
+        const hd = 8;
+        const rotary_dim = 4;
+        const x = try H.alloc(a, tokens * heads * hd, 0.25);
+        const x_ref = try a.dupe(f32, x);
+        cb.ropeNeoxRows(x_ref, tokens, heads, hd, rotary_dim, 1, 10000.0);
+        const d_x = try DevBuf.allocF32(x.len); defer d_x.free();
+        try d_x.uploadF32(x);
+        db.ropeNeoxRows(d_x.f32Ptr()[0..x.len], tokens, heads, hd, rotary_dim, 1, 10000.0);
+        const got = try a.alloc(f32, x.len);
+        try d_x.downloadF32(got);
+        H.check(x_ref, got, 1e-4);
+    }
+    {
+        const tokens = 2;
+        const heads = 2;
+        const hd = 4;
+        const qd = heads * hd;
+        const qg = try H.alloc(a, tokens * 2 * qd, 0.55);
+        const q_ref = try H.zeros(a, tokens * qd);
+        const g_ref = try H.zeros(a, tokens * qd);
+        cb.deinterleaveQg(q_ref, g_ref, qg, tokens, heads, hd);
+        const dqg = try DevBuf.allocF32(qg.len); defer dqg.free();
+        const dq = try DevBuf.allocF32(qd * tokens); defer dq.free();
+        const dgt = try DevBuf.allocF32(qd * tokens); defer dgt.free();
+        try dqg.uploadF32(qg);
+        db.deinterleaveQg(dq.f32Ptr()[0 .. tokens * qd], dgt.f32Ptr()[0 .. tokens * qd], dqg.f32Ptr()[0..qg.len], tokens, heads, hd);
+        const q_got = try a.alloc(f32, tokens * qd);
+        const g_got = try a.alloc(f32, tokens * qd);
+        try dq.downloadF32(q_got); try dgt.downloadF32(g_got);
+        H.check(q_ref, q_got, 1e-6);
+        H.check(g_ref, g_got, 1e-6);
+        // interleave 反向组装
+        const qg_ref = try H.zeros(a, tokens * 2 * qd);
+        cb.interleaveQg(qg_ref, q_ref, g_ref, tokens, heads, hd);
+        db.interleaveQg(dqg.f32Ptr()[0..qg.len], dq.f32Ptr()[0 .. tokens * qd], dgt.f32Ptr()[0 .. tokens * qd], tokens, heads, hd);
+        try dqg.downloadF32(qg);
+        H.check(qg_ref, qg, 1e-6);
+    }
+    {
+        const vocab = 4;
+        const hidden = 6;
+        const ids = [_]usize{ 2, 0, 2 };
+        const emb = try H.alloc(a, vocab * hidden, 0.75);
+        const out_ref = try H.zeros(a, ids.len * hidden);
+        cb.embedGather(out_ref, emb, &ids, hidden);
+        const d_emb = try DevBuf.allocF32(emb.len); defer d_emb.free();
+        const d_out = try DevBuf.allocF32(out_ref.len); defer d_out.free();
+        try d_emb.uploadF32(emb);
+        db.embedGather(d_out.f32Ptr()[0..out_ref.len], d_emb.f32Ptr()[0..emb.len], &ids, hidden);
+        const got = try a.alloc(f32, out_ref.len);
+        try d_out.downloadF32(got);
+        H.check(out_ref, got, 1e-6);
+    }
 }

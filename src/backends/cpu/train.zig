@@ -86,6 +86,10 @@ fn opSum(_: *anyopaque, x: []const f32) f64 {
     return total;
 }
 
+fn opSetTargets(_: *anyopaque, targets: []c_int, ids: []const usize, offset: usize) void {
+    for (targets, 0..) |*t, i| t.* = @intCast(ids[offset + i]);
+}
+
 fn opDequantRow(_: *anyopaque, dst: []f32, row: *const gguf.QuantRow, row_index: usize) void {
     backend_cpu.dequantRowInto(dst, row.*, row_index);
 }
@@ -478,6 +482,7 @@ const ops_table = train_ops.TrainOps{
     .scale = opScale,
     .sum = opSum,
     .embedGather = opEmbedGather,
+    .setTargets = opSetTargets,
     .dequantRow = opDequantRow,
     .linearForward = opLinearForward,
     .linearBackwardAdd = opLinearBackwardAdd,

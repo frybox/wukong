@@ -566,8 +566,9 @@ static __global__ void k_train_gdn_gamma_beta(float *__restrict__ beta, float *_
                                               const float *__restrict__ a_raw,
                                               const float *__restrict__ b_raw,
                                               const float *__restrict__ ssm_a,
-                                              const float *__restrict__ dt_bias, int nv) {
+                                              const float *__restrict__ dt_bias, int tokens, int nv) {
     const int idx = (int)((size_t)blockIdx.x * (size_t)blockDim.x + threadIdx.x);
+    if (idx >= tokens * nv) return;
     const int hh = idx % nv;
     const float x = a_raw[idx] + dt_bias[hh];
     const float sp = x > 20.0f ? x : log1pf(expf(x));
@@ -583,7 +584,7 @@ extern "C" int wk_train_gdn_gamma_beta_f32(float *beta, float *gamma, const floa
     const int blocks = (n + kTrainThreads - 1) / kTrainThreads;
     k_train_gdn_gamma_beta<<<blocks, kTrainThreads, 0, (cudaStream_t)stream>>>(beta, gamma, a_raw,
                                                                                b_raw, ssm_a, dt_bias,
-                                                                               nv);
+                                                                               tokens, nv);
     return (int)cudaGetLastError();
 }
 
@@ -936,5 +937,67 @@ extern "C" int wk_train_gdn_build_dqkv_f32(float *dqkv, const float *dq, const f
     const int blocks = (int)((total + kTrainThreads - 1) / kTrainThreads);
     k_train_gdn_build_dqkv<<<blocks, kTrainThreads, 0, (cudaStream_t)stream>>>(dqkv, dq, dk, dv,
                                                                                tokens, kqd, vdim, cd);
+    return (int)cudaGetLastError();
+}
+
+// ---------------------------------------------------------------------------
+// 其余训练小算子：interleave_qg、mulSilu 前向/反向
+// ---------------------------------------------------------------------------
+
+static __global__ void k_train_interleave_qg(float *__restrict__ qg, const float *__restrict__ q,
+                                             const float *__restrict__ gate, int heads, int hd) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int qd = heads * hd;
+    const float *qt = q + (size_t)t * qd + (size_t)h * hd;
+    const float *gt = gate + (size_t)t * qd + (size_t)h * hd;
+    float *dst = qg + (size_t)t * 2 * qd + (size_t)h * 2 * hd;
+    for (int i = threadIdx.x; i < hd; i += blockDim.x) {
+        dst[i] = qt[i];
+        dst[hd + i] = gt[i];
+    }
+}
+
+extern "C" int wk_train_interleave_qg_f32(float *qg, const float *q, const float *gate, int tokens,
+                                          int heads, int hd, void *stream) {
+    if (tokens <= 0 || heads <= 0 || hd <= 0) return (int)cudaSuccess;
+    dim3 grid((unsigned)heads, (unsigned)tokens);
+    k_train_interleave_qg<<<grid, 128, 0, (cudaStream_t)stream>>>(qg, q, gate, heads, hd);
+    return (int)cudaGetLastError();
+}
+
+static __global__ void k_train_mul_silu(float *__restrict__ out, const float *__restrict__ x,
+                                        const float *__restrict__ gate, int n) {
+    const int i = (int)((size_t)blockIdx.x * (size_t)blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    const float g = gate[i];
+    out[i] = x[i] * (g / (1.0f + expf(-g)));
+}
+
+extern "C" int wk_train_mul_silu_f32(float *out, const float *x, const float *gate, int n,
+                                     void *stream) {
+    if (n <= 0) return (int)cudaSuccess;
+    const int blocks = (n + kTrainThreads - 1) / kTrainThreads;
+    k_train_mul_silu<<<blocks, kTrainThreads, 0, (cudaStream_t)stream>>>(out, x, gate, n);
+    return (int)cudaGetLastError();
+}
+
+static __global__ void k_train_mul_silu_bwd(float *__restrict__ dx, float *__restrict__ dgate,
+                                            const float *__restrict__ dy, const float *__restrict__ x,
+                                            const float *__restrict__ gate, int n) {
+    const int i = (int)((size_t)blockIdx.x * (size_t)blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    const float g = gate[i];
+    const float s = 1.0f / (1.0f + expf(-g));
+    dx[i] = dy[i] * (g * s);
+    dgate[i] = dy[i] * x[i] * s * (1.0f + g * (1.0f - s));
+}
+
+extern "C" int wk_train_mul_silu_bwd_f32(float *dx, float *dgate, const float *dy,
+                                         const float *x, const float *gate, int n, void *stream) {
+    if (n <= 0) return (int)cudaSuccess;
+    const int blocks = (n + kTrainThreads - 1) / kTrainThreads;
+    k_train_mul_silu_bwd<<<blocks, kTrainThreads, 0, (cudaStream_t)stream>>>(dx, dgate, dy, x, gate,
+                                                                            n);
     return (int)cudaGetLastError();
 }

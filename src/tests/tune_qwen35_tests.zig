@@ -1223,3 +1223,44 @@ test "LoRA 层训练冒烟：前向/反向与 AdamW 闭环（经后端）" {
     try std.testing.expect(last < first);
     try std.testing.expect(last < first * 0.5);
 }
+
+test "CUDA 后端整模型前向/反向与 CPU 对拍（小模型）" {
+    const cuda_train = @import("../backends/cuda/train.zig");
+    if (!cuda_train.cuda_linked or !cuda_train.deviceAvailable()) return;
+    var arena_c = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_c.deinit();
+    const ac = arena_c.allocator();
+    const data = try buildTestGguf(ac);
+    var cpu = cpu_train.Backend.init(ac);
+    const bc = cpu.trainBackend();
+    var model_c = try load(bc, data, .{ .rank = 2, .alpha = 4.0, .seed = 7 });
+    const ids = [_]usize{ 1, 3, 0, 4 };
+    const tokens = ids.len;
+    var cache_c = try Cache.init(bc, tokens, &model_c);
+    const loss_c = forward(bc, &model_c, &ids, &cache_c, tokens);
+    var grads_c = try buildGrads(bc, tokens, &model_c);
+    backward(bc, &model_c, &ids, &cache_c, &grads_c, tokens);
+
+    var arena_g = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_g.deinit();
+    const ag = arena_g.allocator();
+    var gpu = try cuda_train.Backend.init(ag);
+    defer gpu.deinit();
+    const bg = gpu.trainBackend();
+    var model_g = try load(bg, data, .{ .rank = 2, .alpha = 4.0, .seed = 7 });
+    var cache_g = try Cache.init(bg, tokens, &model_g);
+    const loss_g = forward(bg, &model_g, &ids, &cache_g, tokens);
+    var grads_g = try buildGrads(bg, tokens, &model_g);
+    backward(bg, &model_g, &ids, &cache_g, &grads_g, tokens);
+
+    try std.testing.expectApproxEqAbs(loss_c, loss_g, 2e-3);
+    const g_c = grads_c.layers[0].block.gdn.dB_qkv;
+    const g_g_host = try ag.alloc(f32, g_c.len);
+    bg.download(g_g_host, grads_g.layers[0].block.gdn.dB_qkv);
+    for (g_c, g_g_host) |r, g| {
+        if (@abs(r - g) > 2e-2 * @max(1.0, @abs(r))) {
+            std.debug.print("grad mismatch ref={d} got={d}\n", .{ r, g });
+            return error.GradMismatch;
+        }
+    }
+}
