@@ -452,70 +452,6 @@ fn buildTestGguf(alloc: Allocator) ![]u8 {
     return try out.toOwnedSlice(alloc);
 }
 
-const TestGrads = struct {
-    d_emb: []f32,
-    layers: []model_train.LayerGrads,
-};
-
-fn allocGrads(alloc: Allocator, tokens: usize, model: *const model_train.Model) !TestGrads {
-    const layers = try alloc.alloc(model_train.LayerGrads, model.layers.len);
-    for (model.layers, 0..) |layer, li| {
-        switch (layer.block) {
-            .gdn => |b| {
-                layers[li] = .{
-                    .block = .{ .gdn = .{
-                        .dx = try alloc.alloc(f32, tokens * model.hidden),
-                        .dA_qkv = try alloc.alloc(f32, b.lora_qkv.rank * model.hidden),
-                        .dB_qkv = try alloc.alloc(f32, b.convDim() * b.lora_qkv.rank),
-                        .dA_gate = try alloc.alloc(f32, b.lora_gate.rank * model.hidden),
-                        .dB_gate = try alloc.alloc(f32, b.valueDim() * b.lora_gate.rank),
-                        .dA_alpha = try alloc.alloc(f32, b.lora_alpha.rank * model.hidden),
-                        .dB_alpha = try alloc.alloc(f32, b.nv * b.lora_alpha.rank),
-                        .dA_beta = try alloc.alloc(f32, b.lora_beta.rank * model.hidden),
-                        .dB_beta = try alloc.alloc(f32, b.nv * b.lora_beta.rank),
-                        .dA_out = try alloc.alloc(f32, b.lora_out.rank * b.valueDim()),
-                        .dB_out = try alloc.alloc(f32, model.hidden * b.lora_out.rank),
-                    } },
-                    .mlp = .{
-                        .dx = try alloc.alloc(f32, tokens * model.hidden),
-                        .dA_gate = try alloc.alloc(f32, layer.mlp.lora_gate.rank * model.hidden),
-                        .dB_gate = try alloc.alloc(f32, layer.mlp.ff * layer.mlp.lora_gate.rank),
-                        .dA_up = try alloc.alloc(f32, layer.mlp.lora_up.rank * model.hidden),
-                        .dB_up = try alloc.alloc(f32, layer.mlp.ff * layer.mlp.lora_up.rank),
-                        .dA_down = try alloc.alloc(f32, layer.mlp.lora_down.rank * layer.mlp.ff),
-                        .dB_down = try alloc.alloc(f32, model.hidden * layer.mlp.lora_down.rank),
-                    },
-                };
-            },
-            .attn => |b| {
-                layers[li] = .{
-                    .block = .{ .attn = .{
-                        .dx = try alloc.alloc(f32, tokens * model.hidden),
-                        .dA_q = try alloc.alloc(f32, b.lora_q.rank * model.hidden),
-                        .dB_q = try alloc.alloc(f32, 2 * b.qDim() * b.lora_q.rank),
-                        .dA_k = try alloc.alloc(f32, b.lora_k.rank * model.hidden),
-                        .dB_k = try alloc.alloc(f32, b.kvDim() * b.lora_k.rank),
-                        .dA_v = try alloc.alloc(f32, b.lora_v.rank * model.hidden),
-                        .dB_v = try alloc.alloc(f32, b.kvDim() * b.lora_v.rank),
-                        .dA_out = try alloc.alloc(f32, b.lora_out.rank * b.qDim()),
-                        .dB_out = try alloc.alloc(f32, model.hidden * b.lora_out.rank),
-                    } },
-                    .mlp = .{
-                        .dx = try alloc.alloc(f32, tokens * model.hidden),
-                        .dA_gate = try alloc.alloc(f32, layer.mlp.lora_gate.rank * model.hidden),
-                        .dB_gate = try alloc.alloc(f32, layer.mlp.ff * layer.mlp.lora_gate.rank),
-                        .dA_up = try alloc.alloc(f32, layer.mlp.lora_up.rank * model.hidden),
-                        .dB_up = try alloc.alloc(f32, layer.mlp.ff * layer.mlp.lora_up.rank),
-                        .dA_down = try alloc.alloc(f32, layer.mlp.lora_down.rank * layer.mlp.ff),
-                        .dB_down = try alloc.alloc(f32, model.hidden * layer.mlp.lora_down.rank),
-                    },
-                };
-            },
-        }
-    }
-    return .{ .d_emb = try alloc.alloc(f32, model.vocab * model.hidden), .layers = layers };
-}
-
 test "加载 Qwen3.5 GGUF：结构与前向/反向数值正确" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -535,9 +471,8 @@ test "加载 Qwen3.5 GGUF：结构与前向/反向数值正确" {
     var cache = try model_train.Cache.init(alloc, tokens, &model);
     const loss = try model_train.forward(&model, alloc, &ids, &cache, tokens);
     try std.testing.expect(std.math.isFinite(loss) and loss > 0);
-    const grads = try allocGrads(alloc, tokens, &model);
-    var grads_model: model_train.Grads = .{ .d_emb = grads.d_emb, .layers = grads.layers };
-    try model_train.backward(&model, alloc, &ids, &cache, &grads_model, tokens);
+    var grads = try model_train.buildGrads(alloc, tokens, &model);
+    try model_train.backward(&model, alloc, &ids, &cache, &grads, tokens);
     var any = false;
     for (grads.d_emb) |v| {
         if (v != 0) any = true;

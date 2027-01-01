@@ -235,6 +235,66 @@ fn zeroLayerGrads(lg: *LayerGrads) void {
     zeroSlices(&.{ lg.mlp.dx, lg.mlp.dA_gate, lg.mlp.dB_gate, lg.mlp.dA_up, lg.mlp.dB_up, lg.mlp.dA_down, lg.mlp.dB_down });
 }
 
+/// 按模型结构分配梯度张量（与 `Cache.init` 对偶）。调用方负责回收分配器。
+pub fn buildGrads(alloc: Allocator, tokens: usize, model: *const Model) !Grads {
+    const layers = try alloc.alloc(LayerGrads, model.layers.len);
+    for (model.layers, 0..) |layer, li| {
+        switch (layer.block) {
+            .gdn => |b| {
+                layers[li] = .{
+                    .block = .{ .gdn = .{
+                        .dx = try alloc.alloc(f32, tokens * model.hidden),
+                        .dA_qkv = try alloc.alloc(f32, b.lora_qkv.rank * model.hidden),
+                        .dB_qkv = try alloc.alloc(f32, b.convDim() * b.lora_qkv.rank),
+                        .dA_gate = try alloc.alloc(f32, b.lora_gate.rank * model.hidden),
+                        .dB_gate = try alloc.alloc(f32, b.valueDim() * b.lora_gate.rank),
+                        .dA_alpha = try alloc.alloc(f32, b.lora_alpha.rank * model.hidden),
+                        .dB_alpha = try alloc.alloc(f32, b.nv * b.lora_alpha.rank),
+                        .dA_beta = try alloc.alloc(f32, b.lora_beta.rank * model.hidden),
+                        .dB_beta = try alloc.alloc(f32, b.nv * b.lora_beta.rank),
+                        .dA_out = try alloc.alloc(f32, b.lora_out.rank * b.valueDim()),
+                        .dB_out = try alloc.alloc(f32, model.hidden * b.lora_out.rank),
+                    } },
+                    .mlp = .{
+                        .dx = try alloc.alloc(f32, tokens * model.hidden),
+                        .dA_gate = try alloc.alloc(f32, layer.mlp.lora_gate.rank * model.hidden),
+                        .dB_gate = try alloc.alloc(f32, layer.mlp.ff * layer.mlp.lora_gate.rank),
+                        .dA_up = try alloc.alloc(f32, layer.mlp.lora_up.rank * model.hidden),
+                        .dB_up = try alloc.alloc(f32, layer.mlp.ff * layer.mlp.lora_up.rank),
+                        .dA_down = try alloc.alloc(f32, layer.mlp.lora_down.rank * layer.mlp.ff),
+                        .dB_down = try alloc.alloc(f32, model.hidden * layer.mlp.lora_down.rank),
+                    },
+                };
+            },
+            .attn => |b| {
+                layers[li] = .{
+                    .block = .{ .attn = .{
+                        .dx = try alloc.alloc(f32, tokens * model.hidden),
+                        .dA_q = try alloc.alloc(f32, b.lora_q.rank * model.hidden),
+                        .dB_q = try alloc.alloc(f32, 2 * b.qDim() * b.lora_q.rank),
+                        .dA_k = try alloc.alloc(f32, b.lora_k.rank * model.hidden),
+                        .dB_k = try alloc.alloc(f32, b.kvDim() * b.lora_k.rank),
+                        .dA_v = try alloc.alloc(f32, b.lora_v.rank * model.hidden),
+                        .dB_v = try alloc.alloc(f32, b.kvDim() * b.lora_v.rank),
+                        .dA_out = try alloc.alloc(f32, b.lora_out.rank * b.qDim()),
+                        .dB_out = try alloc.alloc(f32, model.hidden * b.lora_out.rank),
+                    } },
+                    .mlp = .{
+                        .dx = try alloc.alloc(f32, tokens * model.hidden),
+                        .dA_gate = try alloc.alloc(f32, layer.mlp.lora_gate.rank * model.hidden),
+                        .dB_gate = try alloc.alloc(f32, layer.mlp.ff * layer.mlp.lora_gate.rank),
+                        .dA_up = try alloc.alloc(f32, layer.mlp.lora_up.rank * model.hidden),
+                        .dB_up = try alloc.alloc(f32, layer.mlp.ff * layer.mlp.lora_up.rank),
+                        .dA_down = try alloc.alloc(f32, layer.mlp.lora_down.rank * layer.mlp.ff),
+                        .dB_down = try alloc.alloc(f32, model.hidden * layer.mlp.lora_down.rank),
+                    },
+                };
+            },
+        }
+    }
+    return .{ .d_emb = try alloc.alloc(f32, model.vocab * model.hidden), .layers = layers };
+}
+
 fn makeWeights(alloc: Allocator, rnd: *std.Random, n: usize) ![]f32 {
     const v = try alloc.alloc(f32, n);
     for (v) |*p| p.* = (rnd.float(f32) * 2.0 - 1.0) * 0.1;
