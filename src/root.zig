@@ -41,6 +41,7 @@ pub const tune_adamw = @import("tune/adamw.zig");
 pub const tune_mlp = @import("tune/mlp_train.zig");
 pub const tune_attn = @import("tune/attn_train.zig");
 pub const tune_gdn = @import("tune/gdn_train.zig");
+pub const tune_model = @import("tune/model_train.zig");
 pub const pool = @import("backends/cpu/pool.zig");
 pub const spec_rollback = @import("spec_rollback.zig");
 /// 显式计算图（XG）：宿主侧的图状态机与 `xd.cu` op 表的 Zig 声明。
@@ -82,6 +83,7 @@ test {
     _ = @import("tune/mlp_train.zig");
     _ = @import("tune/attn_train.zig");
     _ = @import("tune/gdn_train.zig");
+    _ = @import("tune/model_train.zig");
 }
 
 test {
