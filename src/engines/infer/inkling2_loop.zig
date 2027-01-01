@@ -1,8 +1,8 @@
 //! Inkling 2 循环文本解码器。层访问和消息库顺序对应 inkling2-loop.cpp 的 build_arch_graph。
 const std = @import("std");
-const gguf = @import("../gguf.zig");
-const model_source = @import("../model_source.zig");
-const backend = @import("../backend.zig");
+const gguf = @import("../../gguf.zig");
+const model_source = @import("../../model_source.zig");
+const backend = @import("../../backend.zig");
 const ops = backend.host_ops;
 const dspark = @import("drafts/dspark.zig");
 const shared = @import("common.zig");
@@ -202,7 +202,7 @@ pub const Engine = struct {
     draft: ?dspark.Model,
     draft_max: usize,
     kv_type: backend.KvType,
-    sampler: @import("../sampler.zig").Sampler = undefined,
+    sampler: @import("../../sampler.zig").Sampler = undefined,
     d: usize,
     hd: usize,
     rd: usize,
@@ -880,7 +880,7 @@ const GraphSession = struct {
         const states = try tmp.alloc(GraphState, visits);
         // 相对注意力的分片临时区随批宽和上下文长度的乘积增长。
         const batch_limit = @max(1, 704 * @as(usize, Engine.max_seq) / @max(capacity, Engine.max_seq));
-        const batch: usize = if (@import("../process_env.zig").get("WUKONG_NO_BATCH") != null) 1 else @min(batch_limit, prompt.len);
+        const batch: usize = if (@import("../../process_env.zig").get("WUKONG_NO_BATCH") != null) 1 else @min(batch_limit, prompt.len);
         const max = if (e.draft) |m| @min(e.draft_max, m.block - 1) else 0;
         var history_len: usize = 0;
         for (0..visits) |i| history_len += 2 * (e.taps - 1) * (e.layers[e.layerVisit(i).layer].kv * e.hd + e.d);

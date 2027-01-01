@@ -19,8 +19,8 @@
 | 阶段 | 目标 | 主要交付 | 状态 |
 | --- | --- | --- | --- |
 | M0 | 文档与接口冻结 | 产品方向、需求、设计、计划；wukong/女娲契约更新 | 已按 2026-12-16 确认结果更新，待评审 |
-| M1 | Adapter 推理旁路 | adapter GGUF 读写/校验、`--adapter`、零 adapter 等价、切换/回滚基础、能力清单 | 未开始 |
-| M2 | 训练底座与反向算子 | LoRA/AdamW/dropout、分块 CE、checkpoint、0.8B 级数值对拍与过拟合 | 未开始 |
+| M1 | Adapter 推理旁路 | adapter GGUF 读写/校验、`--adapter`、零 adapter 等价、切换/回滚基础、能力清单 | 基本完成：adapter 读写/校验、`--adapter`（qwen35）、CUDA LoRA 旁路与图失效、活动指针管理已实现；`caps` 训练能力声明待 M2 收尾更新 |
+| M2 | 训练底座与反向算子 | LoRA/AdamW/dropout、分块 CE、checkpoint、0.8B 级数值对拍与过拟合 | CPU 参考路径已跑通（前向/反向/AdamW/分块 CE/导出 adapter、0.8B 冒烟）；CUDA 训练内核完成通用算子与注意力，GDN 与整模型驱动进行中；dropout/checkpoint 未做 |
 | M3 | 数据反馈与评测闭环 | 事件采集、过滤 manifest、`tune`/`eval`、门禁、原子切换、与女娲联调 | 未开始 |
 | M4 | Qwen3.8-27B 24 GB 正式目标 | GDN 反向、全层/选定层 LoRA、24 GB 显存与性能基准、自动闭环实跑 | 未开始 |
 | M5a | Qwen4-35B-A3B | qwen4exp 反向（HC/PLE/GDN/MoE）、SelfForge 风格 Targeted MoE LoRA、专家卸载训练 | 未开始 |

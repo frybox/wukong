@@ -469,7 +469,7 @@ void wk_host_rms_norm_backward(float *dx, const float *x, const float *weight,
     }
 }
 
-// L2Norm 反向（eps 在平方和内部，对应 engines/qwen35.zig 的 l2norm）：
+// L2Norm 反向（eps 在平方和内部，对应 engines/infer/qwen35.zig 的 l2norm）：
 //   forward: y_i = x_i * inv, inv = 1/sqrt(Σx^2+eps)
 //   dx_i = inv*dy_i - inv^3 * x_i * Σ_j(x_j*dy_j)
 void wk_host_l2norm_backward(float *dx, const float *x, const float *dy, int n, float eps) {

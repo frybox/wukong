@@ -466,15 +466,24 @@ KV_scratch          = 训练前释放；单模式串行，不常驻推理 KV
 
 ## 7. 文件布局与工程接入（提案）
 
-保持现有分层：
+分层原则：`backends/` 只放模型无关的后端实现（推理与训练原语）；模型相关代码全部在 `engines/`；
+引擎级公共概念（模型无关、后端无关，如 LoRA 约定、AdamW）也属于 `engines/`；`src/tune/` 只留
+模型无关、后端无关的训练编排（数据、清单、调度等）。
 
 ```text
-src/engines/...            现有模型前向；不把训练策略和模型特定 LoRA 目标硬编码到后端
-src/tune/ 或 src/tuning/   调推编排：adapter 管理、训练任务、数据梳理、清单、调度（新增，规划）
-src/backends/cpu/x86/      新增反向/转置/训练支持内核（C，按 ISA 分层，带标量实现）
-src/backends/cuda/kernels/ 新增反向内核与 C launcher（.cu，登记到 build.zig）
-src/cli/                   新增 caps / tune / eval / adapter 子命令与参数
-src/gguf.zig 或 src/adapter/  GGUF adapter 读写与校验（Zig）
+src/backends/              模型无关的后端实现（推理 + 训练原语）
+  cpu/x86/host_ops.c       CPU 训练/推理内核（C，按 ISA 分层，带标量实现）
+  cpu/train_matmul.zig     CPU 训练原语：dX = dY·Wᵀ 转置乘/量化权重梯度
+  cuda/train.zig           CUDA 训练算子封装（设备缓冲、GEMM 组合、算子接口、GPU 对拍测试）
+  cuda/kernels/train.cu    CUDA 训练内核（cuBLAS 封装、CE、AdamW、反向算子）
+src/engines/               引擎层：模型相关 + 引擎级公共
+  lora.zig                 LoRA 公共约定（几何/scale/初始化；推理 adapter 与训练共用）
+  infer/                   推理引擎（common/qwen3/qwen35/qwen4exp/inkling2_loop/deepseek41/muse_glimmer/drafts）
+  tune/                    训练引擎公共：lora.zig（训练态 Layer）、adamw.zig、mlp.zig（SwiGLU 块）
+    qwen35/                qwen35 训练实现：load.zig、model.zig、attn.zig、gdn.zig
+src/tune/                  模型无关、后端无关的训练编排：数据集/事件梳理、训练循环、清单、调度（M3 起落地）
+src/cli/                   caps / tune / eval / adapter 子命令与参数
+src/adapter.zig            GGUF adapter 读写与校验（Zig）
 tools/ / tests/            反向对拍、过拟合、闭环集成测试和基准脚本
 docs/                      本设计、需求、计划、目录/契约与实测报告
 ```

@@ -9,10 +9,10 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const backend = @import("../backend.zig");
-const backend_cpu = @import("../backends/cpu/backend.zig");
-const host_ops = @import("../backends/cpu/host_ops.zig");
-const gguf = @import("../gguf.zig");
+const backend = @import("../../backend.zig");
+const backend_cpu = @import("backend.zig");
+const host_ops = @import("host_ops.zig");
+const gguf = @import("../../gguf.zig");
 
 /// 向 `out_dx` 累加一批 token 的 `dY · W^T`。
 /// `dy` 布局 [tokens][rows]，`out_dx` 布局 [tokens][cols]；`w` 为
@@ -94,7 +94,7 @@ test "transposeMatvecBatchAdd: IQ3_XXS 打包行与独立 dequant 参照一致" 
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const io = std.testing.io;
-    const quant_dequant = @import("../quant_dequant.zig");
+    const quant_dequant = @import("../../quant_dequant.zig");
     const data = try std.Io.Dir.cwd().readFileAlloc(io, "testdata/udtest/IQ3_XXS.bin", a, .limited(1 << 20));
     const rows = 96;
     const cols = 256;

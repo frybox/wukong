@@ -19,12 +19,12 @@
 //! `cudaMemcpy`/kernel 访问，不依赖本后端登记表）。
 
 const std = @import("std");
-const gguf = @import("../../gguf.zig");
-const model_source = @import("../../model_source.zig");
-const backend = @import("../../backend.zig");
-const backend_cpu = @import("../../backends/cpu/backend.zig");
-const backend_cuda = @import("../../backends/cuda/backend.zig");
-const Sampler = @import("../../sampler.zig").Sampler;
+const gguf = @import("../../../gguf.zig");
+const model_source = @import("../../../model_source.zig");
+const backend = @import("../../../backend.zig");
+const backend_cpu = @import("../../../backends/cpu/backend.zig");
+const backend_cuda = @import("../../../backends/cuda/backend.zig");
+const Sampler = @import("../../../sampler.zig").Sampler;
 
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -92,7 +92,7 @@ pub const Model = struct {
     cfg: Config,
     loaded: *model_source.ModelSource.Loaded,
     exec: Exec,
-    cuda: ?*@import("../../backends/cuda/backend.zig").CudaBackend = null,
+    cuda: ?*@import("../../../backends/cuda/backend.zig").CudaBackend = null,
     cpu: ?*backend_cpu.CpuBackend = null,
     kind: backend.Kind,
     device: i32,
@@ -144,8 +144,8 @@ pub const Model = struct {
             m.exec.setThreads(m.io, if (threads == 0) 1 else threads);
         } else {
             if (comptime !backend.cuda_built) return error.BackendUnavailable;
-            const cb = try a.create(@import("../../backends/cuda/backend.zig").CudaBackend);
-            cb.* = @import("../../backends/cuda/backend.zig").CudaBackend.initWithLoadedOnDeviceReserve(a, loaded, device, 0);
+            const cb = try a.create(@import("../../../backends/cuda/backend.zig").CudaBackend);
+            cb.* = @import("../../../backends/cuda/backend.zig").CudaBackend.initWithLoadedOnDeviceReserve(a, loaded, device, 0);
             if (cb.cu == null) {
                 a.destroy(cb);
                 return error.BackendUnavailable;

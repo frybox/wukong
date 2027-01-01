@@ -3,12 +3,12 @@ const std = @import("std");
 const gguf = @import("gguf.zig");
 const model_source = @import("model_source.zig");
 const backend = @import("backend.zig");
-const qwen3 = @import("engines/qwen3.zig");
-const qwen35 = @import("engines/qwen35.zig");
-const inkling = @import("engines/inkling2_loop.zig");
-const deepseek41 = @import("engines/deepseek41.zig");
-const muse_glimmer = @import("engines/muse_glimmer.zig");
-const common = @import("engines/common.zig");
+const qwen3 = @import("engines/infer/qwen3.zig");
+const qwen35 = @import("engines/infer/qwen35.zig");
+const inkling = @import("engines/infer/inkling2_loop.zig");
+const deepseek41 = @import("engines/infer/deepseek41.zig");
+const muse_glimmer = @import("engines/infer/muse_glimmer.zig");
+const common = @import("engines/infer/common.zig");
 pub const Sampler = @import("sampler.zig").Sampler;
 pub const Architecture = enum { qwen3, qwen35, qwen4exp, inkling2_loop, deepseek41, muse_glimmer };
 
@@ -79,7 +79,7 @@ pub const Options = struct {
 pub const Engine = union(Architecture) {
     qwen3: qwen3.Engine,
     qwen35: qwen35.Engine,
-    qwen4exp: @import("engines/qwen4exp.zig").Engine,
+    qwen4exp: @import("engines/infer/qwen4exp.zig").Engine,
     inkling2_loop: inkling.Engine,
     deepseek41: deepseek41.Engine,
     muse_glimmer: muse_glimmer.Engine,

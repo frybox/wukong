@@ -10,7 +10,7 @@
 // 前向的 RMSNorm / L2Norm / SwiGLU / RoPE 复用已有推理内核（`wk_launch_rmsnorm`、
 // `wk_launch_l2norm`、`wk_launch_swiglu`、`wk_launch_rope_rows_dim`），不在此重复实现。
 // 归约顺序与 glibc 的超越函数和 CPU 参考不同，数值在 f32 容差内一致（对拍测试见
-// src/tune/cuda_train.zig）。
+// src/backends/cuda/train.zig）。
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -365,7 +365,7 @@ extern "C" int wk_train_embed_scatter_add_f32(float *d_emb, const float *dx, con
 // ---------------------------------------------------------------------------
 // 因果 GQA 注意力（含输出 sigmoid 门控）前向/反向
 //
-// 语义与 `wk_host_attn_backward_f32` 及 `tune/attn_train.zig` 的注意力段一致：
+// 语义与 `wk_host_attn_backward_f32` 及 `engines/tune/qwen35/attn.zig` 的注意力段一致：
 //   gout[r,h,j] = sigmoid(gate[r,h,j]) * Σ_{t<=pos0+r} softmax(q[r,h]·k[t,kvh]*scale) v[t,kvh,j]
 // q/gate/gout/dq/dgate 布局 [rows][heads*hd]；k/v 布局 [total_keys][kv_heads*hd]；
 // kvh = h / (heads / kv_heads)。反向：dq/dk/dv 累加（调用方清零），dgate 覆写。

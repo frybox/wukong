@@ -1,13 +1,14 @@
-//! LoRA 低秩层的训练原语（CPU 侧，C 内核驱动）。
+//! LoRA 低秩层的训练态（f32 主权重 A/B + 前向/反向累加）。
 //!
+//! 几何/尺度/初始化约定来自 `engines/lora.zig`（推理与训练共享）；
 //! 前向与推理共用同一 `wk_host_lora_apply_f32`；反向调用
 //! `wk_host_lora_backward_f32`，按 [tokens][in_dim] / [tokens][out_dim] 行布局
-//! 累加 dA、dB 与 dX。权重布局与 `src/adapter.zig` 一致：
-//!   A: [rank][in_dim] 行主序，B: [out_dim][rank] 行主序，scale = alpha / rank。
+//! 累加 dA、dB 与 dX。
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const host_ops = @import("../backends/cpu/host_ops.zig");
+const host_ops = @import("../../backends/cpu/host_ops.zig");
+const lora_common = @import("../lora.zig");
 
 pub const Layer = struct {
     rank: usize,
@@ -20,19 +21,16 @@ pub const Layer = struct {
     /// 初始化 LoRA 参数：A 用小随机值，B 置零（初始增量恒为 0）。
     pub fn init(alloc: Allocator, rank: usize, in_dim: usize, out_dim: usize, alpha: f32, seed: u64) !Layer {
         if (rank == 0 or in_dim == 0 or out_dim == 0) return error.InvalidShape;
-        const a = try alloc.alloc(f32, rank * in_dim);
+        const a = try alloc.alloc(f32, lora_common.aLen(in_dim, rank));
         errdefer alloc.free(a);
-        const b = try alloc.alloc(f32, out_dim * rank);
+        const b = try alloc.alloc(f32, lora_common.bLen(out_dim, rank));
         errdefer alloc.free(b);
-        var prng = std.Random.DefaultPrng.init(seed);
-        const rnd = prng.random();
-        for (a) |*v| v.* = (rnd.float(f32) * 2.0 - 1.0) * 0.02;
-        @memset(b, 0);
+        lora_common.initWeights(a, b, seed);
         return .{
             .rank = rank,
             .in_dim = in_dim,
             .out_dim = out_dim,
-            .scale = alpha / @as(f32, @floatFromInt(rank)),
+            .scale = lora_common.scale(alpha, rank),
             .a = a,
             .b = b,
         };

@@ -1,6 +1,6 @@
 //! 训练侧 CUDA 原语：设备缓冲、cuBLAS 行主序 GEMM 组合与设备训练算子。
 //!
-//! 数值语义与 CPU 参考实现（`backends/cpu/host_ops.zig`、`tune/*_train.zig`）一致；
+//! 数值语义与 CPU 参考实现（`backends/cpu/host_ops.zig`、`engines/tune/qwen35/*.zig`）一致；
 //! 设备内核见 `src/backends/cuda/kernels/train.cu`。仅 `-Dcuda=true` 构建且机器
 //! 有可用 GPU 时可用；CPU-only 构建里所有函数返回 `error.CudaNotAvailable`，
 //! 不会引入 cudart 链接依赖。

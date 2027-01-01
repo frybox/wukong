@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const host_ops = @import("../backends/cpu/host_ops.zig");
+const host_ops = @import("../../backends/cpu/host_ops.zig");
 
 pub const Config = struct {
     lr: f32 = 2e-4,

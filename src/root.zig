@@ -22,27 +22,28 @@ pub const tokenizer = @import("tokenizer/tokenizer.zig");
 pub const engines = struct {
     /// Architecture-neutral driver code (the generation loop and the narrow
     /// contract each engine exposes to it).
-    pub const common = @import("engines/common.zig");
-    pub const qwen4exp = @import("engines/qwen4exp.zig");
-    pub const qwen35 = @import("engines/qwen35.zig");
-    pub const inkling2_loop = @import("engines/inkling2_loop.zig");
-    pub const qwen3 = @import("engines/qwen3.zig");
-    pub const deepseek41 = @import("engines/deepseek41.zig");
-    pub const muse_glimmer = @import("engines/muse_glimmer.zig");
+    pub const common = @import("engines/infer/common.zig");
+    pub const qwen4exp = @import("engines/infer/qwen4exp.zig");
+    pub const qwen35 = @import("engines/infer/qwen35.zig");
+    pub const inkling2_loop = @import("engines/infer/inkling2_loop.zig");
+    pub const qwen3 = @import("engines/infer/qwen3.zig");
+    pub const deepseek41 = @import("engines/infer/deepseek41.zig");
+    pub const muse_glimmer = @import("engines/infer/muse_glimmer.zig");
 };
 pub const engine = @import("engine.zig");
 
 pub const quant_dequant = @import("quant_dequant.zig");
 pub const adapter = @import("adapter.zig");
+pub const lora = @import("engines/lora.zig");
 pub const adapter_store = @import("adapter_store.zig");
-pub const tune_lora = @import("tune/lora.zig");
-pub const tune_matmul = @import("tune/matmul.zig");
-pub const tune_adamw = @import("tune/adamw.zig");
-pub const tune_mlp = @import("tune/mlp_train.zig");
-pub const tune_attn = @import("tune/attn_train.zig");
-pub const tune_gdn = @import("tune/gdn_train.zig");
-pub const tune_model = @import("tune/model_train.zig");
-pub const tune_load_qwen35 = @import("tune/load_qwen35.zig");
+pub const tune_lora = @import("engines/tune/lora.zig");
+pub const tune_matmul = @import("backends/cpu/train_matmul.zig");
+pub const tune_adamw = @import("engines/tune/adamw.zig");
+pub const tune_mlp = @import("engines/tune/mlp.zig");
+pub const tune_attn = @import("engines/tune/qwen35/attn.zig");
+pub const tune_gdn = @import("engines/tune/qwen35/gdn.zig");
+pub const tune_model = @import("engines/tune/qwen35/model.zig");
+pub const tune_load_qwen35 = @import("engines/tune/qwen35/load.zig");
 pub const cuda_train = @import("backends/cuda/train.zig");
 pub const host_ops = @import("backends/cpu/host_ops.zig");
 pub const pool = @import("backends/cpu/pool.zig");
@@ -79,15 +80,16 @@ test {
 
 test {
     _ = @import("adapter.zig");
+    _ = @import("engines/lora.zig");
     _ = @import("adapter_store.zig");
-    _ = @import("tune/lora.zig");
-    _ = @import("tune/matmul.zig");
-    _ = @import("tune/adamw.zig");
-    _ = @import("tune/mlp_train.zig");
-    _ = @import("tune/attn_train.zig");
-    _ = @import("tune/gdn_train.zig");
-    _ = @import("tune/model_train.zig");
-    _ = @import("tune/load_qwen35.zig");
+    _ = @import("engines/tune/lora.zig");
+    _ = @import("backends/cpu/train_matmul.zig");
+    _ = @import("engines/tune/adamw.zig");
+    _ = @import("engines/tune/mlp.zig");
+    _ = @import("engines/tune/qwen35/attn.zig");
+    _ = @import("engines/tune/qwen35/gdn.zig");
+    _ = @import("engines/tune/qwen35/model.zig");
+    _ = @import("engines/tune/qwen35/load.zig");
     _ = @import("backends/cuda/train.zig");
 }
 
@@ -134,8 +136,8 @@ test {
     // The Qwen3 engine's own checks: the architecture gate, the full-head
     // rotary span, and that `applyRope` really rotates past 64 dims (the one
     // difference from Qwen3.5 that `rope64Rows` cannot express).
-    _ = @import("engines/common.zig");
-    _ = @import("engines/qwen3.zig");
+    _ = @import("engines/infer/common.zig");
+    _ = @import("engines/infer/qwen3.zig");
 }
 
 test {
@@ -149,10 +151,10 @@ test {
 // the dequant-on-read attention path (`backend_cpu.attnDecodeKv`) against the
 // f32 reference within each format's element error bound.
 test {
-    _ = @import("engines/inkling2_loop.zig");
-    _ = @import("engines/qwen4exp.zig");
-    _ = @import("engines/deepseek41.zig");
-    _ = @import("engines/muse_glimmer.zig");
+    _ = @import("engines/infer/inkling2_loop.zig");
+    _ = @import("engines/infer/qwen4exp.zig");
+    _ = @import("engines/infer/deepseek41.zig");
+    _ = @import("engines/infer/muse_glimmer.zig");
     _ = @import("backends/relative_attention.zig");
     _ = @import("backends/cuda/row_graph.zig");
     _ = @import("backends/cpu/host_ops.zig");

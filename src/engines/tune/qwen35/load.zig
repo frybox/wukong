@@ -9,14 +9,14 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const backend = @import("../backend.zig");
-const backend_cpu = @import("../backends/cpu/backend.zig");
-const gguf = @import("../gguf.zig");
-const lora = @import("lora.zig");
-const model_train = @import("model_train.zig");
-const attn_train = @import("attn_train.zig");
-const gdn_train = @import("gdn_train.zig");
-const mlp_train = @import("mlp_train.zig");
+const backend = @import("../../../backend.zig");
+const backend_cpu = @import("../../../backends/cpu/backend.zig");
+const gguf = @import("../../../gguf.zig");
+const lora = @import("../lora.zig");
+const model_train = @import("model.zig");
+const attn_train = @import("attn.zig");
+const gdn_train = @import("gdn.zig");
+const mlp_train = @import("../mlp.zig");
 
 pub const LoadError = error{
     MissingMetadata,

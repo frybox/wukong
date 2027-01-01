@@ -21,7 +21,7 @@
 //!     Qwen3_5RMSNorm 家族权重固定加 1，并存储 ssm_a = -A_log.exp()。
 
 const std = @import("std");
-const process_env = @import("../process_env.zig");
+const process_env = @import("../../process_env.zig");
 
 /// `$WUKONG_SPEC_FASTROLLBACK=0`：A/B 切回整段重放。快速路径已是默认，
 /// 因为已验证它与重放逐位一致。
@@ -34,12 +34,12 @@ pub var cudart_debug_rollback = false;
 /// 即弃的设备区域，用来检验 MTP 路径的输出是否依赖于设备分配器的布局（理应不
 /// 依赖）。
 pub var spec_dummy_alloc = false;
-const gguf = @import("../gguf.zig");
-const model_source = @import("../model_source.zig");
-const backend = @import("../backend.zig");
-const adapter_mod = @import("../adapter.zig");
-const backend_cpu = @import("../backends/cpu/backend.zig");
-const sampler = @import("../sampler.zig");
+const gguf = @import("../../gguf.zig");
+const model_source = @import("../../model_source.zig");
+const backend = @import("../../backend.zig");
+const adapter_mod = @import("../../adapter.zig");
+const backend_cpu = @import("../../backends/cpu/backend.zig");
+const sampler = @import("../../sampler.zig");
 const common = @import("common.zig");
 const Io = std.Io;
 
@@ -4406,7 +4406,7 @@ pub const Engine = struct {
     /// 结论（同一个 tap 行在两个构建里数值不同，而该行由完全相同的 prefill
     /// 写到相同的输入上）。`probeRecord` 只是一次 1-thread 发射。
     fn dbgProbeTap(self: *Engine, label: []const u8) void {
-        if (@import("../backends/cuda/cudart.zig").getenv("WUKONG_TAPDBG") == null) return;
+        if (@import("../../backends/cuda/cudart.zig").getenv("WUKONG_TAPDBG") == null) return;
         if (self.tap_hidden.len == 0) return;
         var buf: [4]f32 = @splat(0);
         self.exec.probeRecord(self.specTapPlane(0, 1));
@@ -5477,7 +5477,7 @@ test "gdn prelude: chunk(rows=r) == r single-token steps, conv history included"
     // backend itself uses (`backend_cpu.vGdnPrefillCore` spells the same
     // per-token sequence), imported HERE rather than at module scope: the
     // engine must not depend on a backend module (AGENTS.md §1.1).
-    const ew = @import("../backends/cpu/elementwise.zig");
+    const ew = @import("../../backends/cpu/elementwise.zig");
     const nv = 2;
     const nk = 2;
     const kd = 8;

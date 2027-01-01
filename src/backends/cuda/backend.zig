@@ -1133,7 +1133,7 @@ comptime {
 /// 只有真正出现过的 k 会录。上限取 `spec_verify_rows`（引擎侧同名常量），
 /// 这与 `ctl_tokens` 是同一个上界。
 ///
-/// 槽号必须和 `engines/qwen35.zig` 的 `graph_slot_*` 一致（引擎算出来传进来，
+/// 槽号必须和 `engines/infer/qwen35.zig` 的 `graph_slot_*` 一致（引擎算出来传进来，
 /// 后端只做边界检查）。
 const graph_slot_count: usize = 2 + graph_slot_verify_max;
 
@@ -8700,7 +8700,7 @@ pub const CudaBackend = struct {
     /// on this backend `x` is a DEVICE address, so the CPU path dereferences
     /// device memory and dies without a stack trace.  Refusing loudly is the
     /// only honest option until a device kernel exists -- and the engine that
-    /// needs it (`engines/qwen3.zig`, full-head rotation) is CPU-verified, so
+    /// needs it (`engines/infer/qwen3.zig`, full-head rotation) is CPU-verified, so
     /// a clear error is strictly better than a segfault.
     ///
     /// To implement: a `k_rope_rows` kernel taking `(x, rows, heads, hd,

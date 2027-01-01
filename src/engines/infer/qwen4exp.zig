@@ -1,14 +1,14 @@
 //! Qwen4 MoE 与 Flash-Next 的 GGUF 文本主干，对应 llama.cpp 的 qwen4exp.cpp。
 const std = @import("std");
-const gguf = @import("../gguf.zig");
-const model_source = @import("../model_source.zig");
-const backend = @import("../backend.zig");
+const gguf = @import("../../gguf.zig");
+const model_source = @import("../../model_source.zig");
+const backend = @import("../../backend.zig");
 const common = @import("common.zig");
 const ops = backend.host_ops;
 const A = std.mem.Allocator;
 const Bytes = []const u8;
 const Matrix = backend.Matrix;
-const Sampler = @import("../sampler.zig").Sampler;
+const Sampler = @import("../../sampler.zig").Sampler;
 extern fn f32_dot_f32(c_int, [*]const f32, [*]const f32) f32;
 extern fn wk_selected_swiglu(gate: [*]const u8, up: [*]const u8, stride: usize, x: [*]const f32, q: [*]u8, out: [*]f32, cols: c_int, rows: c_int, kind: c_int, ids: [*]const c_int, count: c_int, repeat: c_int, stream: ?*anyopaque) c_int;
 extern fn wk_grouped_experts(w: [*]const u8, stride: usize, x: [*]const f32, out: [*]f32, cols: c_int, rows: c_int, ids: [*]const c_int, count: c_int, repeat: c_int, experts: c_int, kind: c_int, q: [*]u8, scratch: [*]c_int, stream: ?*anyopaque) c_int;
@@ -897,7 +897,7 @@ fn mapFile(io: std.Io, path: Bytes) !std.Io.File.MemoryMap {
     return f.createMemoryMap(io, .{ .len = @intCast((try f.stat(io)).size), .populate = false, .protection = .{ .read = true } });
 }
 fn shortPrefillEnabled() bool {
-    return !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_SHORT_PREFILL") orelse "1", "0");
+    return !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_SHORT_PREFILL") orelse "1", "0");
 }
 
 const ExpertHostRange = struct {
@@ -1246,7 +1246,7 @@ pub const Engine = struct {
         // 专家卸载时 MTP 层在主机侧，但其余解码路径已支持：默认启用，
         // 可用 WUKONG_QWEN4_MTP_OFFLOAD=0 做 A/B 关闭。
         const use_mtp = want_mtp and kind == .cuda and backend.cuda_built and mtp == 1 and
-            (!offload or !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_MTP_OFFLOAD") orelse "1", "0"));
+            (!offload or !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_MTP_OFFLOAD") orelse "1", "0"));
         const layers = try a.alloc(Layer, trunk + @intFromBool(use_mtp));
         e.layers = layers[0..trunk];
         for (layers, 0..) |*w, i| {
@@ -1298,12 +1298,12 @@ pub const Engine = struct {
         if (offload and backend.cuda_built) {
             try e.pinExpertMappings(a);
             if (e.expert_arena == null) _ = try e.copyExpertArena(a);
-            e.prompt_cache = std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_PROMPT_CACHE") orelse "0", "1");
+            e.prompt_cache = std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_PROMPT_CACHE") orelse "0", "1");
             e.decodeHostIq3();
         }
         errdefer if (backend.cuda_built) e.unpinExpertMappings();
         if (want_mtp and e.nextn == null and e.o == .cuda and backend.cuda_built) {
-            if (@import("../process_env.zig").get("WUKONG_QWEN4_SUFFIX_DRAFT")) |value| {
+            if (@import("../../process_env.zig").get("WUKONG_QWEN4_SUFFIX_DRAFT")) |value| {
                 e.suffix_ngram = std.fmt.parseInt(usize, value, 10) catch return error.InvalidSuffixLength;
                 if (e.suffix_ngram > CudaGraph.max_suffix_match) return error.InvalidSuffixLength;
             }
@@ -1698,7 +1698,7 @@ pub const Engine = struct {
     }
 
     fn pinExpertMappings(e: *Engine, a: A) !void {
-        const env_budget = @import("../process_env.zig").get("WUKONG_QWEN4_PIN_EXPERTS_MIB");
+        const env_budget = @import("../../process_env.zig").get("WUKONG_QWEN4_PIN_EXPERTS_MIB");
         var budget: usize = 0;
         if (env_budget) |value| {
             budget = std.math.mul(usize, std.fmt.parseInt(usize, value, 10) catch return error.InvalidExpertPinBudget, 1 << 20) catch
@@ -1734,7 +1734,7 @@ pub const Engine = struct {
         }
         if (budget == 0) return;
         if (@import("builtin").os.tag == .linux and
-            std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_PIN_ARENA") orelse "0", "1"))
+            std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_PIN_ARENA") orelse "0", "1"))
         {
             if (try e.pinExpertArena(a, budget)) return;
         }
@@ -1882,7 +1882,7 @@ pub const Engine = struct {
     /// 会反复从磁盘换入；匿名内存不会被文件缓存回收。需要 WUKONG_QWEN4_EXPERT_ARENA=1。
     fn copyExpertArena(e: *Engine, a: A) !bool {
         if (@import("builtin").is_test) return false;
-        const env = @import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_ARENA") orelse "0";
+        const env = @import("../../process_env.zig").get("WUKONG_QWEN4_EXPERT_ARENA") orelse "0";
         if (!std.mem.eql(u8, env, "1")) return false;
         const Copy = struct {
             matrix: *Matrix,
@@ -1943,7 +1943,7 @@ pub const Engine = struct {
     /// 启动时把主机侧 IQ3_S 专家权重预解码为 4-bit LUT 格式（约 1.43 倍
     /// 原始体积）。只影响 CPU 冷专家路径，GPU 热/波次槽仍使用原始量化字节。
     fn decodeHostIq3(e: *Engine) void {
-        const env = @import("../process_env.zig");
+        const env = @import("../../process_env.zig");
         // 默认关闭：3.3 GiB 主机缓冲会挤占页缓存，启动多约 6 s 且拖慢预填充；
         // 需要 CPU 冷专家加速时可显式设 1（仅 IQ3_S down）或 2（再加 IQ3_S gate/up）。
         const level: usize = if (env.get("WUKONG_QWEN4_DECODE_IQ3")) |v|
@@ -2101,7 +2101,7 @@ pub const Engine = struct {
         // low_vram 批次现在按 2048 路由，128 个波次槽可把更多冷专家交给 GPU，
         // 避免 CPU 并行路径成为长提示预填充瓶颈。
         const default_slots: usize = 128;
-        const requested = if (@import("../process_env.zig").get("WUKONG_QWEN4_STAGE_SLOTS")) |v|
+        const requested = if (@import("../../process_env.zig").get("WUKONG_QWEN4_STAGE_SLOTS")) |v|
             std.fmt.parseInt(usize, v, 10) catch default_slots
         else
             default_slots;
@@ -2272,7 +2272,7 @@ pub const Engine = struct {
         if (!e.explicit_context) {
             // 默认按剩余显存自适应；只有显式设置 WUKONG_QWEN4_AUTO_CTX 时才
             // 额外套用用户指定上限（0 或未设置表示不设上限）。
-            if (@import("../process_env.zig").get("WUKONG_QWEN4_AUTO_CTX")) |v| {
+            if (@import("../../process_env.zig").get("WUKONG_QWEN4_AUTO_CTX")) |v| {
                 if (std.fmt.parseInt(usize, v, 10)) |cap| {
                     if (cap != 0 and e.limit > cap) {
                         e.limit = cap;
@@ -2344,7 +2344,7 @@ pub const Engine = struct {
             try e.reserveContextMemory();
             return;
         }
-        const reserve_mib: usize = if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_RESERVE_MIB")) |value|
+        const reserve_mib: usize = if (@import("../../process_env.zig").get("WUKONG_QWEN4_EXPERT_RESERVE_MIB")) |value|
             std.fmt.parseInt(usize, value, 10) catch return error.InvalidExpertCacheReserve
         else if (e.low_vram)
             // 原地 q8 重排后运行时只需预留图 scratch 与 KV；256 MiB 实测
@@ -2361,7 +2361,7 @@ pub const Engine = struct {
         // 默认把余量做成热专家槽；显存更小的机器按实际余量缩小。
         // WUKONG_QWEN4_EXPERT_CACHE_MIB=0 可关闭，正数则限上限。
         var budget = free - reserve;
-        if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_CACHE_MIB")) |v| {
+        if (@import("../../process_env.zig").get("WUKONG_QWEN4_EXPERT_CACHE_MIB")) |v| {
             const mib = std.fmt.parseInt(usize, v, 10) catch 0;
             if (mib == 0) return;
             const want = std.math.mul(usize, mib, 1 << 20) catch return error.InvalidExpertCacheReserve;
@@ -2382,8 +2382,8 @@ pub const Engine = struct {
         const total_slots = @min(e.layers[0].experts.a.planes, budget / per_slot);
         if (total_slots == 0) return;
         // 临时槽包含在既定显存预算内，实验开关关闭时不改变原缓存布局。
-        const stage_requested = if (std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_HYBRID_BATCH") orelse "0", "1"))
-            std.fmt.parseInt(usize, @import("../process_env.zig").get("WUKONG_QWEN4_STAGE_SLOTS") orelse "0", 10) catch 0
+        const stage_requested = if (std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_HYBRID_BATCH") orelse "0", "1"))
+            std.fmt.parseInt(usize, @import("../../process_env.zig").get("WUKONG_QWEN4_STAGE_SLOTS") orelse "0", 10) catch 0
         else 0;
         const stage_slots = @min(@min(stage_requested, 64), total_slots / 4);
         const slots = total_slots - stage_slots;
@@ -2454,33 +2454,33 @@ pub const Engine = struct {
         };
         bindCacheSlab(e, &cache_tmp, total_slots, slots, slab);
         var promote_at: u16 = 2;
-        if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROMOTE")) |pv| {
+        if (@import("../../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROMOTE")) |pv| {
             promote_at = std.fmt.parseInt(u16, pv, 10) catch 2;
         }
-        e.adapt_swaps = if (@import("../process_env.zig").get("WUKONG_QWEN4_ADAPT_SWAPS")) |v|
+        e.adapt_swaps = if (@import("../../process_env.zig").get("WUKONG_QWEN4_ADAPT_SWAPS")) |v|
             (std.fmt.parseInt(u16, v, 10) catch 128)
         else
             // 解码首 token 前会清空预填充累积的频率计数；128 的预算让缓存能
             // 在前几轮 token 内收敛到解码分布。频率余量（adapt_margin）负责
             // 阻止后期抖动，所以这里不需要人为压小预算。
             128;
-        e.adapt_at = if (@import("../process_env.zig").get("WUKONG_QWEN4_ADAPT_AT")) |v|
+        e.adapt_at = if (@import("../../process_env.zig").get("WUKONG_QWEN4_ADAPT_AT")) |v|
             (std.fmt.parseInt(u16, v, 10) catch 3)
         else
             3;
-        e.adapt_crf = if (@import("../process_env.zig").get("WUKONG_QWEN4_ADAPT_CRF")) |v|
+        e.adapt_crf = if (@import("../../process_env.zig").get("WUKONG_QWEN4_ADAPT_CRF")) |v|
             (std.fmt.parseFloat(f32, v) catch 0)
         else
             0;
-        e.adapt_cooldown = if (@import("../process_env.zig").get("WUKONG_QWEN4_ADAPT_COOLDOWN")) |v|
+        e.adapt_cooldown = if (@import("../../process_env.zig").get("WUKONG_QWEN4_ADAPT_COOLDOWN")) |v|
             (std.fmt.parseInt(u32, v, 10) catch 0)
         else
             0;
-        e.adapt_margin = if (@import("../process_env.zig").get("WUKONG_QWEN4_ADAPT_MARGIN")) |v|
+        e.adapt_margin = if (@import("../../process_env.zig").get("WUKONG_QWEN4_ADAPT_MARGIN")) |v|
             (std.fmt.parseFloat(f32, v) catch 2.0)
         else
             2.0;
-        e.adapt_unpinned = std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_ADAPT_UNPINNED") orelse "1", "1");
+        e.adapt_unpinned = std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_ADAPT_UNPINNED") orelse "1", "1");
         e.cache = .{
             .layers = cls,
             .promote_at = promote_at,
@@ -2495,7 +2495,7 @@ pub const Engine = struct {
             .scratch_ints = @intCast(scratch_ints),
             .max_count = max_count,
         };
-        if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROFILE")) |path| {
+        if (@import("../../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROFILE")) |path| {
             try e.fillFromProfile(a, path);
         }
         std.debug.print("[qwen4exp] 热专家槽：每层 {d} 个，临时槽 {d} 个，共约 {d} MiB；命中 {d} 次后换入；scratch={d}\n", .{ slots, stage_slots, budget >> 20, promote_at, scratch_ints });
@@ -3427,7 +3427,7 @@ pub const Engine = struct {
         if (prompt.len == 0 or prompt.len >= e.limit) return error.ContextLengthExceeded;
         const count = @min(n, e.limit - prompt.len);
         const cap = prompt.len + count;
-        prof_on = @import("../process_env.zig").get("WUKONG_QWEN4_PROF") != null;
+        prof_on = @import("../../process_env.zig").get("WUKONG_QWEN4_PROF") != null;
         if (prof_on) {
             prof_io = e.io;
             prof_dense_ns = 0;
@@ -3440,11 +3440,11 @@ pub const Engine = struct {
         // 宿主专家模型（24 GB 卡上的 Flash-Next）默认走设备批量前向：
         // 逐 token 的主机前向无法复用量化激活，预填充会慢一个数量级。
         if (backend.cuda_built and e.isStaged()) return CudaGraph.generateStaged(e, a, prompt, count, n, progress, ctx, halt);
-        const hybrid_ok = e.nextn != null or !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_HYBRID_BATCH") orelse "1", "0");
+        const hybrid_ok = e.nextn != null or !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_HYBRID_BATCH") orelse "1", "0");
         const had_reserve = backend.cuda_built and e.o == .cuda and e.ctx_reserve != null;
         if (had_reserve) e.releaseContextReserve();
         defer if (had_reserve) e.restoreContextReserve();
-        if (backend.cuda_built and e.o == .cuda and (!e.expertsOffloaded() or hybrid_ok) and e.budget <= 8192 and e.layers[0].router.rows <= 8192 and !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_NO_BATCH") orelse "0", "1"))
+        if (backend.cuda_built and e.o == .cuda and (!e.expertsOffloaded() or hybrid_ok) and e.budget <= 8192 and e.layers[0].router.rows <= 8192 and !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_NO_BATCH") orelse "0", "1"))
             return CudaGraph.generate(e, a, prompt, count, n, progress, ctx, halt);
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
@@ -3549,7 +3549,7 @@ fn hashRows(out: []usize, history: []const u32, eos: u32, mul: []const u64, size
 /// 投机草稿数上限（1..4）。MTP 启用时由环境变量指定，默认 3。
 fn specDraftCount(e: *const Engine) usize {
     if (e.nextn == null) return 0;
-    const env = @import("../process_env.zig").get("WUKONG_QWEN4_SPEC_DRAFTS") orelse "3";
+    const env = @import("../../process_env.zig").get("WUKONG_QWEN4_SPEC_DRAFTS") orelse "3";
     const parsed = std.fmt.parseInt(usize, env, 10) catch 3;
     return @min(@max(parsed, 1), 4);
 }
@@ -4052,7 +4052,7 @@ const CudaGraph = struct {
             @memset(slots, @splat(.{}));
             const dense_enabled = backend.cuda_built and e.o == .cuda and e.expertsOffloaded() and
                 e.suffix_ngram == 0 and
-                !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_DENSE_GRAPH") orelse "1", "0");
+                !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_DENSE_GRAPH") orelse "1", "0");
             const range_len = end - begin;
             // MTP 草稿层只挂在覆盖末层的 stage 上（单设备路径 end == e.layers.len）。
             var nextn = if (end == e.layers.len) e.nextn else null;
@@ -4403,7 +4403,7 @@ const CudaGraph = struct {
             const n = e.nk * e.dim;
             const v = e.nv * e.dim;
             const width = 2 * n + v;
-            const lp = prof_on and g.isRecording() and s.rows > 1 and @import("../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
+            const lp = prof_on and g.isRecording() and s.rows > 1 and @import("../../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
             var lt: u64 = if (lp) nowNs() else 0;
             const qz = try pair(g, l.qkvz, x);
             const ba = try pair(g, l.ba, x);
@@ -4426,7 +4426,7 @@ const CudaGraph = struct {
         }
         fn attention(s: *Session, g: *G, w: Attn, c: Cache, x: V, kv_only: bool) !V {
             const e = s.e;
-            const lp = prof_on and g.isRecording() and s.rows > 1 and @import("../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
+            const lp = prof_on and g.isRecording() and s.rows > 1 and @import("../../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
             var lt: u64 = if (lp) nowNs() else 0;
             var k: V = undefined;
             var v: V = undefined;
@@ -4589,7 +4589,7 @@ const CudaGraph = struct {
                 group_count += 1;
             };
             groups[group_count] = cold;
-            const reuse = @import("builtin").is_test or std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_CPU_REUSE") orelse "1", "1");
+            const reuse = @import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_CPU_REUSE") orelse "1", "1");
             const group_rows: ?[]const usize = if (reuse) groups[0 .. group_count + 1] else null;
             const positions = try a.alloc(usize, cold);
             defer a.free(positions);
@@ -4784,8 +4784,8 @@ const CudaGraph = struct {
             s.adapt_request_count = 0;
             const c: ?*CacheLayer = if (e.cache) |*expert_cache| &expert_cache.layers[layer_id] else null;
             const has_cache = if (c) |layer_cache| layer_cache.next > 0 or !g.recording else false;
-            const device_merge = has_cache and !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_DEVICE_MERGE") orelse "1", "0");
-            const compact = device_merge and (@import("builtin").is_test or std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_GPU_COMPACT") orelse "1", "1"));
+            const device_merge = has_cache and !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_DEVICE_MERGE") orelse "1", "0");
+            const compact = device_merge and (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_GPU_COMPACT") orelse "1", "1"));
             // 热槽号与路由位置共用一个设备临时区，一次 H2D 拷完，省掉 Windows
             // WDDM 上一次小 cudaMemcpyAsync 的数十微秒开销。
             const meta_buf: V = if (compact) g.tmp(2 * count) else &.{};
@@ -4818,7 +4818,7 @@ const CudaGraph = struct {
                 w.experts.a.kind == w.experts.b.?.kind and
                 w.experts.a.bytes.len >= e.stage_slot_bytes and w.experts.b.?.bytes.len >= e.stage_slot_bytes and
                 w.down.bytes.len >= e.stage_slot_bytes)
-                (std.fmt.parseInt(usize, @import("../process_env.zig").get("WUKONG_QWEN4_DECODE_STAGE") orelse "0", 10) catch 0)
+                (std.fmt.parseInt(usize, @import("../../process_env.zig").get("WUKONG_QWEN4_DECODE_STAGE") orelse "0", 10) catch 0)
             else
                 0;
             const stage_capable = stage_percent != 0;
@@ -4896,7 +4896,7 @@ const CudaGraph = struct {
                         const expert: usize = @intCast(route);
                         if (layer_cache.slot_of[expert] < 0) counts[expert] += 1;
                     }
-                    const min_hits = std.fmt.parseInt(usize, @import("../process_env.zig").get("WUKONG_QWEN4_STAGE_MIN_HITS") orelse "8", 10) catch 8;
+                    const min_hits = std.fmt.parseInt(usize, @import("../../process_env.zig").get("WUKONG_QWEN4_STAGE_MIN_HITS") orelse "8", 10) catch 8;
                     const room = @min(layer_cache.gate.planes - layer_cache.resident_capacity, staged.len);
                     for (0..room) |j| {
                         var best: usize = counts.len;
@@ -4908,7 +4908,7 @@ const CudaGraph = struct {
                         if (best == counts.len) break;
                         const started = std.Io.Clock.Timestamp.now(e.io, .awake);
                         const slot = layer_cache.resident_capacity + j;
-                        if (@import("builtin").is_test or std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_STAGE_ASYNC") orelse "0", "1")) {
+                        if (@import("builtin").is_test or std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_STAGE_ASYNC") orelse "0", "1")) {
                             const gp = planeBytes(w.experts.a);
                             try g.putBytesAsync(layer_cache.gate.device.? + slot * gp, w.experts.a.bytes[best * gp ..][0..gp]);
                             if (w.experts.b) |up| {
@@ -5139,7 +5139,7 @@ const CudaGraph = struct {
             const t_cpu = if (prof_on) nowNs() else 0;
             // 多行批次默认按专家归组批量算：逐 token 调用会把同一份激活
             // 重复量化，并让线程池每次只处理十个专家。
-            const batch_cpu = n > 1 and w.experts.b != null and !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_CPU_BATCH") orelse "1", "0");
+            const batch_cpu = n > 1 and w.experts.b != null and !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_CPU_BATCH") orelse "1", "0");
             // 紧凑解码路径把 CPU 冷结果按写出顺序存在锁页主机缓冲里，由 GPU
             // 直接经 UVA 读取散射，省掉每层一次 64 KiB H2D 拷贝及其 WDDM 主机开销。
             const cpu_compact = compact and pinned and !batch_cpu;
@@ -5399,7 +5399,7 @@ const CudaGraph = struct {
             // 记 cpu_scale，单个专家固定开销 cpu_base；GPU 处理一个专家记 gpu_w。
             // 低显存卡（≤8 GiB）走 PCIe 上传 + 小 GPU，实测单个 GPU 专家的
             // 相对代价接近 CPU 的 12 条路由，按更高权重让更多冷专家留在 CPU 并行算。
-            const env = @import("../process_env.zig");
+            const env = @import("../../process_env.zig");
             const gpu_w: f32 = if (env.get("WUKONG_QWEN4_BAL_GPU")) |v| std.fmt.parseFloat(f32, v) catch default_gpu_w else default_gpu_w;
             const cpu_scale: f32 = if (env.get("WUKONG_QWEN4_BAL_CPU_SCALE")) |v| std.fmt.parseFloat(f32, v) catch 1.0 else 1.0;
             const cpu_base: f32 = if (env.get("WUKONG_QWEN4_BAL_CPU_BASE")) |v| std.fmt.parseFloat(f32, v) catch 2.0 else 2.0;
@@ -5446,7 +5446,7 @@ const CudaGraph = struct {
             const kinds_ok = w.experts.a.kind == up_w.kind and groupedPrefillGateKind(w.experts.a.kind) and
                 groupedPrefillDownKind(w.down.kind) and w.experts.a.cols % 256 == 0 and
                 w.experts.a.rows % 16 == 0 and w.down.rows % 16 == 0 and
-                !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_GROUPED_PREFILL") orelse "1", "0");
+                !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_GROUPED_PREFILL") orelse "1", "0");
             // 整层权重已由预取流停在显存双缓冲里时可直接走分组计算，不再
             // 依赖波次槽；长提示分组预填充会提前归还波次槽以给临时区腾显存。
             if (kinds_ok and e.pf_active and layer_id < s.layers.len and e.pf_buf != null and
@@ -5553,7 +5553,7 @@ const CudaGraph = struct {
                 // 预填充批次直接把本层出现最多的专家灌进空的热专家槽：
                 // 首个批次就能在 GPU 上算掉大部分路由，槽位随后被生成阶段复用。
                 // 之前校准阶段槽位一直空着，预填充只能依赖 32 个波次槽。
-                const pref_env = std.fmt.parseInt(usize, @import("../process_env.zig").get("WUKONG_QWEN4_PREFILL_HOT_SLOTS") orelse "0", 10) catch 0;
+                const pref_env = std.fmt.parseInt(usize, @import("../../process_env.zig").get("WUKONG_QWEN4_PREFILL_HOT_SLOTS") orelse "0", 10) catch 0;
                 const pref_cap = if (pref_env == 0 or pref_env > lc.resident_capacity) lc.resident_capacity else pref_env;
                 if ((s.phase == .prompt or s.phase == .last) and n > 1 and lc.next < pref_cap) {
                     @memset(counts, 0);
@@ -5730,13 +5730,13 @@ const CudaGraph = struct {
             // 先把路由分完。CPU 读取固定的掩码，GPU 提交波次时只改自己的计数和槽映射。
             @memset(counts, 0);
             const stage_available = e.stage_gate_dev != null;
-            const configured_hits = std.fmt.parseInt(usize, @import("../process_env.zig").get("WUKONG_QWEN4_STAGE_MIN_HITS") orelse "8", 10) catch 8;
+            const configured_hits = std.fmt.parseInt(usize, @import("../../process_env.zig").get("WUKONG_QWEN4_STAGE_MIN_HITS") orelse "8", 10) catch 8;
             // 路由足够多的专家才值得上传。门槛为零时仍只上传本批用到的专家。
             const direct_dma = e.expertLayerPinned(w);
             const suffix_verify = s.phase == .verify and e.suffix_ngram != 0 and direct_dma;
             // 小批验证尽量避免冷专家的激活读回，同时保留稀疏路由的 CPU 并行路径。
             const balanced = (s.phase == .prompt or s.phase == .last) and
-                (std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_BALANCE") orelse "1", "1"));
+                (std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_BALANCE") orelse "1", "1"));
             const min_hits = if (balanced) 1 else @max(1, if (suffix_verify) @min(configured_hits, 3) else configured_hits);
             if (stage_available) {
                 for (routes, placement) |route, place| {
@@ -6047,7 +6047,7 @@ const CudaGraph = struct {
             const dev_pos = g.tmp(count);
             const dev_tok = g.tmp(count);
             if (!g.recording) return out;
-            const pprof = prof_on and @import("../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
+            const pprof = prof_on and @import("../../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
 
             const ec = &(e.cache orelse return error.InvalidConfig);
             const lc = &ec.layers[layer_id];
@@ -6369,7 +6369,7 @@ const CudaGraph = struct {
                 w.sg.cols == w.sd.rows and w.sg.rows == w.sd.cols and w.su.cols == w.sg.cols and w.su.rows == w.sg.rows and
                 g.canPackQ8(w.sg) and g.canPackQ8(w.su) and g.canPackQ8(w.sd);
             if (!par) {
-                const lp = prof_on and g.isRecording() and s.rows > 1 and @import("../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
+                const lp = prof_on and g.isRecording() and s.rows > 1 and @import("../../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
                 var lt: u64 = if (lp) nowNs() else 0;
                 const p = try s.ffnDense(g, w, x, gates);
                 if (lt != 0) { try g.sync(); cgp_ffn_dense_ns += nowNs() - lt; lt = nowNs(); }
@@ -6497,7 +6497,7 @@ const CudaGraph = struct {
             const timed = prof_on and g.isRecording() and s.rows == 1;
             var t0: u64 = 0;
             if (timed) t0 = nowNs();
-            const lprof = prof_on and g.isRecording() and s.rows > 1 and @import("../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
+            const lprof = prof_on and g.isRecording() and s.rows > 1 and @import("../../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
             var lt: u64 = if (lprof) nowNs() else 0;
             const pre = try s.mix(g, w.pre, res);
             if (timed) {
@@ -7247,7 +7247,7 @@ const CudaGraph = struct {
         var cache_suspended = backend.cuda_built and e.o == .cuda and e.expertsOffloaded() and e.cache != null and
             ((e.nextn == null and batch >= 8192) or
             (total_chunks >= 2 and prompt.len > short_prefill_limit and all_trunk_pinned)) and
-            !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_SUSPEND_CACHE") orelse "1", "0");
+            !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_SUSPEND_CACHE") orelse "1", "0");
         // 32K 及以下提示的填槽耗时直接落在预填充窗口里，默认封顶 12 GiB；
         // 更长上下文用自适应上限尽量利用剩余显存，解码省下更多 CPU 冷路由。
         const cache_bytes_limit: usize = if (prompt.len <= 32768) @as(usize, 12288) << 20 else std.math.maxInt(usize);
@@ -7260,7 +7260,7 @@ const CudaGraph = struct {
         }
         // 分组预填充只用整层预取流；主干层不走波次槽，提前归还这部分显存
         // 让更大的超块临时区留在 6 GiB 卡内，避免 WDDM 换页拖慢预填充。
-        const keep_decode_stage = !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_DECODE_STAGE") orelse "0", "0");
+        const keep_decode_stage = !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_DECODE_STAGE") orelse "0", "0");
         if (cache_suspended and !keep_decode_stage and e.pf_active and total_chunks >= 2 and prompt.len > short_prefill_limit)
             e.freeStageSlots();
         var s = try Session.init(e, mem, &g, cap, batch);
@@ -7293,13 +7293,13 @@ const CudaGraph = struct {
                 }
             }
         }
-        const env_group_chunks = @import("../process_env.zig").get("WUKONG_QWEN4_GROUP_CHUNKS");
+        const env_group_chunks = @import("../../process_env.zig").get("WUKONG_QWEN4_GROUP_CHUNKS");
         // 长上下文 KV 与临时区叠加后 6 GiB 卡余量变小：32K/64K 用两分块一组
         // 把组缓冲减半，仍在超块内合并两层以保留专家面板收益。
         const group_chunks_default: usize = if (prompt.len <= 20000) 4 else 2;
         const group_chunks_req = if (env_group_chunks) |v| std.fmt.parseInt(usize, v, 10) catch group_chunks_default else group_chunks_default;
         const group_chunks_max = @min(total_chunks, @max(1, group_chunks_req));
-        const env_group_super = @import("../process_env.zig").get("WUKONG_QWEN4_GROUP_SUPER");
+        const env_group_super = @import("../../process_env.zig").get("WUKONG_QWEN4_GROUP_SUPER");
         const group_super_req = if (env_group_super) |v| std.fmt.parseInt(usize, v, 10) catch 2 else 2;
         const group_super = @min(group_chunks_max, @max(1, group_super_req));
         const use_group = cache_suspended and e.pf_active and total_chunks >= 2 and !s.short_prefill;
@@ -7389,7 +7389,7 @@ const CudaGraph = struct {
                 const rem_chunks = (prompt.len - gpos + batch - 1) / batch;
                 const gc = @min(group_chunks_max, rem_chunks);
                 if (cache_suspended) try e.startPrefillChunk();
-                const in_prof = prof_on and @import("../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
+                const in_prof = prof_on and @import("../../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
                 // 首个分块的输入打包不可避免；其余分块在第一层计算排入后逐个打包，
                 // 让主机打包与 GPU 计算重叠（每次上传仍与计算同流有序）。
                 var t_in: u64 = 0;
@@ -7560,7 +7560,7 @@ const CudaGraph = struct {
                 }
                 const n = @min(batch, prompt.len - pos);
                 if (cache_suspended) try e.startPrefillChunk();
-                const in_prof = prof_on and @import("../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
+                const in_prof = prof_on and @import("../../process_env.zig").get("WUKONG_QWEN4_PPROF") != null;
                 var t_in: u64 = 0;
                 if (in_prof) { try g.sync(); t_in = nowNs(); }
                 try s.inputs(&g, tokens, pos, n, 0, emb, ple, indices);
@@ -7608,7 +7608,7 @@ const CudaGraph = struct {
             "1"
         else
             "0";
-        const fill_enabled = std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_FILL_CACHE") orelse fill_default, "1");
+        const fill_enabled = std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_FILL_CACHE") orelse fill_default, "1");
         if (cache_suspended) {
             try g.sync();
             try s.releasePrefillGroup(&g);
@@ -7624,7 +7624,7 @@ const CudaGraph = struct {
             try g.sync();
             g.releaseScratch();
             try s.shrinkPrefillBuffers(&g);
-            const decode_stage = std.fmt.parseInt(usize, @import("../process_env.zig").get("WUKONG_QWEN4_DECODE_STAGE") orelse "0", 10) catch 0;
+            const decode_stage = std.fmt.parseInt(usize, @import("../../process_env.zig").get("WUKONG_QWEN4_DECODE_STAGE") orelse "0", 10) catch 0;
             if (decode_stage == 0) {
                 e.freeStageSlots();
                 s.releasePrefillStage();
@@ -7634,7 +7634,7 @@ const CudaGraph = struct {
         // 预填充只走原始 q8_0 布局；提示词处理完后原地重排成紧凑布局，省掉
         // 一份与原始权重等大的持久副本（约 1 GiB），把显存留给热专家槽。
         if (comptime backend.cuda_built) {
-            if (e.o == .cuda and !std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_INPLACE_Q8") orelse "1", "0")) {
+            if (e.o == .cuda and !std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_INPLACE_Q8") orelse "1", "0")) {
                 const tpk = if (prof_on) nowNs() else 0;
                 try s.warmQ8Pack(&g);
                 if (tpk != 0) cg_q8pack_ns += nowNs() - tpk;
@@ -7650,7 +7650,7 @@ const CudaGraph = struct {
             ecache.calibrate = false;
             if (count < 8) ecache.promote_at = std.math.maxInt(u16);
         }
-        if (@import("../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROFILE_SAVE")) |path| try e.saveProfile(path);
+        if (@import("../../process_env.zig").get("WUKONG_QWEN4_EXPERT_PROFILE_SAVE")) |path| try e.saveProfile(path);
         resetAdaptiveCounts(e);
         var next = if (count > 0) try s.token(&g) else blk: {
             try g.sync();
@@ -7661,7 +7661,7 @@ const CudaGraph = struct {
         if (prof_on) std.debug.print("[qwen4exp-batch] get={d:.1}ms upload={d:.1}ms wave={d:.1}ms cpu={d:.1}ms merge={d:.1}ms hotfill={d:.1}ms fillcache={d:.1}ms q8pack={d:.1}ms prom(ring={d} direct={d} sync={d:.1}ms memcpy={d:.1}ms)\n", .{ @as(f64, @floatFromInt(cgw_get_ns)) / 1e6, @as(f64, @floatFromInt(cgw_upload_ns)) / 1e6, @as(f64, @floatFromInt(cgw_wave_ns)) / 1e6, @as(f64, @floatFromInt(cgw_cpu_ns)) / 1e6, @as(f64, @floatFromInt(cgw_merge_ns)) / 1e6, @as(f64, @floatFromInt(cg_hotfill_ns)) / 1e6, @as(f64, @floatFromInt(cg_fillcache_ns)) / 1e6, @as(f64, @floatFromInt(cg_q8pack_ns)) / 1e6, prom_ring_n, prom_direct_n, @as(f64, @floatFromInt(prom_sync_ns)) / 1e6, @as(f64, @floatFromInt(prom_memcpy_ns)) / 1e6 });
         if (prof_on) std.debug.print("[qwen4exp-gprefill] routes={d:.1}ms prep={d:.1}ms hot={d:.1}ms upload={d:.1}ms compute={d:.1}ms wave={d:.1}ms | layer pre={d:.1}ms mix={d:.1}ms post={d:.1}ms ffn={d:.1}ms\n", .{ @as(f64, @floatFromInt(cgp_routes_ns)) / 1e6, @as(f64, @floatFromInt(cgp_prep_ns)) / 1e6, @as(f64, @floatFromInt(cgp_hot_ns)) / 1e6, @as(f64, @floatFromInt(cgp_up_ns)) / 1e6, @as(f64, @floatFromInt(cgp_comp_ns)) / 1e6, @as(f64, @floatFromInt(cgp_wave_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lpre_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lmix_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lpost_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lffn_ns)) / 1e6 });
         if (prof_on) std.debug.print("[qwen4exp-gprefill2] lin in={d:.1}ms st={d:.1}ms delta={d:.1}ms out={d:.1}ms | attn qkv={d:.1}ms kv={d:.1}ms core={d:.1}ms (sel={d:.1} idx={d:.1}) out={d:.1}ms | ffn dense={d:.1}ms expert={d:.1}ms | input={d:.1}ms\n", .{ @as(f64, @floatFromInt(cgp_lin_in_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_st_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_delta_ns)) / 1e6, @as(f64, @floatFromInt(cgp_lin_out_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_qkv_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_kv_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_core_ns)) / 1e6, @as(f64, @floatFromInt(cgp_sel_ns)) / 1e6, @as(f64, @floatFromInt(cgp_idx_ns)) / 1e6, @as(f64, @floatFromInt(cgp_attn_out_ns)) / 1e6, @as(f64, @floatFromInt(cgp_ffn_dense_ns)) / 1e6, @as(f64, @floatFromInt(cgp_ffn_expert_ns)) / 1e6, @as(f64, @floatFromInt(cgp_input_ns)) / 1e6 });
-        if (s.stage_count != 0) std.debug.print("[qwen4exp] 临时换入 {d} 个专家，{d:.1} MiB，{s} {d:.2} ms\n", .{ s.stage_count, @as(f64, @floatFromInt(s.stage_bytes)) / 1048576.0, if (std.mem.eql(u8, @import("../process_env.zig").get("WUKONG_QWEN4_STAGE_ASYNC") orelse "0", "1")) "提交耗时" else "耗时", @as(f64, @floatFromInt(s.stage_ns)) / 1e6 });
+        if (s.stage_count != 0) std.debug.print("[qwen4exp] 临时换入 {d} 个专家，{d:.1} MiB，{s} {d:.2} ms\n", .{ s.stage_count, @as(f64, @floatFromInt(s.stage_bytes)) / 1048576.0, if (std.mem.eql(u8, @import("../../process_env.zig").get("WUKONG_QWEN4_STAGE_ASYNC") orelse "0", "1")) "提交耗时" else "耗时", @as(f64, @floatFromInt(s.stage_ns)) / 1e6 });
         // 解码/验证阶段的批量专家统计从零开始，避免混入预填充计数。
         if (prof_on) {
             cgw_get_ns = 0;
@@ -7682,16 +7682,16 @@ const CudaGraph = struct {
         var accepted: usize = 0;
         var suffix_cooldown: usize = 0;
         var suffix_limit = suffix_verify_rows - 1;
-        const pool_prof = @import("../process_env.zig").get("WUKONG_QWEN4_POOL_PROF") != null;
+        const pool_prof = @import("../../process_env.zig").get("WUKONG_QWEN4_POOL_PROF") != null;
         if (pool_prof) {
-            const pm = @import("../backends/cpu/pool.zig");
+            const pm = @import("../../backends/cpu/pool.zig");
             pm.prof = true;
             pm.prof_io = e.io;
             pm.profReset();
             pm.prof_phase = true;
         }
         defer if (pool_prof) {
-            const pm = @import("../backends/cpu/pool.zig");
+            const pm = @import("../../backends/cpu/pool.zig");
             pm.prof_phase = false;
             pm.profReport();
         };

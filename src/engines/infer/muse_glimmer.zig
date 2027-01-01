@@ -30,12 +30,12 @@
 //! `attnDecodeWindow` / `attnChunkWindow` 完成（`window=0` 表示全注意力）。
 
 const std = @import("std");
-const process_env = @import("../process_env.zig");
-const gguf = @import("../gguf.zig");
-const model_source = @import("../model_source.zig");
-const backend = @import("../backend.zig");
-const backend_cpu = @import("../backends/cpu/backend.zig");
-const sampler = @import("../sampler.zig");
+const process_env = @import("../../process_env.zig");
+const gguf = @import("../../gguf.zig");
+const model_source = @import("../../model_source.zig");
+const backend = @import("../../backend.zig");
+const backend_cpu = @import("../../backends/cpu/backend.zig");
+const sampler = @import("../../sampler.zig");
 const common = @import("common.zig");
 const dflash2 = @import("drafts/dflash2.zig");
 const Io = std.Io;
@@ -566,7 +566,7 @@ const Stage = struct {
     has_head: bool,
     is_last: bool,
 
-    cuda: ?*@import("../backends/cuda/backend.zig").CudaBackend = null,
+    cuda: ?*@import("../../backends/cuda/backend.zig").CudaBackend = null,
     cpu: ?*backend_cpu.CpuBackend = null,
     exec: backend.Exec = undefined,
 
@@ -1368,8 +1368,8 @@ pub const Engine = struct {
             st.exec = ex;
         } else {
             if (comptime !backend.cuda_built) return error.BackendUnavailable;
-            const cb = try a.create(@import("../backends/cuda/backend.zig").CudaBackend);
-            cb.* = @import("../backends/cuda/backend.zig").CudaBackend.initWithLoadedOnDeviceReserve(a, loaded_ptr, st.device, 0);
+            const cb = try a.create(@import("../../backends/cuda/backend.zig").CudaBackend);
+            cb.* = @import("../../backends/cuda/backend.zig").CudaBackend.initWithLoadedOnDeviceReserve(a, loaded_ptr, st.device, 0);
             if (cb.cu == null) {
                 std.debug.print("[muse-glimmer] 设备 {d} 初始化失败：{s}\n", .{ st.device, cb.init_error });
                 return error.BackendUnavailable;
@@ -1896,7 +1896,7 @@ pub const Engine = struct {
         e.free_q.push(done);
         const logits = st.logits_rows.span(0, rows * e.cfg.vocab);
         if (gaps) |out| {
-            const gpu = @import("../backends/cuda/backend.zig");
+            const gpu = @import("../../backends/cuda/backend.zig");
             var results: [64]gpu.VerifyResult = undefined;
             if (rows > results.len or out.len < rows or
                 !gpu.CudaBackend.verifyGaps(logits, tokens[1..], st.norm_rows, results[0..rows])) return error.CudaLaunchFailed;

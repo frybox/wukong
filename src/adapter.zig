@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const gguf = @import("gguf.zig");
+const lora_common = @import("engines/lora.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -201,7 +202,7 @@ pub const Adapter = struct {
 
             const target_owned = try allocator.dupe(u8, target);
             errdefer allocator.free(target_owned);
-            const scale = alpha / @as(f32, @floatFromInt(rank_a));
+            const scale = lora_common.scale(alpha, rank_a);
             layers[layers_done] = .{
                 .target = target_owned,
                 .rank = rank_a,

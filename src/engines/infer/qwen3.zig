@@ -23,12 +23,12 @@
 //! and are architecture-checkpoint specific.
 
 const std = @import("std");
-const process_env = @import("../process_env.zig");
-const gguf = @import("../gguf.zig");
-const model_source = @import("../model_source.zig");
-const backend = @import("../backend.zig");
-const backend_cpu = @import("../backends/cpu/backend.zig");
-const sampler = @import("../sampler.zig");
+const process_env = @import("../../process_env.zig");
+const gguf = @import("../../gguf.zig");
+const model_source = @import("../../model_source.zig");
+const backend = @import("../../backend.zig");
+const backend_cpu = @import("../../backends/cpu/backend.zig");
+const sampler = @import("../../sampler.zig");
 const common = @import("common.zig");
 const Io = std.Io;
 
@@ -251,8 +251,8 @@ pub const Engine = struct {
                 break :blk cb.exec();
             },
             .cuda => blk: {
-                const cb = try alloc.create(@import("../backends/cuda/backend.zig").CudaBackend);
-                cb.* = @import("../backends/cuda/backend.zig").CudaBackend.initWithLoaded(alloc, loaded_ptr);
+                const cb = try alloc.create(@import("../../backends/cuda/backend.zig").CudaBackend);
+                cb.* = @import("../../backends/cuda/backend.zig").CudaBackend.initWithLoaded(alloc, loaded_ptr);
                 cb.exec().setThreads(io, nt);
                 break :blk cb.exec();
             },
@@ -1141,7 +1141,7 @@ test "rope over the full head rotates the tail" {
     // With `rotary_dim == hd` no float of the head may pass through untouched;
     // with 64 (Qwen3.5) the tail must.  This is the difference the two engines
     // are built around, so it gets a direct check.
-    const ew = @import("../backends/cpu/elementwise.zig");
+    const ew = @import("../../backends/cpu/elementwise.zig");
     var a: [128]f32 = undefined;
     for (&a, 0..) |*p, i| p.* = @floatFromInt(i);
     ew.applyRope(&a, 5, 1e6, 128);
@@ -1161,7 +1161,7 @@ test "applyRope at pos 0 is the identity for every rotary width" {
     // independent of `rotary_dim`.  An indexing or half-width mistake shows up
     // here immediately, and it is exactly the kind of error that makes ONE
     // layer blow up while the layers before it look healthy.
-    const ew = @import("../backends/cpu/elementwise.zig");
+    const ew = @import("../../backends/cpu/elementwise.zig");
     inline for (.{ 64, 128 }) |rd| {
         var x: [128]f32 = undefined;
         for (&x, 0..) |*p, i| p.* = @sin(@as(f32, @floatFromInt(i))) * 3.0;

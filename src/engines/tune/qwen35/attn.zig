@@ -10,12 +10,12 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const backend = @import("../backend.zig");
-const backend_cpu = @import("../backends/cpu/backend.zig");
-const elementwise = @import("../backends/cpu/elementwise.zig");
-const host_ops = @import("../backends/cpu/host_ops.zig");
-const lora = @import("lora.zig");
-const transpose = @import("matmul.zig");
+const backend = @import("../../../backend.zig");
+const backend_cpu = @import("../../../backends/cpu/backend.zig");
+const elementwise = @import("../../../backends/cpu/elementwise.zig");
+const host_ops = @import("../../../backends/cpu/host_ops.zig");
+const lora = @import("../lora.zig");
+const transpose = @import("../../../backends/cpu/train_matmul.zig");
 
 pub const AttnTrain = struct {
     hidden: usize,

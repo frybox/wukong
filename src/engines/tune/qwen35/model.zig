@@ -9,15 +9,15 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const backend = @import("../backend.zig");
-const backend_cpu = @import("../backends/cpu/backend.zig");
-const elementwise = @import("../backends/cpu/elementwise.zig");
-const host_ops = @import("../backends/cpu/host_ops.zig");
-const lora = @import("lora.zig");
-const transpose = @import("matmul.zig");
-const attn_train = @import("attn_train.zig");
-const gdn_train = @import("gdn_train.zig");
-const mlp_train = @import("mlp_train.zig");
+const backend = @import("../../../backend.zig");
+const backend_cpu = @import("../../../backends/cpu/backend.zig");
+const elementwise = @import("../../../backends/cpu/elementwise.zig");
+const host_ops = @import("../../../backends/cpu/host_ops.zig");
+const lora = @import("../lora.zig");
+const transpose = @import("../../../backends/cpu/train_matmul.zig");
+const attn_train = @import("attn.zig");
+const gdn_train = @import("gdn.zig");
+const mlp_train = @import("../mlp.zig");
 
 pub const AttnBlock = union(enum) {
     gdn: *gdn_train.GdnTrain,

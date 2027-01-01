@@ -24,9 +24,9 @@
 //! `isFullAttention`/`full_attention_interval` tangle in `qwen35.zig` started.
 
 const std = @import("std");
-const process_env = @import("../process_env.zig");
-const backend = @import("../backend.zig");
-const sampler = @import("../sampler.zig");
+const process_env = @import("../../process_env.zig");
+const backend = @import("../../backend.zig");
+const sampler = @import("../../sampler.zig");
 const Io = std.Io;
 
 const Buf = backend.Buf;

@@ -12,13 +12,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const gguf = @import("../gguf.zig");
-const model_source = @import("../model_source.zig");
-const backend = @import("../backend.zig");
+const gguf = @import("../../gguf.zig");
+const model_source = @import("../../model_source.zig");
+const backend = @import("../../backend.zig");
 const common = @import("common.zig");
 const ops = backend.host_ops;
-const cpu_ops = @import("../backends/cpu/backend.zig");
-const Sampler = @import("../sampler.zig").Sampler;
+const cpu_ops = @import("../../backends/cpu/backend.zig");
+const Sampler = @import("../../sampler.zig").Sampler;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Bytes = []const u8;
@@ -713,7 +713,7 @@ fn preloadRange(ctx: *anyopaque, idx: usize) void {
 
 fn preloadExpertRanges(e: *Engine, ranges: []const PreloadRange) bool {
     if (ranges.len == 0) return false;
-    const force = @import("../process_env.zig").get("WUKONG_PRELOAD_EXPERTS");
+    const force = @import("../../process_env.zig").get("WUKONG_PRELOAD_EXPERTS");
     var do_it = false;
     if (force) |v| {
         do_it = !std.mem.eql(u8, v, "0");
