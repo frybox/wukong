@@ -39,11 +39,7 @@ pub const adapter_store = @import("adapter_store.zig");
 pub const tune_lora = @import("engines/tune/lora.zig");
 pub const tune_matmul = @import("backends/cpu/train_matmul.zig");
 pub const tune_adamw = @import("engines/tune/adamw.zig");
-pub const tune_mlp = @import("engines/tune/mlp.zig");
-pub const tune_attn = @import("engines/tune/qwen35/attn.zig");
-pub const tune_gdn = @import("engines/tune/qwen35/gdn.zig");
-pub const tune_model = @import("engines/tune/qwen35/model.zig");
-pub const tune_load_qwen35 = @import("engines/tune/qwen35/load.zig");
+pub const tune_qwen35 = @import("engines/tune/qwen35.zig");
 pub const cuda_train = @import("backends/cuda/train.zig");
 pub const host_ops = @import("backends/cpu/host_ops.zig");
 pub const pool = @import("backends/cpu/pool.zig");
@@ -85,11 +81,7 @@ test {
     _ = @import("engines/tune/lora.zig");
     _ = @import("backends/cpu/train_matmul.zig");
     _ = @import("engines/tune/adamw.zig");
-    _ = @import("engines/tune/mlp.zig");
-    _ = @import("engines/tune/qwen35/attn.zig");
-    _ = @import("engines/tune/qwen35/gdn.zig");
-    _ = @import("engines/tune/qwen35/model.zig");
-    _ = @import("engines/tune/qwen35/load.zig");
+    _ = @import("engines/tune/qwen35.zig");
     _ = @import("backends/cuda/train.zig");
 }
 

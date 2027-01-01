@@ -479,8 +479,8 @@ src/backends/              模型无关的后端实现（推理 + 训练原语�
 src/engines/               引擎层：模型相关 + 引擎级公共
   lora.zig                 LoRA 公共约定（几何/scale/初始化；推理 adapter 与训练共用）
   infer/                   推理引擎（common/qwen3/qwen35/qwen4exp/inkling2_loop/deepseek41/muse_glimmer/drafts）
-  tune/                    训练引擎公共：lora.zig（训练态 Layer）、adamw.zig、mlp.zig（SwiGLU 块）
-    qwen35/                qwen35 训练实现：load.zig、model.zig、attn.zig、gdn.zig
+  tune/                    训练引擎：公共 lora.zig（训练态 Layer）、adamw.zig；模型一文件
+    qwen35.zig             qwen35 训练实现：GGUF 加载、MLP/全注意力/GDN 块、整模型前向反向
 src/tune/                  模型无关、后端无关的训练编排：数据集/事件梳理、训练循环、清单、调度（M3 起落地）
 src/cli/                   caps / tune / eval / adapter 子命令与参数
 src/adapter.zig            GGUF adapter 读写与校验（Zig）

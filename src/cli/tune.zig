@@ -12,8 +12,7 @@ const gguf = wk.gguf;
 const adapter_mod = wk.adapter;
 const host_ops = wk.host_ops;
 const tokenizer_mod = wk.tokenizer;
-const model_train = wk.tune_model;
-const load_qwen35 = wk.tune_load_qwen35;
+const qwen35_tune = wk.tune_qwen35;
 const lora = wk.tune_lora;
 
 fn usage(err_out: *Io.Writer) !void {
@@ -97,7 +96,7 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
     }
 
     const data = try std.Io.Dir.cwd().readFileAlloc(io, model_path.?, arena, .limited(8 << 30));
-    var model = try load_qwen35.load(arena, data, .{ .rank = rank, .alpha = alpha, .seed = seed });
+    var model = try qwen35_tune.load(arena, data, .{ .rank = rank, .alpha = alpha, .seed = seed });
     var gfile = try gguf.parse(arena, data);
     defer gfile.deinit();
     var tok = try tokenizer_mod.Tokenizer.initFromGguf(arena, &gfile);
@@ -120,10 +119,10 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
         const chunk = chunks.items[s % chunks.items.len];
         const ids_usize = try arena.alloc(usize, chunk.len);
         for (chunk, 0..) |id, j| ids_usize[j] = @intCast(id);
-        var cache = try model_train.Cache.init(arena, chunk.len, &model);
-        const loss = try model_train.forward(&model, arena, ids_usize, &cache, chunk.len);
-        var grads = try model_train.buildGrads(arena, chunk.len, &model);
-        try model_train.backward(&model, arena, ids_usize, &cache, &grads, chunk.len);
+        var cache = try qwen35_tune.Cache.init(arena, chunk.len, &model);
+        const loss = try qwen35_tune.forward(&model, arena, ids_usize, &cache, chunk.len);
+        var grads = try qwen35_tune.buildGrads(arena, chunk.len, &model);
+        try qwen35_tune.backward(&model, arena, ids_usize, &cache, &grads, chunk.len);
         step += 1;
         try applyAdam(arena, &model, &grads, &states, lr, step);
         try out.print("step {d} loss {d:.4}\n", .{ s, loss });
@@ -161,8 +160,8 @@ fn stepLora(arena: Allocator, states: *std.AutoHashMap(usize, AdamState), layer:
     try stepOne(arena, states, layer.b, dB, lr, step);
 }
 
-/// 与 `model_train.buildGrads` 相同的层序遍历，逐 LoRA 更新 A/B。
-fn applyAdam(arena: Allocator, model: *const model_train.Model, grads: *const model_train.Grads, states: *std.AutoHashMap(usize, AdamState), lr: f32, step: c_int) !void {
+/// 与 `qwen35_tune.buildGrads` 相同的层序遍历，逐 LoRA 更新 A/B。
+fn applyAdam(arena: Allocator, model: *const qwen35_tune.Model, grads: *const qwen35_tune.Grads, states: *std.AutoHashMap(usize, AdamState), lr: f32, step: c_int) !void {
     for (model.layers, grads.layers) |layer, *lg| {
         switch (layer.block) {
             .gdn => |b| {
@@ -201,7 +200,7 @@ fn pushLayer(list: *std.ArrayList(adapter_mod.Layer), arena: Allocator, target: 
 }
 
 /// 按基座张量名导出全部 LoRA（层序与 `applyAdam` 一致）。
-fn exportLayers(arena: Allocator, model: *const model_train.Model, alpha: f32) !std.ArrayList(adapter_mod.Layer) {
+fn exportLayers(arena: Allocator, model: *const qwen35_tune.Model, alpha: f32) !std.ArrayList(adapter_mod.Layer) {
     var list: std.ArrayList(adapter_mod.Layer) = .empty;
     for (model.layers, 0..) |layer, li| {
         switch (layer.block) {
