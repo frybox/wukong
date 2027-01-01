@@ -108,6 +108,8 @@ const cuda_sources = [_][]const u8{
     "mmvq_small.cu",
     // LoRA adapter 低秩旁路（wk_launch_lora_apply）。
     "lora.cu",
+    // 训练算子（wk_train_*）：cuBLAS GEMM 封装、分块交叉熵、AdamW、反向算子。
+    "train.cu",
     // prefill (tokens > 1) mat-mul with K-dimension reuse + coalesced loads:
     // wk_launch_mul_mat_vec_tile, dispatched from mmvq.cu behind
     // $WUKONG_CUDA_MMQ; see that file's header for the tile and why the

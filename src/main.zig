@@ -129,4 +129,7 @@ fn isHelp(arg: []const u8) bool {
 test {
     // 汇总 HTTP 协议入口与输出解析的单元测试。
     _ = @import("server/http.zig");
+    // `-Dcuda=true` 时测试二进制链接 iq_tables_host.o，它引用 engine 模块
+    // iq_tables.zig 的导出表；从测试根模块引用一次，保证这些符号被发射。
+    std.testing.refAllDecls(wk.iq_tables);
 }

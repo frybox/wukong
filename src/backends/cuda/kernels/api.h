@@ -657,6 +657,35 @@ int wk_launch_mul_mat_vec_id(const uint8_t *, size_t, const float *, uint8_t *, 
 int wk_launch_situ_rows(const float *, float *, int, int, WKRowScales, float, float);
 int wk_launch_weighted_sum_rows(const float *, float *, int, int, int, WKRowScales);
 
+// --- 训练算子（src/backends/cuda/kernels/train.cu） ----------------------------------
+// 语义与 src/backends/cpu/x86/host_ops.c 的同名 `wk_host_*` 训练算子一致。
+// cuBLAS 封装：列主序 f32 GEMM，C(m×n) = alpha·op(A)·op(B) + beta·C。
+int wk_train_blas_create(void **handle, void *stream);
+void wk_train_blas_destroy(void *handle);
+int wk_train_gemm_f32(void *handle, int trans_a, int trans_b, int m, int n, int k,
+                      float alpha, const float *a, int lda, const float *b, int ldb,
+                      float beta, float *c, int ldc, void *stream);
+// AdamW：解耦权重衰减，step 从 1 开始。
+int wk_train_adamw_f32(float *w, const float *g, float *m, float *v, int n, float lr,
+                       float beta1, float beta2, float eps, float wd, int step, void *stream);
+// 分块 softmax 交叉熵：row_losses[r] = logsumexp - logits[target]，
+// dlogits[r][v] = softmax[v] - (v == target)。
+int wk_train_ce_chunk_f32(float *dlogits, float *row_losses, const float *logits,
+                          const int *targets, int rows, int vocab, void *stream);
+int wk_train_axpy_f32(float *dst, const float *src, int n, float scale, void *stream);
+int wk_train_rmsnorm_bwd_f32(float *dx, const float *x, const float *w, const float *dy,
+                             int rows, int n, float eps, void *stream);
+int wk_train_l2norm_bwd_f32(float *dx, const float *x, const float *dy, int rows, int n,
+                            float eps, void *stream);
+int wk_train_swiglu_bwd_f32(float *dgate, float *dup, const float *gate, const float *up,
+                            const float *dy, int n, void *stream);
+int wk_train_rope_neox_bwd_f32(float *grad, int rows, int heads, int hd, int rotary_dim,
+                               int pos0, float base, void *stream);
+int wk_train_embed_gather_f32(float *out, const float *emb, const int *ids, int tokens,
+                              int hidden, void *stream);
+int wk_train_embed_scatter_add_f32(float *d_emb, const float *dx, const int *ids, int tokens,
+                                   int hidden, void *stream);
+
 #ifdef __cplusplus
 }
 #endif
