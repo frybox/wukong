@@ -554,3 +554,387 @@ extern "C" int wk_train_attn_bwd_f32(float *dq, float *dk, float *dv, float *dga
                                                                         heads, kv_heads, hd, scale);
     return (int)cudaGetLastError();
 }
+
+// ---------------------------------------------------------------------------
+// GDN 块训练算子（语义对齐 CPU 参考：backends/cpu/train.zig 的 gdn* 与
+// host_ops.c 的 gdn_backward_head / gdn_gamma_backward）
+// layout：qkv [tokens][cd]，q/k 段各 nk*kd，v 段 nv*vd（cd 按调用方给的步长）；
+// beta/gamma/dbeta/dgamma/a_raw/b_raw [tokens][nv]；gout/dgout [tokens][nv*vd]。
+// ---------------------------------------------------------------------------
+
+static __global__ void k_train_gdn_gamma_beta(float *__restrict__ beta, float *__restrict__ gamma,
+                                              const float *__restrict__ a_raw,
+                                              const float *__restrict__ b_raw,
+                                              const float *__restrict__ ssm_a,
+                                              const float *__restrict__ dt_bias, int nv) {
+    const int idx = (int)((size_t)blockIdx.x * (size_t)blockDim.x + threadIdx.x);
+    const int hh = idx % nv;
+    const float x = a_raw[idx] + dt_bias[hh];
+    const float sp = x > 20.0f ? x : log1pf(expf(x));
+    beta[idx] = 1.0f / (1.0f + expf(-b_raw[idx]));
+    gamma[idx] = expf(ssm_a[hh] * sp);
+}
+
+extern "C" int wk_train_gdn_gamma_beta_f32(float *beta, float *gamma, const float *a_raw,
+                                           const float *b_raw, const float *ssm_a,
+                                           const float *dt_bias, int tokens, int nv, void *stream) {
+    if (tokens <= 0 || nv <= 0) return (int)cudaSuccess;
+    const int n = tokens * nv;
+    const int blocks = (n + kTrainThreads - 1) / kTrainThreads;
+    k_train_gdn_gamma_beta<<<blocks, kTrainThreads, 0, (cudaStream_t)stream>>>(beta, gamma, a_raw,
+                                                                               b_raw, ssm_a, dt_bias,
+                                                                               nv);
+    return (int)cudaGetLastError();
+}
+
+static __global__ void k_train_gdn_conv_silu(float *__restrict__ qkv, float *__restrict__ pre,
+                                             const float *__restrict__ qkv_raw,
+                                             const float *__restrict__ conv_w, int tokens, int cd) {
+    const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= (size_t)tokens * (size_t)cd) return;
+    const int t = (int)(idx / (size_t)cd);
+    const int i = (int)(idx % (size_t)cd);
+    float p = 0.0f;
+    for (int k = 0; k < 4; ++k) {
+        const int t_src = t - 3 + k;
+        if (t_src >= 0)
+            p += conv_w[i * 4 + k] * qkv_raw[(size_t)t_src * cd + i];
+    }
+    pre[idx] = p;
+    qkv[idx] = p / (1.0f + expf(-p));
+}
+
+extern "C" int wk_train_gdn_conv_silu_f32(float *qkv, float *pre, const float *qkv_raw,
+                                          const float *conv_w, int tokens, int cd, void *stream) {
+    if (tokens <= 0 || cd <= 0) return (int)cudaSuccess;
+    const size_t total = (size_t)tokens * (size_t)cd;
+    const int blocks = (int)((total + kTrainThreads - 1) / kTrainThreads);
+    k_train_gdn_conv_silu<<<blocks, kTrainThreads, 0, (cudaStream_t)stream>>>(qkv, pre, qkv_raw,
+                                                                              conv_w, tokens, cd);
+    return (int)cudaGetLastError();
+}
+
+static __global__ void k_train_gdn_l2norm_qk(float *__restrict__ qkv, float *__restrict__ q_pre,
+                                             float *__restrict__ k_pre, int nk, int kd, int cd,
+                                             float qscale) {
+    __shared__ float red[32];
+    const int bh = blockIdx.x; // t * nk + hh
+    const int t = bh / nk;
+    const int hh = bh % nk;
+    const int kqd = nk * kd;
+    float *q = qkv + (size_t)t * cd + hh * kd;
+    float *k = qkv + (size_t)t * cd + kqd + hh * kd;
+    float *qp = q_pre + (size_t)t * kqd + hh * kd;
+    float *kp = k_pre + (size_t)t * kqd + hh * kd;
+    float ssq = 0.0f, ssk = 0.0f;
+    for (int j = threadIdx.x; j < kd; j += blockDim.x) {
+        const float qv = q[j], kv = k[j];
+        qp[j] = qv;
+        kp[j] = kv;
+        ssq += qv * qv;
+        ssk += kv * kv;
+    }
+    ssq = train_block_reduce_sum(ssq, red);
+    ssk = train_block_reduce_sum(ssk, red);
+    const float iq = 1.0f / sqrtf(ssq + 1e-6f) * qscale;
+    const float ik = 1.0f / sqrtf(ssk + 1e-6f);
+    for (int j = threadIdx.x; j < kd; j += blockDim.x) {
+        q[j] *= iq;
+        k[j] *= ik;
+    }
+}
+
+extern "C" int wk_train_gdn_l2norm_qk_f32(float *qkv, float *q_pre, float *k_pre, int tokens,
+                                          int nk, int kd, int cd, float qscale, void *stream) {
+    if (tokens <= 0 || nk <= 0 || kd <= 0) return (int)cudaSuccess;
+    k_train_gdn_l2norm_qk<<<tokens * nk, 128, 0, (cudaStream_t)stream>>>(qkv, q_pre, k_pre, nk, kd,
+                                                                          cd, qscale);
+    return (int)cudaGetLastError();
+}
+
+// 前向递推：每个 v 头一个 block；线程 j 独占状态列 j，无需块内同步。
+static __global__ void k_train_gdn_recurrence(float *__restrict__ gout,
+                                              const float *__restrict__ qkv,
+                                              const float *__restrict__ beta,
+                                              const float *__restrict__ gamma, float *__restrict__ state,
+                                              int tokens, int nk, int nv, int kd, int vd, int cd) {
+    const int hh = blockIdx.x;
+    const int kh = hh % nk;
+    const int kqd = nk * kd;
+    const int vdim = nv * vd;
+    float *S = state + (size_t)hh * (size_t)kd * (size_t)vd;
+    for (int j = threadIdx.x; j < vd; j += blockDim.x) {
+        for (int t = 0; t < tokens; ++t) {
+            const float *qrow = qkv + (size_t)t * cd + kh * kd;
+            const float *krow = qkv + (size_t)t * cd + kqd + kh * kd;
+            const float *vrow = qkv + (size_t)t * cd + 2 * kqd + hh * vd;
+            const float gam = gamma[t * nv + hh];
+            const float bet = beta[t * nv + hh];
+            float km = 0.0f;
+            for (int i = 0; i < kd; ++i) {
+                S[(size_t)i * vd + j] *= gam;
+                km += S[(size_t)i * vd + j] * krow[i];
+            }
+            const float delta = bet * (vrow[j] - km);
+            float out = 0.0f;
+            for (int i = 0; i < kd; ++i) {
+                float v = S[(size_t)i * vd + j] + krow[i] * delta;
+                S[(size_t)i * vd + j] = v;
+                out += v * qrow[i];
+            }
+            gout[(size_t)t * vdim + hh * vd + j] = out;
+        }
+    }
+}
+
+extern "C" int wk_train_gdn_recurrence_f32(float *gout, const float *qkv, const float *beta,
+                                           const float *gamma, int tokens, int nk, int nv, int kd,
+                                           int vd, int cd, void *stream) {
+    if (tokens <= 0 || nk <= 0 || nv <= 0 || kd <= 0 || vd <= 0) return (int)cudaSuccess;
+    float *state = nullptr;
+    const size_t bytes = (size_t)nv * (size_t)kd * (size_t)vd * sizeof(float);
+    cudaError_t rc = cudaMalloc(&state, bytes);
+    if (rc != cudaSuccess) return (int)rc;
+    rc = cudaMemsetAsync(state, 0, bytes, (cudaStream_t)stream);
+    if (rc != cudaSuccess) {
+        cudaFree(state);
+        return (int)rc;
+    }
+    k_train_gdn_recurrence<<<nv, 128, 0, (cudaStream_t)stream>>>(gout, qkv, beta, gamma, state,
+                                                                 tokens, nk, nv, kd, vd, cd);
+    rc = cudaGetLastError();
+    if (rc == cudaSuccess) rc = cudaDeviceSynchronize(); // 确保 temp 在释放前用完
+    cudaFree(state);
+    return (int)rc;
+}
+
+// 反向递推（单 v 头，一次调用处理一个头；launcher 按头循环）：
+// 先重算 S_0..S_T 存入 scratch，再逆序反传；语义同 wk_host_gdn_backward_head_f32。
+static __global__ void k_train_gdn_recurrence_bwd_head(
+    float *__restrict__ dq, float *__restrict__ dk, float *__restrict__ dv,
+    float *__restrict__ dbeta, float *__restrict__ dgamma, const float *__restrict__ dgout,
+    const float *__restrict__ qkv, const float *__restrict__ beta, const float *__restrict__ gamma,
+    float *__restrict__ scratch, int hh, int kh, int tokens, int nk, int nv, int kd, int vd, int cd) {
+    __shared__ float red[32];
+    const int kqd = nk * kd;
+    const int vdim = nv * vd;
+    const size_t state_elems = (size_t)kd * (size_t)vd;
+    const size_t states_len = (size_t)(tokens + 1) * state_elems;
+    float *states = scratch;
+    float *dS = scratch + states_len;
+    float *km_buf = dS + state_elems;
+    float *delta_buf = km_buf + vd;
+    float *dd_buf = delta_buf + vd;
+
+    // 清零 S0 与 dS（states[0] = S0 = 0）。
+    for (size_t e = threadIdx.x; e < state_elems; e += blockDim.x) {
+        states[e] = 0.0f;
+        dS[e] = 0.0f;
+    }
+    __syncthreads();
+    // 前向重算 S_0..S_T（线程 j 独占列 j）。
+    for (int j = threadIdx.x; j < vd; j += blockDim.x) {
+        for (int t = 0; t < tokens; ++t) {
+            const float *Sp = states + (size_t)t * state_elems;
+            float *Sn = states + (size_t)(t + 1) * state_elems;
+            const float *kt = qkv + (size_t)t * cd + kqd + kh * kd;
+            const float *vt = qkv + (size_t)t * cd + 2 * kqd + hh * vd;
+            const float gam = gamma[t * nv + hh];
+            const float bet = beta[t * nv + hh];
+            float km = 0.0f;
+            for (int i = 0; i < kd; ++i) km += gam * Sp[(size_t)i * vd + j] * kt[i];
+            const float delta = bet * (vt[j] - km);
+            for (int i = 0; i < kd; ++i)
+                Sn[(size_t)i * vd + j] = gam * Sp[(size_t)i * vd + j] + kt[i] * delta;
+        }
+    }
+    __syncthreads();
+
+    for (int t = tokens - 1; t >= 0; --t) {
+        const float *Sp = states + (size_t)t * state_elems;
+        const float *Sn = states + (size_t)(t + 1) * state_elems;
+        const float *qt = qkv + (size_t)t * cd + kh * kd;
+        const float *kt = qkv + (size_t)t * cd + kqd + kh * kd;
+        const float *vt = qkv + (size_t)t * cd + 2 * kqd + hh * vd;
+        const float *dot = dgout + (size_t)t * vdim + hh * vd;
+        const float gam = gamma[t * nv + hh];
+        const float bet = beta[t * nv + hh];
+
+        // A: dq_t[i] += Sn[i,:]·dot；dS[i,j] += q_t[i]*dot[j]
+        for (int i = threadIdx.x; i < kd; i += blockDim.x) {
+            const float *row = Sn + (size_t)i * vd;
+            float acc = 0.0f;
+            for (int j = 0; j < vd; ++j) acc += row[j] * dot[j];
+            dq[(size_t)t * kqd + kh * kd + i] += acc;
+            const float qi = qt[i];
+            float *ds = dS + (size_t)i * vd;
+            for (int j = 0; j < vd; ++j) ds[j] += qi * dot[j];
+        }
+        __syncthreads();
+        // B: 重算 km/delta。
+        for (int j = threadIdx.x; j < vd; j += blockDim.x) {
+            float km = 0.0f;
+            for (int i = 0; i < kd; ++i) km += gam * Sp[(size_t)i * vd + j] * kt[i];
+            km_buf[j] = km;
+            delta_buf[j] = bet * (vt[j] - km);
+        }
+        __syncthreads();
+        // C: dd[j] = Σ_i k_t[i]*dS[i,j]；dv/dbeta 更新；dd 改为 dkm = -beta*dd。
+        float local_db = 0.0f;
+        for (int j = threadIdx.x; j < vd; j += blockDim.x) {
+            float dd = 0.0f;
+            for (int i = 0; i < kd; ++i) dd += kt[i] * dS[(size_t)i * vd + j];
+            local_db += dd * (vt[j] - km_buf[j]);
+            dv[(size_t)t * vdim + hh * vd + j] += bet * dd;
+            dd_buf[j] = -bet * dd;
+        }
+        const float db = train_block_reduce_sum(local_db, red);
+        if (threadIdx.x == 0) dbeta[t * nv + hh] = db;
+        __syncthreads();
+        // D/E: dk 与 dS_dec、dgamma。
+        float local_dg = 0.0f;
+        for (int i = threadIdx.x; i < kd; i += blockDim.x) {
+            float acc = 0.0f, acc2 = 0.0f;
+            const float ki = kt[i];
+            float *ds = dS + (size_t)i * vd;
+            const float *sp = Sp + (size_t)i * vd;
+            for (int j = 0; j < vd; ++j) {
+                acc += ds[j] * delta_buf[j];
+                acc2 += dd_buf[j] * (gam * sp[j]);
+            }
+            dk[(size_t)t * kqd + kh * kd + i] += acc + acc2;
+            for (int j = 0; j < vd; ++j) {
+                float v = ds[j] + ki * dd_buf[j];
+                local_dg += v * sp[j];
+                ds[j] = v * gam;
+            }
+        }
+        const float dg = train_block_reduce_sum(local_dg, red);
+        if (threadIdx.x == 0) dgamma[t * nv + hh] = dg;
+        __syncthreads();
+    }
+}
+
+extern "C" int wk_train_gdn_recurrence_bwd_f32(float *dq, float *dk, float *dv, float *dbeta,
+                                               float *dgamma, const float *dgout, const float *qkv,
+                                               const float *beta, const float *gamma, int tokens,
+                                               int nk, int nv, int kd, int vd, int cd,
+                                               void *stream) {
+    if (tokens <= 0 || nk <= 0 || nv <= 0 || kd <= 0 || vd <= 0) return (int)cudaSuccess;
+    // 单头直接落盘（共享 dq/dk 需累加，调用方先清零；dbeta/dgamma 每头独立写）。
+    const size_t scratch_floats = (size_t)(tokens + 2) * (size_t)kd * (size_t)vd + 3 * (size_t)vd;
+    float *scratch = nullptr;
+    cudaError_t rc = cudaMalloc(&scratch, scratch_floats * sizeof(float));
+    if (rc != cudaSuccess) return (int)rc;
+    for (int hh = 0; hh < nv && rc == cudaSuccess; ++hh) {
+        const int kh = hh % nk;
+        k_train_gdn_recurrence_bwd_head<<<1, 128, 0, (cudaStream_t)stream>>>(
+            dq, dk, dv, dbeta, dgamma, dgout, qkv, beta, gamma, scratch, hh, kh, tokens, nk, nv, kd,
+            vd, cd);
+        rc = cudaGetLastError();
+    }
+    if (rc == cudaSuccess) rc = cudaDeviceSynchronize();
+    cudaFree(scratch);
+    return (int)rc;
+}
+
+static __global__ void k_train_gdn_gamma_bwd(float *__restrict__ da, float *__restrict__ db,
+                                             const float *__restrict__ beta,
+                                             const float *__restrict__ a_raw,
+                                             const float *__restrict__ ssm_a,
+                                             const float *__restrict__ dt_bias,
+                                             const float *__restrict__ dbeta,
+                                             const float *__restrict__ dgamma, int tokens, int nv) {
+    const int idx = (int)((size_t)blockIdx.x * (size_t)blockDim.x + threadIdx.x);
+    if (idx >= tokens * nv) return;
+    const int hh = idx % nv;
+    const float bet = beta[idx];
+    const float x = a_raw[idx] + dt_bias[hh];
+    const float sp = x > 20.0f ? x : log1pf(expf(x));
+    const float gam = expf(ssm_a[hh] * sp);
+    const float sig = 1.0f / (1.0f + expf(-x));
+    db[idx] = dbeta[idx] * bet * (1.0f - bet);
+    da[idx] = dgamma[idx] * gam * ssm_a[hh] * sig;
+}
+
+extern "C" int wk_train_gdn_gamma_bwd_f32(float *da, float *db, const float *beta,
+                                          const float *a_raw, const float *ssm_a,
+                                          const float *dt_bias, const float *dbeta,
+                                          const float *dgamma, int tokens, int nv, void *stream) {
+    if (tokens <= 0 || nv <= 0) return (int)cudaSuccess;
+    const int n = tokens * nv;
+    const int blocks = (n + kTrainThreads - 1) / kTrainThreads;
+    k_train_gdn_gamma_bwd<<<blocks, kTrainThreads, 0, (cudaStream_t)stream>>>(
+        da, db, beta, a_raw, ssm_a, dt_bias, dbeta, dgamma, tokens, nv);
+    return (int)cudaGetLastError();
+}
+
+static __global__ void k_train_gdn_conv_silu_bwd(float *__restrict__ out,
+                                                 const float *__restrict__ dqkv,
+                                                 const float *__restrict__ pre,
+                                                 const float *__restrict__ conv_w, int tokens,
+                                                 int cd) {
+    const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= (size_t)tokens * (size_t)cd) return;
+    const int tp = (int)(idx / (size_t)cd);
+    const int i = (int)(idx % (size_t)cd);
+    float acc = 0.0f;
+    for (int k = 0; k < 4; ++k) {
+        const int t = tp + k;
+        if (t < tokens) {
+            const float p = pre[(size_t)t * cd + i];
+            const float s = 1.0f / (1.0f + expf(-p));
+            const float dsilu = s * (1.0f + p * (1.0f - s));
+            acc += dqkv[(size_t)t * cd + i] * dsilu * conv_w[i * 4 + (3 - k)];
+        }
+    }
+    out[idx] = acc;
+}
+
+extern "C" int wk_train_gdn_conv_silu_bwd_f32(float *dqkv, const float *pre, const float *conv_w,
+                                              int tokens, int cd, void *stream) {
+    if (tokens <= 0 || cd <= 0) return (int)cudaSuccess;
+    const size_t total = (size_t)tokens * (size_t)cd;
+    float *tmp = nullptr;
+    cudaError_t rc = cudaMalloc(&tmp, total * sizeof(float));
+    if (rc != cudaSuccess) return (int)rc;
+    const int blocks = (int)((total + kTrainThreads - 1) / kTrainThreads);
+    k_train_gdn_conv_silu_bwd<<<blocks, kTrainThreads, 0, (cudaStream_t)stream>>>(tmp, dqkv, pre,
+                                                                                  conv_w, tokens, cd);
+    rc = cudaGetLastError();
+    if (rc == cudaSuccess)
+        rc = cudaMemcpyAsync(dqkv, tmp, total * sizeof(float), cudaMemcpyDeviceToDevice,
+                             (cudaStream_t)stream);
+    if (rc == cudaSuccess) rc = cudaDeviceSynchronize();
+    cudaFree(tmp);
+    return (int)rc;
+}
+
+static __global__ void k_train_gdn_build_dqkv(float *__restrict__ dqkv, const float *__restrict__ dq,
+                                              const float *__restrict__ dk,
+                                              const float *__restrict__ dv, int tokens, int kqd,
+                                              int vdim, int cd) {
+    const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= (size_t)tokens * (size_t)cd) return;
+    const int t = (int)(idx / (size_t)cd);
+    const int i = (int)(idx % (size_t)cd);
+    float v;
+    if (i < kqd)
+        v = dq[(size_t)t * kqd + i];
+    else if (i < 2 * kqd)
+        v = dk[(size_t)t * kqd + (i - kqd)];
+    else
+        v = dv[(size_t)t * vdim + (i - 2 * kqd)];
+    dqkv[idx] = v;
+}
+
+extern "C" int wk_train_gdn_build_dqkv_f32(float *dqkv, const float *dq, const float *dk,
+                                           const float *dv, int tokens, int kqd, int vdim, int cd,
+                                           void *stream) {
+    if (tokens <= 0 || cd <= 0) return (int)cudaSuccess;
+    const size_t total = (size_t)tokens * (size_t)cd;
+    const int blocks = (int)((total + kTrainThreads - 1) / kTrainThreads);
+    k_train_gdn_build_dqkv<<<blocks, kTrainThreads, 0, (cudaStream_t)stream>>>(dqkv, dq, dk, dv,
+                                                                               tokens, kqd, vdim, cd);
+    return (int)cudaGetLastError();
+}

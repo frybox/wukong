@@ -35,6 +35,14 @@ const C = if (cuda_linked) struct {
     pub extern fn wk_train_embed_scatter_add_f32(d_emb: ?[*]f32, dx: ?[*]const f32, ids: ?[*]const c_int, tokens: c_int, hidden: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     pub extern fn wk_train_attn_fwd_f32(gout: ?[*]f32, q: ?[*]const f32, gate: ?[*]const f32, k: ?[*]const f32, v: ?[*]const f32, rows: c_int, pos0: c_int, total_keys: c_int, heads: c_int, kv_heads: c_int, hd: c_int, scale: f32, stream: ?*anyopaque) callconv(.c) c_int;
     pub extern fn wk_train_attn_bwd_f32(dq: ?[*]f32, dk: ?[*]f32, dv: ?[*]f32, dgate: ?[*]f32, q: ?[*]const f32, gate: ?[*]const f32, k: ?[*]const f32, v: ?[*]const f32, dy: ?[*]const f32, rows: c_int, pos0: c_int, total_keys: c_int, heads: c_int, kv_heads: c_int, hd: c_int, scale: f32, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_gdn_gamma_beta_f32(beta: ?[*]f32, gamma: ?[*]f32, a_raw: ?[*]const f32, b_raw: ?[*]const f32, ssm_a: ?[*]const f32, dt_bias: ?[*]const f32, tokens: c_int, nv: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_gdn_conv_silu_f32(qkv: ?[*]f32, pre: ?[*]f32, qkv_raw: ?[*]const f32, conv_w: ?[*]const f32, tokens: c_int, cd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_gdn_l2norm_qk_f32(qkv: ?[*]f32, q_pre: ?[*]f32, k_pre: ?[*]f32, tokens: c_int, nk: c_int, kd: c_int, cd: c_int, qscale: f32, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_gdn_recurrence_f32(gout: ?[*]f32, qkv: ?[*]const f32, beta: ?[*]const f32, gamma: ?[*]const f32, tokens: c_int, nk: c_int, nv: c_int, kd: c_int, vd: c_int, cd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_gdn_recurrence_bwd_f32(dq: ?[*]f32, dk: ?[*]f32, dv: ?[*]f32, dbeta: ?[*]f32, dgamma: ?[*]f32, dgout: ?[*]const f32, qkv: ?[*]const f32, beta: ?[*]const f32, gamma: ?[*]const f32, tokens: c_int, nk: c_int, nv: c_int, kd: c_int, vd: c_int, cd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_gdn_gamma_bwd_f32(da: ?[*]f32, db: ?[*]f32, beta: ?[*]const f32, a_raw: ?[*]const f32, ssm_a: ?[*]const f32, dt_bias: ?[*]const f32, dbeta: ?[*]const f32, dgamma: ?[*]const f32, tokens: c_int, nv: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_gdn_conv_silu_bwd_f32(dqkv: ?[*]f32, pre: ?[*]const f32, conv_w: ?[*]const f32, tokens: c_int, cd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_gdn_build_dqkv_f32(dqkv: ?[*]f32, dq: ?[*]const f32, dk: ?[*]const f32, dv: ?[*]const f32, tokens: c_int, kqd: c_int, vdim: c_int, cd: c_int, stream: ?*anyopaque) callconv(.c) c_int;
 } else struct {
     pub fn cudaMalloc(_: *?*anyopaque, _: usize) c_int {
         return 1;
@@ -91,6 +99,14 @@ const C = if (cuda_linked) struct {
     pub fn wk_train_attn_bwd_f32(_: ?[*]f32, _: ?[*]f32, _: ?[*]f32, _: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: c_int, _: c_int, _: c_int, _: c_int, _: f32, _: ?*anyopaque) c_int {
         return 1;
     }
+    pub fn wk_train_gdn_gamma_beta_f32(_: ?[*]f32, _: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_train_gdn_conv_silu_f32(_: ?[*]f32, _: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_train_gdn_l2norm_qk_f32(_: ?[*]f32, _: ?[*]f32, _: ?[*]f32, _: c_int, _: c_int, _: c_int, _: c_int, _: f32, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_train_gdn_recurrence_f32(_: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: c_int, _: c_int, _: c_int, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_train_gdn_recurrence_bwd_f32(_: ?[*]f32, _: ?[*]f32, _: ?[*]f32, _: ?[*]f32, _: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: c_int, _: c_int, _: c_int, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_train_gdn_gamma_bwd_f32(_: ?[*]f32, _: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_train_gdn_conv_silu_bwd_f32(_: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: ?*anyopaque) c_int { return 1; }
+    pub fn wk_train_gdn_build_dqkv_f32(_: ?[*]f32, _: ?[*]const f32, _: ?[*]const f32, _: ?[*]const f32, _: c_int, _: c_int, _: c_int, _: c_int, _: ?*anyopaque) c_int { return 1; }
 };
 
 fn check(rc: c_int) CudaError!void {
@@ -298,6 +314,46 @@ pub fn attnForward(gout: DevBuf, q: DevBuf, gate: DevBuf, k: DevBuf, v: DevBuf, 
 pub fn attnBackward(dq: DevBuf, dk: DevBuf, dv: DevBuf, dgate: DevBuf, q: DevBuf, gate: DevBuf, k: DevBuf, v: DevBuf, dy: DevBuf, rows: usize, pos0: usize, total_keys: usize, heads: usize, kv_heads: usize, hd: usize, scale: f32) CudaError!void {
     if (!cuda_linked) return error.CudaNotAvailable;
     try check(C.wk_train_attn_bwd_f32(dq.f32Ptr(), dk.f32Ptr(), dv.f32Ptr(), dgate.f32Ptr(), q.f32Ptr(), gate.f32Ptr(), k.f32Ptr(), v.f32Ptr(), dy.f32Ptr(), @intCast(rows), @intCast(pos0), @intCast(total_keys), @intCast(heads), @intCast(kv_heads), @intCast(hd), scale, null));
+}
+
+pub fn gdnGammaBeta(beta: DevBuf, gamma: DevBuf, a_raw: DevBuf, b_raw: DevBuf, ssm_a: DevBuf, dt_bias: DevBuf, tokens: usize, nv: usize) CudaError!void {
+    if (!cuda_linked) return error.CudaNotAvailable;
+    try check(C.wk_train_gdn_gamma_beta_f32(beta.f32Ptr(), gamma.f32Ptr(), a_raw.f32Ptr(), b_raw.f32Ptr(), ssm_a.f32Ptr(), dt_bias.f32Ptr(), @intCast(tokens), @intCast(nv), null));
+}
+
+pub fn gdnConvSilu(qkv: DevBuf, pre: DevBuf, qkv_raw: DevBuf, conv_w: DevBuf, tokens: usize, cd: usize) CudaError!void {
+    if (!cuda_linked) return error.CudaNotAvailable;
+    try check(C.wk_train_gdn_conv_silu_f32(qkv.f32Ptr(), pre.f32Ptr(), qkv_raw.f32Ptr(), conv_w.f32Ptr(), @intCast(tokens), @intCast(cd), null));
+}
+
+pub fn gdnL2NormQk(qkv: DevBuf, q_pre: DevBuf, k_pre: DevBuf, tokens: usize, nk: usize, kd: usize, cd: usize, qscale: f32) CudaError!void {
+    if (!cuda_linked) return error.CudaNotAvailable;
+    try check(C.wk_train_gdn_l2norm_qk_f32(qkv.f32Ptr(), q_pre.f32Ptr(), k_pre.f32Ptr(), @intCast(tokens), @intCast(nk), @intCast(kd), @intCast(cd), qscale, null));
+}
+
+pub fn gdnRecurrence(gout: DevBuf, qkv: DevBuf, beta: DevBuf, gamma: DevBuf, tokens: usize, nk: usize, nv: usize, kd: usize, vd: usize, cd: usize) CudaError!void {
+    if (!cuda_linked) return error.CudaNotAvailable;
+    try check(C.wk_train_gdn_recurrence_f32(gout.f32Ptr(), qkv.f32Ptr(), beta.f32Ptr(), gamma.f32Ptr(), @intCast(tokens), @intCast(nk), @intCast(nv), @intCast(kd), @intCast(vd), @intCast(cd), null));
+}
+
+pub fn gdnRecurrenceBackward(dq: DevBuf, dk: DevBuf, dv: DevBuf, dbeta: DevBuf, dgamma: DevBuf, dgout: DevBuf, qkv: DevBuf, beta: DevBuf, gamma: DevBuf, tokens: usize, nk: usize, nv: usize, kd: usize, vd: usize, cd: usize) CudaError!void {
+    if (!cuda_linked) return error.CudaNotAvailable;
+    try check(C.wk_train_gdn_recurrence_bwd_f32(dq.f32Ptr(), dk.f32Ptr(), dv.f32Ptr(), dbeta.f32Ptr(), dgamma.f32Ptr(), dgout.f32Ptr(), qkv.f32Ptr(), beta.f32Ptr(), gamma.f32Ptr(), @intCast(tokens), @intCast(nk), @intCast(nv), @intCast(kd), @intCast(vd), @intCast(cd), null));
+}
+
+pub fn gdnGammaBackward(da: DevBuf, db: DevBuf, beta: DevBuf, a_raw: DevBuf, ssm_a: DevBuf, dt_bias: DevBuf, dbeta: DevBuf, dgamma: DevBuf, tokens: usize, nv: usize) CudaError!void {
+    if (!cuda_linked) return error.CudaNotAvailable;
+    try check(C.wk_train_gdn_gamma_bwd_f32(da.f32Ptr(), db.f32Ptr(), beta.f32Ptr(), a_raw.f32Ptr(), ssm_a.f32Ptr(), dt_bias.f32Ptr(), dbeta.f32Ptr(), dgamma.f32Ptr(), @intCast(tokens), @intCast(nv), null));
+}
+
+pub fn gdnConvSiluBackward(dqkv: DevBuf, pre: DevBuf, conv_w: DevBuf, tokens: usize, cd: usize) CudaError!void {
+    if (!cuda_linked) return error.CudaNotAvailable;
+    try check(C.wk_train_gdn_conv_silu_bwd_f32(dqkv.f32Ptr(), pre.f32Ptr(), conv_w.f32Ptr(), @intCast(tokens), @intCast(cd), null));
+}
+
+pub fn gdnBuildDqkv(dqkv: DevBuf, dq: DevBuf, dk: DevBuf, dv: DevBuf, tokens: usize, kqd: usize, vdim: usize, cd: usize) CudaError!void {
+    if (!cuda_linked) return error.CudaNotAvailable;
+    try check(C.wk_train_gdn_build_dqkv_f32(dqkv.f32Ptr(), dq.f32Ptr(), dk.f32Ptr(), dv.f32Ptr(), @intCast(tokens), @intCast(kqd), @intCast(vdim), @intCast(cd), null));
 }
 
 // ---------------------------------------------------------------------------
@@ -846,4 +902,189 @@ test "CUDA 训练因果门控注意力：前向与反向和 CPU 参考对拍" {
     try closeTo(dgate_got, dgate_ref, 1e-4);
     // 未被任何 query 访问的末尾 key 梯度应为 0。
     for (0..kvd) |j| try std.testing.expectEqual(@as(f32, 0), dk_ref[(total_keys - 1) * kvd + j]);
+}
+
+
+test "CUDA GDN 训练算子：前向链与反向链和 CPU 后端对拍" {
+    if (!cuda_linked or !deviceAvailable()) return;
+    const a = std.testing.allocator;
+    const cpu_backend = @import("../cpu/train.zig");
+    var cpu = cpu_backend.Backend.init(a);
+    defer cpu.deinit();
+    const cb = cpu.trainBackend();
+
+    const tokens = 4;
+    const nk = 1;
+    const nv = 2;
+    const kd = 2;
+    const vd = 2;
+    const kqd = nk * kd;
+    const vdim = nv * vd;
+    const cd = 2 * kqd + vdim;
+    const qscale = 1.0 / @sqrt(@as(f32, @floatFromInt(kd)));
+
+    const qkv_raw = try a.alloc(f32, tokens * cd);
+    defer a.free(qkv_raw);
+    const conv_w = try a.alloc(f32, cd * 4);
+    defer a.free(conv_w);
+    const a_raw = try a.alloc(f32, tokens * nv);
+    defer a.free(a_raw);
+    const b_raw = try a.alloc(f32, tokens * nv);
+    defer a.free(b_raw);
+    const ssm_a = try a.alloc(f32, nv);
+    defer a.free(ssm_a);
+    const dt_bias = try a.alloc(f32, nv);
+    defer a.free(dt_bias);
+    const dgout = try a.alloc(f32, tokens * vdim);
+    defer a.free(dgout);
+    fillPattern(qkv_raw, 0.13);
+    fillPattern(conv_w, 0.27);
+    fillPattern(a_raw, 0.31);
+    fillPattern(b_raw, 0.43);
+    fillPattern(ssm_a, 0.57);
+    for (ssm_a) |*v| v.* = -@abs(v.*) - 0.2;
+    fillPattern(dt_bias, 0.67);
+    fillPattern(dgout, 0.71);
+
+    // CPU 参考链
+    const beta_c = try a.alloc(f32, tokens * nv);
+    defer a.free(beta_c);
+    @memset(beta_c, 0);
+    const gamma_c = try a.alloc(f32, tokens * nv);
+    defer a.free(gamma_c);
+    @memset(gamma_c, 0);
+    const qkv_c = try a.alloc(f32, tokens * cd);
+    defer a.free(qkv_c);
+    const pre_c = try a.alloc(f32, tokens * cd);
+    defer a.free(pre_c);
+    const qpre_c = try a.alloc(f32, tokens * kqd);
+    defer a.free(qpre_c);
+    const kpre_c = try a.alloc(f32, tokens * kqd);
+    defer a.free(kpre_c);
+    const gout_c = try a.alloc(f32, tokens * vdim);
+    defer a.free(gout_c);
+
+    cb.gdnGammaBeta(beta_c, gamma_c, a_raw, b_raw, ssm_a, dt_bias, tokens, nv);
+    cb.gdnConvSilu(qkv_c, pre_c, qkv_raw, conv_w, tokens, cd);
+    cb.gdnL2NormQk(qkv_c, qpre_c, kpre_c, tokens, nk, kd, cd, qscale);
+    cb.gdnRecurrence(gout_c, qkv_c, beta_c, gamma_c, tokens, nk, nv, kd, vd, cd);
+
+    // device 前向
+    const d_qkv_raw = try DevBuf.allocF32(tokens * cd);
+    defer d_qkv_raw.free();
+    const d_conv_w = try DevBuf.allocF32(cd * 4);
+    defer d_conv_w.free();
+    const d_a_raw = try DevBuf.allocF32(tokens * nv);
+    defer d_a_raw.free();
+    const d_b_raw = try DevBuf.allocF32(tokens * nv);
+    defer d_b_raw.free();
+    const d_ssm_a = try DevBuf.allocF32(nv);
+    defer d_ssm_a.free();
+    const d_dt_bias = try DevBuf.allocF32(nv);
+    defer d_dt_bias.free();
+    const d_dgout = try DevBuf.allocF32(tokens * vdim);
+    defer d_dgout.free();
+    const d_beta = try DevBuf.allocF32(tokens * nv);
+    defer d_beta.free();
+    const d_gamma = try DevBuf.allocF32(tokens * nv);
+    defer d_gamma.free();
+    const d_qkv = try DevBuf.allocF32(tokens * cd);
+    defer d_qkv.free();
+    const d_pre = try DevBuf.allocF32(tokens * cd);
+    defer d_pre.free();
+    const d_qpre = try DevBuf.allocF32(tokens * kqd);
+    defer d_qpre.free();
+    const d_kpre = try DevBuf.allocF32(tokens * kqd);
+    defer d_kpre.free();
+    const d_gout = try DevBuf.allocF32(tokens * vdim);
+    defer d_gout.free();
+    try d_qkv_raw.uploadF32(qkv_raw);
+    try d_conv_w.uploadF32(conv_w);
+    try d_a_raw.uploadF32(a_raw);
+    try d_b_raw.uploadF32(b_raw);
+    try d_ssm_a.uploadF32(ssm_a);
+    try d_dt_bias.uploadF32(dt_bias);
+    try d_dgout.uploadF32(dgout);
+    try gdnGammaBeta(d_beta, d_gamma, d_a_raw, d_b_raw, d_ssm_a, d_dt_bias, tokens, nv);
+    try gdnConvSilu(d_qkv, d_pre, d_qkv_raw, d_conv_w, tokens, cd);
+    try gdnL2NormQk(d_qkv, d_qpre, d_kpre, tokens, nk, kd, cd, qscale);
+    try gdnRecurrence(d_gout, d_qkv, d_beta, d_gamma, tokens, nk, nv, kd, vd, cd);
+
+    const tmp_tn = try a.alloc(f32, tokens * nv);
+    defer a.free(tmp_tn);
+    const tmp_cd = try a.alloc(f32, tokens * cd);
+    defer a.free(tmp_cd);
+    const tmp_kqd = try a.alloc(f32, tokens * kqd);
+    defer a.free(tmp_kqd);
+    const tmp_vdim = try a.alloc(f32, tokens * vdim);
+    defer a.free(tmp_vdim);
+    try d_beta.downloadF32(tmp_tn);
+    try closeTo(tmp_tn, beta_c, 1e-4);
+    try d_gamma.downloadF32(tmp_tn);
+    try closeTo(tmp_tn, gamma_c, 1e-4);
+    try d_qkv.downloadF32(tmp_cd);
+    try closeTo(tmp_cd, qkv_c, 1e-4);
+    try d_pre.downloadF32(tmp_cd);
+    try closeTo(tmp_cd, pre_c, 1e-4);
+    try d_qpre.downloadF32(tmp_kqd);
+    try closeTo(tmp_kqd, qpre_c, 1e-4);
+    try d_gout.downloadF32(tmp_vdim);
+    try closeTo(tmp_vdim, gout_c, 1e-4);
+
+    // 反向参考链
+    const dq_c = try a.alloc(f32, tokens * kqd);
+    defer a.free(dq_c);
+    const dk_c = try a.alloc(f32, tokens * kqd);
+    defer a.free(dk_c);
+    const dv_c = try a.alloc(f32, tokens * vdim);
+    defer a.free(dv_c);
+    @memset(dq_c, 0); @memset(dk_c, 0); @memset(dv_c, 0);
+    const dbeta_c = try a.alloc(f32, tokens * nv);
+    defer a.free(dbeta_c);
+    const dgamma_c = try a.alloc(f32, tokens * nv);
+    defer a.free(dgamma_c);
+    cb.gdnRecurrenceBackward(dq_c, dk_c, dv_c, dbeta_c, dgamma_c, dgout, qkv_c, beta_c, gamma_c, tokens, nk, nv, kd, vd, cd);
+    const da_c = try a.alloc(f32, tokens * nv);
+    defer a.free(da_c);
+    const db_c = try a.alloc(f32, tokens * nv);
+    defer a.free(db_c);
+    cb.gdnGammaBackward(da_c, db_c, beta_c, a_raw, ssm_a, dt_bias, dbeta_c, dgamma_c, tokens, nv);
+    cb.gdnConvSiluBackward(qkv_c, pre_c, conv_w, tokens, cd);
+
+    // device 反向
+    const d_dq = try DevBuf.allocF32(tokens * kqd);
+    defer d_dq.free();
+    const d_dk = try DevBuf.allocF32(tokens * kqd);
+    defer d_dk.free();
+    const d_dv = try DevBuf.allocF32(tokens * vdim);
+    defer d_dv.free();
+    const d_dbeta = try DevBuf.allocF32(tokens * nv);
+    defer d_dbeta.free();
+    const d_dgamma = try DevBuf.allocF32(tokens * nv);
+    defer d_dgamma.free();
+    const d_da = try DevBuf.allocF32(tokens * nv);
+    defer d_da.free();
+    const d_db = try DevBuf.allocF32(tokens * nv);
+    defer d_db.free();
+    try d_dq.zero(); try d_dk.zero(); try d_dv.zero();
+    try gdnRecurrenceBackward(d_dq, d_dk, d_dv, d_dbeta, d_dgamma, d_dgout, d_qkv, d_beta, d_gamma, tokens, nk, nv, kd, vd, cd);
+    try gdnGammaBackward(d_da, d_db, d_beta, d_a_raw, d_ssm_a, d_dt_bias, d_dbeta, d_dgamma, tokens, nv);
+    try gdnConvSiluBackward(d_qkv, d_pre, d_conv_w, tokens, cd);
+
+    try d_dq.downloadF32(tmp_kqd);
+    try closeTo(tmp_kqd, dq_c, 2e-4);
+    try d_dk.downloadF32(tmp_kqd);
+    try closeTo(tmp_kqd, dk_c, 2e-4);
+    try d_dv.downloadF32(tmp_vdim);
+    try closeTo(tmp_vdim, dv_c, 2e-4);
+    try d_dbeta.downloadF32(tmp_tn);
+    try closeTo(tmp_tn, dbeta_c, 2e-4);
+    try d_dgamma.downloadF32(tmp_tn);
+    try closeTo(tmp_tn, dgamma_c, 2e-4);
+    try d_da.downloadF32(tmp_tn);
+    try closeTo(tmp_tn, da_c, 2e-4);
+    try d_db.downloadF32(tmp_tn);
+    try closeTo(tmp_tn, db_c, 2e-4);
+    try d_qkv.downloadF32(tmp_cd);
+    try closeTo(tmp_cd, qkv_c, 2e-4);
 }

@@ -695,6 +695,28 @@ int wk_train_attn_bwd_f32(float *dq, float *dk, float *dv, float *dgate,
                           const float *q, const float *gate, const float *k, const float *v,
                           const float *dy, int rows, int pos0, int total_keys, int heads,
                           int kv_heads, int hd, float scale, void *stream);
+// GDN 训练算子（gamma/beta、conv+SiLU、L2Norm、delta-rule 递推与反向、反传组装）。
+int wk_train_gdn_gamma_beta_f32(float *beta, float *gamma, const float *a_raw, const float *b_raw,
+                                const float *ssm_a, const float *dt_bias, int tokens, int nv,
+                                void *stream);
+int wk_train_gdn_conv_silu_f32(float *qkv, float *pre, const float *qkv_raw, const float *conv_w,
+                               int tokens, int cd, void *stream);
+int wk_train_gdn_l2norm_qk_f32(float *qkv, float *q_pre, float *k_pre, int tokens, int nk, int kd,
+                               int cd, float qscale, void *stream);
+int wk_train_gdn_recurrence_f32(float *gout, const float *qkv, const float *beta,
+                                const float *gamma, int tokens, int nk, int nv, int kd, int vd,
+                                int cd, void *stream);
+int wk_train_gdn_recurrence_bwd_f32(float *dq, float *dk, float *dv, float *dbeta, float *dgamma,
+                                    const float *dgout, const float *qkv, const float *beta,
+                                    const float *gamma, int tokens, int nk, int nv, int kd, int vd,
+                                    int cd, void *stream);
+int wk_train_gdn_gamma_bwd_f32(float *da, float *db, const float *beta, const float *a_raw,
+                               const float *ssm_a, const float *dt_bias, const float *dbeta,
+                               const float *dgamma, int tokens, int nv, void *stream);
+int wk_train_gdn_conv_silu_bwd_f32(float *dqkv, const float *pre, const float *conv_w, int tokens,
+                                   int cd, void *stream);
+int wk_train_gdn_build_dqkv_f32(float *dqkv, const float *dq, const float *dk, const float *dv,
+                                int tokens, int kqd, int vdim, int cd, void *stream);
 
 #ifdef __cplusplus
 }
