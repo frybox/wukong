@@ -5,3 +5,5 @@ zig-out/
 *.swo
 .nfs*
 __pycache__/
+# 由 scripts/fetch_tune_data.py 生成的微调数据（不入库）。
+data/
