@@ -223,7 +223,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, opts: Options, out: *Io.Writer, err
             else
                 null;
             defer if (encoder) |v| v.close();
-            return @import("../server/http.zig").serve(arena, io, e, &tok, opts.model, opts.host, opts.port, encoder) catch |err| {
+            return @import("../server/http.zig").serve(arena, io, e, &tok, opts.model, opts.host, opts.port, encoder, opts.path, opts.load.adapter_path) catch |err| {
                 try err_out.print("serve: {s}\n", .{@errorName(err)});
                 return err;
             };

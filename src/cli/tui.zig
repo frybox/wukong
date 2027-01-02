@@ -481,11 +481,23 @@ fn turnThread(job: *TurnJob) void {
         job.shared.unlock();
     }
     const n_predict = if (job.n_predict == 0) app.engine_ptr.maxContext() else job.n_predict;
+    const trace_id = if (app.events) |*ev| ev.nextTraceId(a) else "";
+    if (app.events) |*ev| ev.logRequest(a, trace_id, job.prompt);
+    const gen_t0 = nowNs(job.io);
     const res_opt = app.engine_ptr.generateWithHalt(a, job.prompt, n_predict, onTokenCb, &tr, &job.shared.halt);
+    const gen_ms: f64 = @as(f64, @floatFromInt(nowNs(job.io) - gen_t0)) / 1e6;
     if (res_opt) |res| {
         job.result = res;
     } else |err| {
         job.gen_error = err;
+    }
+    if (app.events) |*ev| {
+        if (job.result) |res| {
+            const reason: []const u8 = if (job.cancelled) "stop" else if (!res.hit_eos) "length" else "stop";
+            ev.logResponse(a, trace_id, job.prompt, res.tokens, .{ .duration_ms = gen_ms, .prefill_ms = res.prefill_ms, .decode_ms = res.decode_ms, .stop_reason = reason });
+        } else if (job.gen_error) |err| {
+            ev.logResponse(a, trace_id, job.prompt, &[_]u32{}, .{ .duration_ms = gen_ms, .stop_reason = "error", .error_kind = @errorName(err) });
+        }
     }
     const hit_eos = if (job.result) |res| res.hit_eos else false;
 
@@ -696,7 +708,7 @@ fn EmbeddedServeThread(comptime E: type) type {
                 defer if (encoder) |v| v.close();
             }
             if (job.stop_requested.load(.acquire)) return;
-            var server = http.Server(E).init(job.io, job.app.allocator, e, tok, model, host, port, encoder) catch |err| {
+            var server = http.Server(E).init(job.io, job.app.allocator, e, tok, model, host, port, encoder, job.app.opts.path, job.app.opts.load.adapter_path) catch |err| {
                 wk.logger.errLog("[TUI 内嵌服务启动失败] error: {s}", .{@errorName(err)});
                 return;
             };
@@ -869,6 +881,7 @@ const App = struct {
     last_spark_ns: i96 = 0,
 
     shared: Shared = .{},
+    events: ?wk.tune_events.Recorder = null,
     turn_job: ?*TurnJob = null,
     turn_thread: ?std.Thread = null,
 
@@ -889,6 +902,9 @@ const App = struct {
         };
         app.shared.io = io;
         app.session_origin_ns = nowNs(io);
+        if (opts.path.len > 0) {
+            app.events = wk.tune_events.Recorder.init(allocator, io, opts.model, opts.path, opts.load.adapter_path) catch null;
+        }
         app.sampling = .{
             .temperature = opts.load.sampling.temperature,
             .top_k = opts.load.sampling.top_k,

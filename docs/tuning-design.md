@@ -199,6 +199,7 @@
   - **脱敏与上限**：可选字段级脱敏规则；单字段超 64 KiB 截断并记录标记；不记录鉴权头、API key 等敏感信息。
 - 调用方在任务完成后将外部验证结果写到同一契约；wukong 的推理请求记录带相同的 `trace_id`，便于关联。数据集与 adapter manifest 中记录规范/编译器版本或哈希，保证可复现。
 - 并发与原子性：`tuning.locks/` 下用单实例训练锁防止并发训练；所有候选文件先写临时名，校验（大小/哈希/读回）后原子重命名；活动指针原子替换。
+- **当前实现（2027-01-02）**：`src/tune/events.zig` 提供追加写 `events.jsonl` 的 `Recorder`；`serve` 与 `tui` 的推理请求按 `run.id`（TUI 为 `wk-*`）写 `request`/`response` 事件，字段含 base_id/base_sha256、adapter_id/adapter_sha256（`--adapter FILE` 时）、prompt/output 哈希、token 数、耗时、prefill/decode、停止原因与错误类别；默认 `verified` 模式不写 token 序列，`WUKONG_TUNE_EVENTS=all` 才保留（单字段上限 4096 tokens），`none` 关闭；文件 0600、单文件追加加排他锁。验证事件仍由外部验证器按同 trace_id 追加。
 
 ### 2.4 CLI 草案
 

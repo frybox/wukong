@@ -28,7 +28,7 @@ pub fn run(args: []const [:0]const u8, out: *Io.Writer, err_out: *Io.Writer) !vo
             "  \"tensor_split\": false,\n" ++
             "  \"tool_calling\": true,\n" ++
             "  \"adapters\": {{\"supported\": true, \"methods\": [\"lora\"], \"formats\": [\"gguf\"], \"dtypes\": [\"f32\", \"f16\", \"bf16\"], \"architectures\": [\"qwen35\"]}},\n" ++
-            "  \"tuning\": {{\"supported\": false}}\n" ++
+            "  \"tuning\": {{\"supported\": true, \"methods\": [\"lora\"], \"adapter_formats\": [\"gguf\"], \"adapter_dtypes\": [\"f32\", \"f16\", \"bf16\"], \"architectures\": [\"qwen35\"], \"backends\": [\"cpu\", \"cuda\"], \"gradient_checkpointing\": true, \"chunked_cross_entropy\": true, \"gradient_accumulation\": false, \"lora_dropout\": false}}\n" ++
             "}}\n",
         .{ os, arch, if (wk.backend.cuda_built) ", \"cuda\"" else "" },
     );

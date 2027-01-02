@@ -531,6 +531,7 @@ const Service = struct {
     requests_canceled: std.atomic.Value(u64) = .init(0),
     tokens_generated: std.atomic.Value(u64) = .init(0),
     cached_prompt_tokens: std.atomic.Value(u64) = .init(0),
+    events: ?wk.tune_events.Recorder = null,
 
     fn handle(s: *Service, worker: anytype, req: *Request, a: Allocator, sock: Io.net.Socket.Handle) !void {
         const e = worker.engine;
@@ -755,6 +756,7 @@ const Service = struct {
         const io = s.io;
         const e = worker.engine;
         const prompt = prepared.ids;
+        if (s.events) |*ev| ev.logRequest(a, run.id, prompt);
         var job = Job.init(io);
         defer job.deinit();
         job.id = run.id;
@@ -881,8 +883,14 @@ const Service = struct {
         const first_token_ns = job.first_token_ns;
         job.mu.unlock(io);
         run.job = null;
-        if (run.failure) |err| return err;
-        if (job_failure) |err| return err;
+        if (run.failure) |err| {
+            if (s.events) |*ev| ev.logResponse(a, run.id, prompt, &[_]u32{}, .{ .stop_reason = "error", .error_kind = @errorName(err) });
+            return err;
+        }
+        if (job_failure) |err| {
+            if (s.events) |*ev| ev.logResponse(a, run.id, prompt, &[_]u32{}, .{ .stop_reason = "error", .error_kind = @errorName(err) });
+            return err;
+        }
         const res = result orelse return error.NoResult;
         run.stopped = run.stopped or run.cancelled;
         if (!start_logged) logGenerationStart(run.id, prompt.len, res.prefill_ms, res.prefix_hit, input);
@@ -907,6 +915,12 @@ const Service = struct {
         const reason: Bytes = if (run.stopped) "stop" else if (!res.hit_eos) "length" else if (msg.tool_calls.len > 0) "tool_calls" else "stop";
         const completion = res.tokens.len + @intFromBool(res.hit_eos);
         const usage: chat.Usage = .{ .prompt_tokens = prompt.len, .completion_tokens = completion, .total_tokens = prompt.len + completion, .prompt_tokens_details = .{ .cached_tokens = res.prefix_hit } };
+        if (s.events) |*ev| ev.logResponse(a, run.id, prompt, res.tokens, .{
+            .duration_ms = res.prefill_ms + res.decode_ms,
+            .prefill_ms = res.prefill_ms,
+            .decode_ms = res.decode_ms,
+            .stop_reason = reason,
+        });
         if (run.anthropic) |m| {
             if (msg.content.len > run.sent) try m.delta(msg.content[run.sent..]);
             const final_result = try m.finish(!res.hit_eos, run.matched_stop, msg.tool_calls.len != 0, completion);
@@ -967,7 +981,7 @@ pub fn Server(comptime E: type) type {
         stopping: std.atomic.Value(bool) = .init(false),
         stopped: std.atomic.Value(bool) = .init(false),
 
-        pub fn init(io: Io, a: Allocator, e: *E, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16, encoder: ?*vision.Encoder) !Self {
+        pub fn init(io: Io, a: Allocator, e: *E, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16, encoder: ?*vision.Encoder, model_file: Bytes, adapter_path: ?Bytes) !Self {
             var diag: wk.chat_template.Diagnostic = .{};
             const is_ds41 = E == wk.engines.deepseek41.Engine;
             const is_muse = E == wk.engines.muse_glimmer.Engine;
@@ -977,9 +991,13 @@ pub fn Server(comptime E: type) type {
                 e.g.getString("tokenizer.chat_template");
             const template: ?wk.chat_template.Template = if (is_ds41 or is_muse) null else try wk.chat_template.Template.compile(a, template_source orelse return error.MissingChatTemplate, &diag);
             const muse_bos: Bytes = if (is_muse) (e.loaded.tokenizer_bos_token orelse "") else "";
+            const events: ?wk.tune_events.Recorder = if (model_file.len > 0)
+                wk.tune_events.Recorder.init(a, io, model, model_file, adapter_path) catch null
+            else
+                null;
             var self: Self = .{
                 .io = io,
-                .service = .{ .encoder = encoder, .io = io, .tok = tok, .model = model, .created = Io.Timestamp.now(io, .real).toSeconds(), .template = template, .deepseek41 = is_ds41, .muse = is_muse, .muse_bos = muse_bos },
+                .service = .{ .encoder = encoder, .io = io, .tok = tok, .model = model, .created = Io.Timestamp.now(io, .real).toSeconds(), .template = template, .deepseek41 = is_ds41, .muse = is_muse, .muse_bos = muse_bos, .events = events },
                 .worker = InferenceWorker(E).init(io, e),
                 .listener = undefined,
                 .host = host,
@@ -1042,9 +1060,9 @@ pub fn Server(comptime E: type) type {
     };
 }
 
-pub fn serve(a: Allocator, io: Io, e: anytype, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16, encoder: ?*vision.Encoder) !void {
+pub fn serve(a: Allocator, io: Io, e: anytype, tok: *Tokenizer, model: Bytes, host: Bytes, port: u16, encoder: ?*vision.Encoder, model_file: Bytes, adapter_path: ?Bytes) !void {
     const E = @TypeOf(e.*);
-    var server = try Server(E).init(io, a, e, tok, model, host, port, encoder);
+    var server = try Server(E).init(io, a, e, tok, model, host, port, encoder, model_file, adapter_path);
     const server_ptr = &server;
     try server_ptr.start();
     defer server_ptr.deinit();
