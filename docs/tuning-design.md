@@ -393,6 +393,8 @@ events.jsonl
 
 所有过滤规则可配置、可输出淘汰报告；训练器只接受符合 manifest 的数据集，评测器使用独立只读 Golden Set。数据格式与 manifest 版本化，便于跨 wukong 使用。
 
+**当前实现（2027-01-02）**：`src/tune/dataset.zig` 的 `build()` 读 events.jsonl，按 `trace_id` 关联 request/response/verify，默认只保留 `verify.result=pass` 且带完整 prompt/output token 的轨迹（`repair_of` 标为 `repair`），未验证/验证失败/截断/空输出/缺 token/重复分别计入淘汰报告 `rejected.json`；切分由 `sha256(seed, trace_id)` 确定性划分 train/val，可选 `anchor_path` 按 `anchor_ratio` 混入训练集（同样去重）；产物 `datasets/<id>/{train.jsonl,val.jsonl,rejected.json,manifest.json}`（manifest 记录来源哈希、规则、种子、文件哈希与数量，文件临时名+原子重命名）。
+
 ### 5.3 闭环状态机
 
 ```text

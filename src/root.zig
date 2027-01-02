@@ -42,6 +42,7 @@ pub const tune_adamw = @import("engines/tune/adamw.zig");
 pub const tune_qwen35 = @import("engines/tune/qwen35.zig");
 pub const train_ops = @import("tune/train_ops.zig");
 pub const tune_events = @import("tune/events.zig");
+pub const tune_dataset = @import("tune/dataset.zig");
 pub const cpu_train = @import("backends/cpu/train.zig");
 pub const cuda_train = @import("backends/cuda/train.zig");
 pub const host_ops = @import("backends/cpu/host_ops.zig");
@@ -88,6 +89,7 @@ test {
     _ = @import("tests/tune_qwen35_tests.zig");
     _ = @import("tune/train_ops.zig");
     _ = @import("tune/events.zig");
+    _ = @import("tune/dataset.zig");
     _ = @import("backends/cpu/train.zig");
     _ = @import("backends/cuda/train.zig");
 }
