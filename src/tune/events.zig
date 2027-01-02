@@ -16,6 +16,34 @@ const adapter_store = @import("../adapter_store.zig");
 
 pub const max_field_tokens: usize = 4096;
 
+pub const default_rotate_bytes: u64 = 64 * 1024 * 1024;
+pub const default_max_total_bytes: u64 = 2 * 1024 * 1024 * 1024;
+pub const default_max_age_days: f64 = 30.0;
+
+/// 保留策略配置（测试可覆写；默认走环境变量或内置默认值）。
+pub const Limits = struct {
+    rotate_bytes: u64 = default_rotate_bytes,
+    max_total_bytes: u64 = default_max_total_bytes,
+    max_age_ms: i64 = @intFromFloat(default_max_age_days * 86400.0 * 1000.0),
+};
+
+fn envU64(name: []const u8, fallback: u64) u64 {
+    const raw = process_env.get(name) orelse return fallback;
+    return std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch fallback;
+}
+
+fn envLimits() Limits {
+    var l = Limits{};
+    l.rotate_bytes = envU64("WUKONG_TUNE_EVENTS_ROTATE_BYTES", l.rotate_bytes);
+    l.max_total_bytes = envU64("WUKONG_TUNE_EVENTS_MAX_BYTES", l.max_total_bytes);
+    if (process_env.get("WUKONG_TUNE_EVENTS_MAX_DAYS")) |raw| {
+        if (std.fmt.parseFloat(f64, std.mem.trim(u8, raw, " \t\r\n"))) |days| {
+            if (days > 0) l.max_age_ms = @intFromFloat(days * 86400.0 * 1000.0);
+        } else |_| {}
+    }
+    return l;
+}
+
 pub const Mode = enum { verified, all, none };
 
 pub fn modeFromEnv() Mode {
@@ -37,7 +65,9 @@ pub const Recorder = struct {
     io: Io,
     mode: Mode = .verified,
     root: []const u8,
+    events_dir: []const u8,
     events_path: []const u8,
+    limits: Limits = .{},
     base_id: []const u8,
     base_sha256: []const u8,
     adapter_id: ?[]const u8 = null,
@@ -50,6 +80,10 @@ pub const Recorder = struct {
     }
 
     pub fn initMode(alloc: Allocator, io: Io, base_id: []const u8, model_file: []const u8, adapter_file: ?[]const u8, mode: Mode) !Recorder {
+        return initWithLimits(alloc, io, base_id, model_file, adapter_file, mode, envLimits());
+    }
+
+    pub fn initWithLimits(alloc: Allocator, io: Io, base_id: []const u8, model_file: []const u8, adapter_file: ?[]const u8, mode: Mode, limits: Limits) !Recorder {
         const root = try adapter_store.resolveRoot(alloc, null);
         const events_dir = try std.fs.path.join(alloc, &.{ root, "events" });
         try std.Io.Dir.cwd().createDirPath(io, events_dir);
@@ -58,7 +92,9 @@ pub const Recorder = struct {
             .io = io,
             .mode = mode,
             .root = root,
+            .events_dir = events_dir,
             .events_path = events_path,
+            .limits = limits,
             .base_id = base_id,
             .base_sha256 = "",
         };
@@ -67,6 +103,7 @@ pub const Recorder = struct {
             rec.adapter_id = std.fs.path.basename(path);
             if (sha256File(io, alloc, path)) |h| rec.adapter_sha256 = h;
         }
+        rec.prune(alloc) catch {};
         return rec;
     }
 
@@ -136,22 +173,93 @@ pub const Recorder = struct {
         return std.fmt.allocPrint(a, "{d}-{d}", .{ ms, n }) catch "ev";
     }
 
-    fn append(self: *Recorder, a: Allocator, value: anytype) !void {
-        const line = try std.json.Stringify.valueAlloc(a, value, .{ .emit_null_optional_fields = false });
-        const full = try std.fmt.allocPrint(a, "{s}\n", .{line});
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
+    const AppendResult = enum { ok, rotated };
+
+    fn appendOnce(self: *Recorder, full: []const u8, allow_rotate: bool) !AppendResult {
         const file = try std.Io.Dir.cwd().createFile(self.io, self.events_path, .{ .truncate = false });
         defer file.close(self.io);
         file.lock(self.io, .exclusive) catch {};
         defer file.unlock(self.io);
         const len = file.length(self.io) catch 0;
+        if (allow_rotate and self.limits.rotate_bytes > 0 and len > 0 and len >= self.limits.rotate_bytes) {
+            return .rotated;
+        }
         if (len == 0) {
             if (comptime builtin.os.tag != .windows) {
                 file.setPermissions(self.io, .fromMode(0o600)) catch {};
             }
         }
         try file.writePositionalAll(self.io, full, len);
+        return .ok;
+    }
+
+    fn append(self: *Recorder, a: Allocator, value: anytype) !void {
+        const line = try std.json.Stringify.valueAlloc(a, value, .{ .emit_null_optional_fields = false });
+        const full = try std.fmt.allocPrint(a, "{s}\n", .{line});
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const first = self.appendOnce(full, true) catch return;
+        if (first == .rotated) {
+            self.rotateActive(a) catch {};
+            _ = self.appendOnce(full, false) catch {};
+        }
+        self.prune(a) catch {};
+    }
+
+    fn rotateActive(self: *Recorder, a: Allocator) !void {
+        const ms = Io.Timestamp.now(self.io, .real).toMilliseconds();
+        const seq = self.seq.fetchAdd(1, .monotonic);
+        const name = try std.fmt.allocPrint(a, "events-{d}-{d}.jsonl", .{ ms, seq });
+        const archive_path = try std.fs.path.join(a, &.{ self.events_dir, name });
+        try std.Io.Dir.cwd().rename(self.events_path, std.Io.Dir.cwd(), archive_path, self.io);
+    }
+
+    const Archive = struct { path: []const u8, ts_ms: i64, size: u64 };
+
+    /// 清理过期与超量归档：先删超过 max_age 的，再按最旧优先删到总量不超 max_total；
+    /// 活动文件 `events.jsonl` 始终保留。
+    pub fn prune(self: *Recorder, a: Allocator) !void {
+        const limits = self.limits;
+        if (limits.max_age_ms <= 0 and limits.max_total_bytes == 0) return;
+        var dir = std.Io.Dir.cwd().openDir(self.io, self.events_dir, .{ .iterate = true }) catch return;
+        defer dir.close(self.io);
+        var archives: std.ArrayList(Archive) = .empty;
+        var it = dir.iterate();
+        while (try it.next(self.io)) |e| {
+            if (e.kind != .file) continue;
+            if (!std.mem.startsWith(u8, e.name, "events-")) continue;
+            if (!std.mem.endsWith(u8, e.name, ".jsonl")) continue;
+            const rest = e.name["events-".len .. e.name.len - ".jsonl".len];
+            const dash = std.mem.indexOfScalar(u8, rest, '-') orelse rest.len;
+            const ts = std.fmt.parseInt(i64, rest[0..dash], 10) catch continue;
+            const path = try std.fs.path.join(a, &.{ self.events_dir, e.name });
+            const st = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch continue;
+            try archives.append(a, .{ .path = path, .ts_ms = ts, .size = st.size });
+        }
+        std.mem.sort(Archive, archives.items, {}, struct {
+            fn lt(_: void, x: Archive, y: Archive) bool {
+                return x.ts_ms < y.ts_ms;
+            }
+        }.lt);
+        const now_ms = Io.Timestamp.now(self.io, .real).toMilliseconds();
+        var kept: std.ArrayList(Archive) = .empty;
+        var total_archive_bytes: u64 = 0;
+        for (archives.items) |arc| {
+            if (limits.max_age_ms > 0 and now_ms - arc.ts_ms > limits.max_age_ms) {
+                std.Io.Dir.cwd().deleteFile(self.io, arc.path) catch {};
+                continue;
+            }
+            try kept.append(a, arc);
+            total_archive_bytes += arc.size;
+        }
+        const active_size: u64 = if (std.Io.Dir.cwd().statFile(self.io, self.events_path, .{})) |st| st.size else |_| 0;
+        var total = active_size + total_archive_bytes;
+        var idx: usize = 0;
+        while (limits.max_total_bytes > 0 and total > limits.max_total_bytes and idx < kept.items.len) : (idx += 1) {
+            const arc = kept.items[idx];
+            std.Io.Dir.cwd().deleteFile(self.io, arc.path) catch continue;
+            total -= @min(total, arc.size);
+        }
     }
 };
 
@@ -222,17 +330,17 @@ test "events: verified 模式只记录哈希与元数据，all 模式保留 toke
 
     // 临时把状态根指到 tmp（通过 WUKONG_TUNING_ROOT 会影响同进程其他测试，
     // 因此这里直接构造 Recorder 字段测试追加写路径）。
+    const events_dir = try std.fs.path.join(a, &.{ root, "events" });
+    try std.Io.Dir.cwd().createDirPath(io, events_dir);
     var rec = Recorder{
         .io = io,
         .mode = .verified,
         .root = root,
-        .events_path = undefined,
+        .events_dir = events_dir,
+        .events_path = try std.fs.path.join(a, &.{ events_dir, "events.jsonl" }),
         .base_id = "model.gguf",
         .base_sha256 = "",
     };
-    const events_dir = try std.fs.path.join(a, &.{ root, "events" });
-    try std.Io.Dir.cwd().createDirPath(io, events_dir);
-    rec.events_path = try std.fs.path.join(a, &.{ events_dir, "events.jsonl" });
     const prompt = [_]u32{ 1, 2, 3 };
     const output = [_]u32{ 4, 5 };
     rec.logRequest(a, "trace-1", &prompt);
@@ -260,4 +368,64 @@ test "events: verified 模式只记录哈希与元数据，all 模式保留 toke
     }
     try std.testing.expectEqual(@as(usize, 3), count);
     try std.testing.expect(saw_output_tokens);
+}
+
+
+test "events: 轮转、按总大小与天数清理归档，保留活动文件" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    const root = buf[0..n];
+    const events_dir = try std.fs.path.join(a, &.{ root, "events" });
+    try std.Io.Dir.cwd().createDirPath(io, events_dir);
+    const events_path = try std.fs.path.join(a, &.{ events_dir, "events.jsonl" });
+
+    var rec = Recorder{
+        .io = io,
+        .mode = .verified,
+        .root = root,
+        .events_dir = events_dir,
+        .events_path = events_path,
+        .limits = .{ .rotate_bytes = 400, .max_total_bytes = 2000, .max_age_ms = 1000 * 1000 },
+        .base_id = "m",
+        .base_sha256 = "",
+    };
+    // 造一个超龄归档（31 天前）与一个很新的归档，触发 prune 时应删掉超龄的。
+    const now_ms = Io.Timestamp.now(io, .real).toMilliseconds();
+    const old_path = try std.fmt.allocPrint(a, "{s}/events-{d}-0.jsonl", .{ events_dir, now_ms - 31 * 86400 * 1000 });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = old_path, .data = "old\n" });
+    const recent_path = try std.fmt.allocPrint(a, "{s}/events-{d}-1.jsonl", .{ events_dir, now_ms - 1000 });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = recent_path, .data = "recent\n" });
+
+    var payload: [60]u32 = undefined;
+    @memset(&payload, 1);
+    for (0..8) |i| {
+        rec.logRequest(a, try std.fmt.allocPrint(a, "t{d}", .{i}), &payload);
+        rec.logResponse(a, try std.fmt.allocPrint(a, "t{d}", .{i}), &payload, &payload, .{ .duration_ms = 1.0, .stop_reason = "stop" });
+    }
+    // 活动文件保留且可读
+    const active_stat = try std.Io.Dir.cwd().statFile(io, events_path, .{});
+    try std.testing.expect(active_stat.size > 0);
+    // 超龄归档被清理
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, old_path, .{}));
+    // 总量不超过上限（含活动文件），且至少存在归档或仅活动文件
+    var dir = try std.Io.Dir.cwd().openDir(io, events_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var total: u64 = 0;
+    var archives: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        if (e.kind != .file) continue;
+        const p = try std.fs.path.join(a, &.{ events_dir, e.name });
+        const st = try std.Io.Dir.cwd().statFile(io, p, .{});
+        total += st.size;
+        if (std.mem.startsWith(u8, e.name, "events-")) archives += 1;
+    }
+    try std.testing.expect(total <= 2000 + 400); // 活动文件本身可略高于 rotate 阈值边界
+    try std.testing.expect(archives >= 1);
 }

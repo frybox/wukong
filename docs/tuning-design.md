@@ -200,6 +200,7 @@
 - 调用方在任务完成后将外部验证结果写到同一契约；wukong 的推理请求记录带相同的 `trace_id`，便于关联。数据集与 adapter manifest 中记录规范/编译器版本或哈希，保证可复现。
 - 并发与原子性：`tuning.locks/` 下用单实例训练锁防止并发训练；所有候选文件先写临时名，校验（大小/哈希/读回）后原子重命名；活动指针原子替换。
 - **当前实现（2027-01-02）**：`src/tune/events.zig` 提供追加写 `events.jsonl` 的 `Recorder`；`serve` 与 `tui` 的推理请求按 `run.id`（TUI 为 `wk-*`）写 `request`/`response` 事件，字段含 base_id/base_sha256、adapter_id/adapter_sha256（`--adapter FILE` 时）、prompt/output 哈希、token 数、耗时、prefill/decode、停止原因与错误类别；默认 `verified` 模式不写 token 序列，`WUKONG_TUNE_EVENTS=all` 才保留（单字段上限 4096 tokens），`none` 关闭；文件 0600、单文件追加加排他锁。验证事件仍由外部验证器按同 trace_id 追加。
+- **轮转与保留（2027-01-02）**：活动 `events.jsonl` 达到 `WUKONG_TUNE_EVENTS_ROTATE_BYTES`（默认 64 MiB）时轮转为 `events-<unix_ms>-<seq>.jsonl`；清理时先删文件名时间戳超过 `WUKONG_TUNE_EVENTS_MAX_DAYS`（默认 30 天）的归档，再按最旧优先删除归档直到事件目录总量不超过 `WUKONG_TUNE_EVENTS_MAX_BYTES`（默认 2 GiB），活动文件始终保留；`Recorder.init` 时也会执行一次清理。保留策略字段（rotate/max_total/max_age）可配置，测试覆盖轮转、超龄清理、按总量淘汰与活动文件可读。
 - **串联训练（2027-01-02）**：`wukong tune --model MODEL --events events.jsonl [--val-ratio F] [--anchor FILE] [--anchor-ratio F]` 会先调用 `dataset.build` 在 `$WUKONG_TUNING_ROOT/datasets/<id>/` 生成并校验数据集（打印 train/val/anchors 与各淘汰原因计数），再读取 train.jsonl 训练；`--dataset DIR` 直接消费已有数据集（校验 manifest 哈希/条数）。事件轮转（30 天/2 GiB）尚未实现。
 
 ### 2.4 CLI 草案
