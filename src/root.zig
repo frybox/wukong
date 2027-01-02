@@ -44,6 +44,7 @@ pub const train_ops = @import("tune/train_ops.zig");
 pub const tune_events = @import("tune/events.zig");
 pub const tune_dataset = @import("tune/dataset.zig");
 pub const tune_eval = @import("tune/eval.zig");
+pub const tune_gate = @import("tune/gate.zig");
 pub const cpu_train = @import("backends/cpu/train.zig");
 pub const cuda_train = @import("backends/cuda/train.zig");
 pub const host_ops = @import("backends/cpu/host_ops.zig");
@@ -92,6 +93,7 @@ test {
     _ = @import("tune/events.zig");
     _ = @import("tune/dataset.zig");
     _ = @import("tune/eval.zig");
+    _ = @import("tune/gate.zig");
     _ = @import("backends/cpu/train.zig");
     _ = @import("backends/cuda/train.zig");
 }

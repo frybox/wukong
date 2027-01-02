@@ -13,6 +13,9 @@ fn usage(err_out: *Io.Writer) !void {
         \\       wukong adapter promote ID [--root DIR]
         \\       wukong adapter rollback [--root DIR]
         \\       wukong adapter active [--root DIR]
+        \\       wukong adapter gate ID --active-eval FILE --candidate-eval FILE
+        \\              [--apply] [--json] [--root DIR] [--target-tolerance F]
+        \\              [--regression-tolerance F] [--max-invalid-utf8 F]
         \\
     );
     try err_out.flush();
@@ -31,6 +34,11 @@ pub fn run(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *I
     const cmd = args[2];
     var root_arg: ?[]const u8 = null;
     var id_arg: ?[]const u8 = null;
+    var active_eval: ?[]const u8 = null;
+    var candidate_eval: ?[]const u8 = null;
+    var apply = false;
+    var json_out = false;
+    var thr = wk.tune_gate.Thresholds{};
     var i: usize = 3;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--root")) {
@@ -45,6 +53,41 @@ pub fn run(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *I
         if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) {
             try usage(err_out);
             return;
+        }
+        if (std.mem.eql(u8, args[i], "--apply")) {
+            apply = true;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--json")) {
+            json_out = true;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--active-eval") or std.mem.eql(u8, args[i], "--candidate-eval") or
+            std.mem.eql(u8, args[i], "--target-tolerance") or std.mem.eql(u8, args[i], "--regression-tolerance") or
+            std.mem.eql(u8, args[i], "--max-invalid-utf8"))
+        {
+            const flag = args[i];
+            i += 1;
+            if (i >= args.len) {
+                try usage(err_out);
+                return error.MissingArgument;
+            }
+            const val = args[i];
+            if (std.mem.eql(u8, flag, "--active-eval")) {
+                active_eval = val;
+            } else if (std.mem.eql(u8, flag, "--candidate-eval")) {
+                candidate_eval = val;
+            } else {
+                const f = std.fmt.parseFloat(f64, val) catch return error.InvalidArgument;
+                if (std.mem.eql(u8, flag, "--target-tolerance")) {
+                    thr.target_tolerance = f;
+                } else if (std.mem.eql(u8, flag, "--regression-tolerance")) {
+                    thr.regression_tolerance = f;
+                } else {
+                    thr.max_invalid_utf8_rate = f;
+                }
+            }
+            continue;
         }
         if (id_arg == null) {
             id_arg = args[i];
@@ -91,6 +134,58 @@ pub fn run(arena: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *I
         }
         try out.flush();
         return;
+    }
+
+    if (std.mem.eql(u8, cmd, "gate")) {
+        const id = id_arg orelse {
+            try usage(err_out);
+            return error.MissingArgument;
+        };
+        const ae = active_eval orelse {
+            try usage(err_out);
+            return error.MissingArgument;
+        };
+        const ce = candidate_eval orelse {
+            try usage(err_out);
+            return error.MissingArgument;
+        };
+        const dec = wk.tune_gate.evaluate(arena, ae, ce, thr, io) catch |err| {
+            try report(err_out, err);
+            return err;
+        };
+        if (json_out) {
+            const json = try std.json.Stringify.valueAlloc(arena, dec, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+            try out.print("{s}\n", .{json});
+        } else {
+            try out.print("gate: {s} (candidate={s} active={s})\n", .{ dec.decision, ce, ae });
+            for (dec.checks) |c| {
+                try out.print("  [{s}] {s}", .{ if (c.pass) "pass" else "FAIL", c.name });
+                if (c.active) |av| try out.print(" active={d:.4}", .{av});
+                if (c.candidate) |cv| try out.print(" candidate={d:.4}", .{cv});
+                if (!c.pass and c.detail.len > 0) try out.print(" ({s})", .{c.detail});
+                try out.writeAll("\n");
+            }
+            if (dec.reasons.len > 0) {
+                try out.writeAll("  reasons:");
+                for (dec.reasons) |r| try out.print(" {s}", .{r});
+                try out.writeAll("\n");
+            }
+        }
+        try out.flush();
+        if (std.mem.eql(u8, dec.decision, "promote")) {
+            if (apply) {
+                wk.adapter_store.promote(arena, io, root, id) catch |err| {
+                    try report(err_out, err);
+                    return err;
+                };
+                if (!json_out) {
+                    try out.print("promoted {s}\n", .{id});
+                    try out.flush();
+                }
+            }
+            return;
+        }
+        return error.GateRejected;
     }
 
     if (std.mem.eql(u8, cmd, "promote")) {

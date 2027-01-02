@@ -426,6 +426,8 @@ SERVING ──(样本量/空闲时间/手动触发)──► COLLECTING
 
 **当前实现（2027-01-02）**：`wukong eval MODEL.gguf --golden DIR|FILE [--adapter FILE|active] [--json] [--max-new N] [--limit N] [--backend cpu|cuda]`。Golden Set 为 JSONL（目录则读 `golden.jsonl`），每行 `{"id":..., "prompt_tokens":[...], "max_new_tokens":N, "expected_tokens":[...]}`，`prompt_tokens` 必填，后两项可选；wukong 只读并记录文件 sha256。评测固定 greedy（temperature=0），逐用例隔离 arena；输出 JSON 含 `metrics`（cases/failed_cases、empty_rate、truncation_rate、invalid_utf8_rate、repeat_rate（三连重复比例）、reference_cases/exact_match_rate/token_accuracy、total/prefill/decode 耗时与 decode_tps）与逐用例结果（token 数、hit_eos、截断、错误类别、耗时）；任务级编译/单测通过率仍由外部验证器判定。
 
+**当前实现（2027-01-02，门禁）**：`src/tune/gate.zig` 比较两份 `wukong eval --json` 报告并给出 `promote/reject` 决策与逐项 `checks`：Golden sha256 与评测配置（greedy/max_new_tokens）一致、候选 `invalid_utf8_rate <= max_invalid_utf8_rate`（默认 0）、失败用例不增加、参考 `exact_match_rate`/`token_accuracy` 不降（`target_tolerance`，默认 0）、`empty/truncation/repeat` 不超 `active + regression_tolerance`（默认 0.02）；阈值均可经 CLI 覆盖。`wukong adapter gate ID --active-eval FILE --candidate-eval FILE [--apply] [--json] [--root DIR]` 输出决策，reject 退出码非零且不触碰 `active.json`；`--apply` 仅在 promote 时调用 `adapter_store.promote` 原子更新 active 指针。
+
 ## 6. 模型支持与显存预算
 
 ### 6.1 模型实测体积与定位
