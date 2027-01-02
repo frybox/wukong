@@ -424,6 +424,8 @@ SERVING ──(样本量/空闲时间/手动触发)──► COLLECTING
 
 门禁规则可配置；默认要求目标指标提升或持平、回归不超容差、致命格式错误为 0。门禁判定与活动指针切换由调度策略主导；门禁失败不修改活动版本。
 
+**当前实现（2027-01-02）**：`wukong eval MODEL.gguf --golden DIR|FILE [--adapter FILE|active] [--json] [--max-new N] [--limit N] [--backend cpu|cuda]`。Golden Set 为 JSONL（目录则读 `golden.jsonl`），每行 `{"id":..., "prompt_tokens":[...], "max_new_tokens":N, "expected_tokens":[...]}`，`prompt_tokens` 必填，后两项可选；wukong 只读并记录文件 sha256。评测固定 greedy（temperature=0），逐用例隔离 arena；输出 JSON 含 `metrics`（cases/failed_cases、empty_rate、truncation_rate、invalid_utf8_rate、repeat_rate（三连重复比例）、reference_cases/exact_match_rate/token_accuracy、total/prefill/decode 耗时与 decode_tps）与逐用例结果（token 数、hit_eos、截断、错误类别、耗时）；任务级编译/单测通过率仍由外部验证器判定。
+
 ## 6. 模型支持与显存预算
 
 ### 6.1 模型实测体积与定位

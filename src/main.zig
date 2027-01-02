@@ -8,6 +8,7 @@ const inference_args = @import("cli/inference_args.zig");
 const caps = @import("cli/caps.zig");
 const adapter_cli = @import("cli/adapter.zig");
 const tune_cli = @import("cli/tune.zig");
+const eval_cli = @import("cli/eval.zig");
 
 const inference = @import("cli/inference.zig");
 
@@ -84,9 +85,7 @@ fn run(
         return tune_cli.run(arena, io, args, out, err_out);
     }
     if (std.mem.eql(u8, cmd, "eval")) {
-        try err_out.print("error: `wukong {s}` is not implemented yet\n", .{cmd});
-        try err_out.flush();
-        return error.InvalidArgument;
+        return eval_cli.run(arena, io, args, out, err_out);
     }
     return inspect.run(arena, io, args, out, err_out);
 }
