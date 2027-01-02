@@ -15,13 +15,15 @@ const cuda_train = wk.cuda_train;
 const train_ops = wk.train_ops;
 const tokenizer_mod = wk.tokenizer;
 const qwen35_tune = wk.tune_qwen35;
+const dataset_mod = wk.tune_dataset;
 const lora = wk.tune_lora;
 
 fn usage(err_out: *Io.Writer) !void {
     try err_out.writeAll(
         \\usage: wukong tune --model FILE.gguf --data FILE.txt [--steps N] [--seq-len N]
         \\                   [--rank R] [--alpha A] [--lr F] [--seed N] [--out adapter.gguf]
-        \\                   [--backend cpu|cuda] [--dataset DIR]
+        \\                   [--backend cpu|cuda] [--dataset DIR | --events FILE]
+        \\                   [--val-ratio F] [--anchor FILE] [--anchor-ratio F]
         \\
     );
     try err_out.flush();
@@ -31,6 +33,10 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
     var model_path: ?[]const u8 = null;
     var data_path: ?[]const u8 = null;
     var dataset_dir: ?[]const u8 = null;
+    var events_path: ?[]const u8 = null;
+    var val_ratio: f64 = 0.1;
+    var anchor_path: ?[]const u8 = null;
+    var anchor_ratio: f64 = 0.2;
     var out_path: []const u8 = "adapter.gguf";
     var steps: usize = 10;
     var seq_len: usize = 64;
@@ -60,6 +66,14 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
             data_path = next;
         } else if (std.mem.eql(u8, a, "--dataset")) {
             dataset_dir = next;
+        } else if (std.mem.eql(u8, a, "--events")) {
+            events_path = next;
+        } else if (std.mem.eql(u8, a, "--val-ratio")) {
+            val_ratio = std.fmt.parseFloat(f64, next) catch return error.InvalidArgument;
+        } else if (std.mem.eql(u8, a, "--anchor")) {
+            anchor_path = next;
+        } else if (std.mem.eql(u8, a, "--anchor-ratio")) {
+            anchor_ratio = std.fmt.parseFloat(f64, next) catch return error.InvalidArgument;
         } else if (std.mem.eql(u8, a, "--out")) {
             out_path = next;
         } else if (std.mem.eql(u8, a, "--steps")) {
@@ -99,7 +113,9 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
             return error.InvalidArgument;
         }
     }
-    if (model_path == null or (data_path == null and dataset_dir == null) or (data_path != null and dataset_dir != null) or steps == 0 or seq_len < 2 or rank == 0) {
+    const source_count: usize = @as(usize, @intFromBool(data_path != null)) +
+        @as(usize, @intFromBool(dataset_dir != null)) + @as(usize, @intFromBool(events_path != null));
+    if (model_path == null or source_count != 1 or steps == 0 or seq_len < 2 or rank == 0 or val_ratio < 0 or val_ratio >= 1 or anchor_ratio < 0) {
         try usage(err_out);
         return error.MissingArgument;
     }
@@ -126,8 +142,41 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
 
     // 训练样本：文本模式切固定窗口；数据集模式读 manifest + train.jsonl，
     // 每个样本为 prompt_tokens + output_tokens，CE 只在 output 段计 loss。
+    var resolved_dataset_dir: ?[]const u8 = dataset_dir;
+    if (events_path) |epath| {
+        const rep = dataset_mod.build(arena, io, epath, .{
+            .seed = seed,
+            .val_ratio = val_ratio,
+            .anchor_path = anchor_path,
+            .anchor_ratio = anchor_ratio,
+        }) catch |err| {
+            try err_out.print("error: failed to build dataset from events: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        try out.print("dataset built: {s} train={d} val={d} anchors={d} rejected(malformed={d} unverified={d} verify_fail={d} verify_error={d} missing_tokens={d} empty={d} truncated={d} duplicate={d})\n", .{
+            rep.dataset_id,
+            rep.train,
+            rep.val,
+            rep.anchors,
+            rep.rejected.malformed,
+            rep.rejected.unverified,
+            rep.rejected.verify_fail,
+            rep.rejected.verify_error,
+            rep.rejected.missing_tokens,
+            rep.rejected.empty,
+            rep.rejected.truncated,
+            rep.rejected.duplicate,
+        });
+        try out.flush();
+        if (rep.train == 0) {
+            try err_out.writeAll("error: dataset has no training samples (need verified pass events with prompt/output tokens; WUKONG_TUNE_EVENTS=all)\n");
+            return error.InvalidData;
+        }
+        resolved_dataset_dir = rep.dataset_dir;
+    }
+
     var items: std.ArrayList(TrainItem) = .empty;
-    if (dataset_dir) |dpath| {
+    if (resolved_dataset_dir) |dpath| {
         items = try loadDatasetItems(arena, io, dpath, seq_len);
         if (items.items.len == 0) return error.InvalidData;
         try out.print("dataset: {d} samples\n", .{items.items.len});
