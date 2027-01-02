@@ -20,6 +20,7 @@ const eval_cli = @import("eval.zig");
 const gate_mod = wk.tune_gate;
 const sched_mod = wk.tune_scheduler;
 const adapter_store = wk.adapter_store;
+const retention_mod = wk.tune_retention;
 const lora = wk.tune_lora;
 
 fn usage(err_out: *Io.Writer) !void {
@@ -420,6 +421,13 @@ fn runAuto(arena: Allocator, io: Io, o: AutoOptions, out: *Io.Writer, err_out: *
         return err;
     };
     defer lock.release();
+    // 保留策略清理（过期/超额数据集、候选 adapter、runs；保护 active/previous）。
+    if (retention_mod.prune(arena, io, root, .{})) |rep| {
+        if (rep.datasets_deleted + rep.adapters_deleted + rep.runs_deleted > 0) {
+            try out.print("retention: datasets-={d} adapters-={d} runs-={d}\n", .{ rep.datasets_deleted, rep.adapters_deleted, rep.runs_deleted });
+            try out.flush();
+        }
+    } else |_| {}
 
     var store = sched_mod.Store.load(arena, io, root) catch |err| {
         try err_out.print("error: failed to load scheduler state: {s}\n", .{@errorName(err)});
