@@ -16,6 +16,10 @@ const train_ops = wk.train_ops;
 const tokenizer_mod = wk.tokenizer;
 const qwen35_tune = wk.tune_qwen35;
 const dataset_mod = wk.tune_dataset;
+const eval_cli = @import("eval.zig");
+const gate_mod = wk.tune_gate;
+const sched_mod = wk.tune_scheduler;
+const adapter_store = wk.adapter_store;
 const lora = wk.tune_lora;
 
 fn usage(err_out: *Io.Writer) !void {
@@ -24,6 +28,8 @@ fn usage(err_out: *Io.Writer) !void {
         \\                   [--rank R] [--alpha A] [--lr F] [--seed N] [--out adapter.gguf]
         \\                   [--backend cpu|cuda] [--dataset DIR | --events FILE]
         \\                   [--val-ratio F] [--anchor FILE] [--anchor-ratio F]
+        \\                   [--auto --golden DIR --tuning-root DIR --candidate-id ID]
+        \\                   [--max-new N] [--target-tolerance F] [--regression-tolerance F] [--max-invalid-utf8 F]
         \\
     );
     try err_out.flush();
@@ -37,6 +43,12 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
     var val_ratio: f64 = 0.1;
     var anchor_path: ?[]const u8 = null;
     var anchor_ratio: f64 = 0.2;
+    var auto_mode = false;
+    var golden_path: ?[]const u8 = null;
+    var tuning_root: ?[]const u8 = null;
+    var candidate_id: ?[]const u8 = null;
+    var max_new_eval: usize = 64;
+    var gate_thr = gate_mod.Thresholds{};
     var out_path: []const u8 = "adapter.gguf";
     var steps: usize = 10;
     var seq_len: usize = 64;
@@ -51,6 +63,10 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             try usage(err_out);
             return error.MissingArgument;
+        }
+        if (std.mem.eql(u8, a, "--auto")) {
+            auto_mode = true;
+            continue;
         }
         const next = blk: {
             i += 1;
@@ -74,6 +90,20 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
             anchor_path = next;
         } else if (std.mem.eql(u8, a, "--anchor-ratio")) {
             anchor_ratio = std.fmt.parseFloat(f64, next) catch return error.InvalidArgument;
+        } else if (std.mem.eql(u8, a, "--golden")) {
+            golden_path = next;
+        } else if (std.mem.eql(u8, a, "--tuning-root")) {
+            tuning_root = next;
+        } else if (std.mem.eql(u8, a, "--candidate-id")) {
+            candidate_id = next;
+        } else if (std.mem.eql(u8, a, "--max-new")) {
+            max_new_eval = std.fmt.parseInt(usize, next, 10) catch return error.InvalidArgument;
+        } else if (std.mem.eql(u8, a, "--target-tolerance")) {
+            gate_thr.target_tolerance = std.fmt.parseFloat(f64, next) catch return error.InvalidArgument;
+        } else if (std.mem.eql(u8, a, "--regression-tolerance")) {
+            gate_thr.regression_tolerance = std.fmt.parseFloat(f64, next) catch return error.InvalidArgument;
+        } else if (std.mem.eql(u8, a, "--max-invalid-utf8")) {
+            gate_thr.max_invalid_utf8_rate = std.fmt.parseFloat(f64, next) catch return error.InvalidArgument;
         } else if (std.mem.eql(u8, a, "--out")) {
             out_path = next;
         } else if (std.mem.eql(u8, a, "--steps")) {
@@ -115,7 +145,12 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
     }
     const source_count: usize = @as(usize, @intFromBool(data_path != null)) +
         @as(usize, @intFromBool(dataset_dir != null)) + @as(usize, @intFromBool(events_path != null));
-    if (model_path == null or source_count != 1 or steps == 0 or seq_len < 2 or rank == 0 or val_ratio < 0 or val_ratio >= 1 or anchor_ratio < 0) {
+    if (auto_mode) {
+        if (model_path == null or events_path == null or golden_path == null or data_path != null or dataset_dir != null or steps == 0 or seq_len < 2 or rank == 0 or val_ratio < 0 or val_ratio >= 1 or anchor_ratio < 0 or max_new_eval == 0) {
+            try usage(err_out);
+            return error.MissingArgument;
+        }
+    } else if (model_path == null or source_count != 1 or steps == 0 or seq_len < 2 or rank == 0 or val_ratio < 0 or val_ratio >= 1 or anchor_ratio < 0) {
         try usage(err_out);
         return error.MissingArgument;
     }
@@ -123,6 +158,27 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
     if (!use_cuda and !std.mem.eql(u8, backend_name, "cpu")) {
         try usage(err_out);
         return error.InvalidArgument;
+    }
+    if (auto_mode) {
+        return runAuto(arena, io, .{
+            .model_path = model_path.?,
+            .events_path = events_path.?,
+            .golden_path = golden_path.?,
+            .tuning_root = tuning_root,
+            .candidate_id = candidate_id,
+            .steps = steps,
+            .seq_len = seq_len,
+            .rank = rank,
+            .alpha = alpha,
+            .lr = lr,
+            .seed = seed,
+            .use_cuda = use_cuda,
+            .val_ratio = val_ratio,
+            .anchor_path = anchor_path,
+            .anchor_ratio = anchor_ratio,
+            .max_new_eval = max_new_eval,
+            .thr = gate_thr,
+        }, out, err_out);
     }
 
     const data = try std.Io.Dir.cwd().readFileAlloc(io, model_path.?, arena, .limited(8 << 30));
@@ -201,35 +257,7 @@ pub fn run(arena: Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writer
         }
     }
 
-    // 工作区按最大样本一次性分配、跨步复用。
-    var max_tokens: usize = 2;
-    for (items.items) |it| max_tokens = @max(max_tokens, it.ids.len);
-    var cache = try qwen35_tune.Cache.init(b, max_tokens, &model);
-    var grads = try qwen35_tune.buildGrads(b, max_tokens, &model);
-    const ids_usize = try arena.alloc(usize, max_tokens);
-    const mask_dev = try b.allocF32(max_tokens);
-    var states: std.AutoHashMap(usize, AdamState) = .init(arena);
-    var step: i32 = 0;
-    for (0..steps) |s| {
-        const item = items.items[s % items.items.len];
-        const n = item.ids.len;
-        for (item.ids, 0..) |id, j| ids_usize[j] = id;
-        const loss = blk: {
-            if (item.mask) |m| {
-                b.upload(mask_dev[0 .. n - 1], m[0 .. n - 1]);
-                const l = qwen35_tune.forwardMasked(b, &model, ids_usize[0..n], &cache, n, mask_dev[0 .. n - 1], item.denom);
-                qwen35_tune.backwardMasked(b, &model, ids_usize[0..n], &cache, &grads, n, mask_dev[0 .. n - 1], item.denom);
-                break :blk l;
-            }
-            const l = qwen35_tune.forward(b, &model, ids_usize[0..n], &cache, n);
-            qwen35_tune.backward(b, &model, ids_usize[0..n], &cache, &grads, n);
-            break :blk l;
-        };
-        step += 1;
-        try applyAdam(b, arena, &model, &grads, &states, lr, step);
-        try out.print("step {d} loss {d:.4}\n", .{ s, loss });
-        try out.flush();
-    }
+    try trainItems(b, arena, &model, items.items, steps, lr, out);
 
     const layers = try exportLayers(b, arena, &model, alpha);
     const quant = if (gfile.getUint("general.file_type")) |ft| adapter_mod.fileTypeQuantName(ft) orelse "F32" else "F32";
@@ -319,6 +347,269 @@ fn loadDatasetItems(a: Allocator, io: Io, dir_path: []const u8, seq_len: usize) 
     }
     if (want_count != 0 and seen != want_count) return error.DatasetCountMismatch;
     return items;
+}
+
+fn trainItems(b: train_ops.TrainBackend, arena: Allocator, model: *const qwen35_tune.Model, items: []const TrainItem, steps: usize, lr: f32, out: *Io.Writer) !void {
+    // 工作区按最大样本一次性分配、跨步复用。
+    var max_tokens: usize = 2;
+    for (items) |it| max_tokens = @max(max_tokens, it.ids.len);
+    var cache = try qwen35_tune.Cache.init(b, max_tokens, model);
+    var grads = try qwen35_tune.buildGrads(b, max_tokens, model);
+    const ids_usize = try arena.alloc(usize, max_tokens);
+    const mask_dev = try b.allocF32(max_tokens);
+    var states: std.AutoHashMap(usize, AdamState) = .init(arena);
+    var step: i32 = 0;
+    for (0..steps) |s| {
+        const item = items[s % items.len];
+        const n = item.ids.len;
+        for (item.ids, 0..) |id, j| ids_usize[j] = id;
+        const loss = blk: {
+            if (item.mask) |m| {
+                b.upload(mask_dev[0 .. n - 1], m[0 .. n - 1]);
+                const l = qwen35_tune.forwardMasked(b, model, ids_usize[0..n], &cache, n, mask_dev[0 .. n - 1], item.denom);
+                qwen35_tune.backwardMasked(b, model, ids_usize[0..n], &cache, &grads, n, mask_dev[0 .. n - 1], item.denom);
+                break :blk l;
+            }
+            const l = qwen35_tune.forward(b, model, ids_usize[0..n], &cache, n);
+            qwen35_tune.backward(b, model, ids_usize[0..n], &cache, &grads, n);
+            break :blk l;
+        };
+        step += 1;
+        try applyAdam(b, arena, model, &grads, &states, lr, step);
+        try out.print("step {d} loss {d:.4}\n", .{ s, loss });
+        try out.flush();
+    }
+}
+
+const AutoOptions = struct {
+    model_path: []const u8,
+    events_path: []const u8,
+    golden_path: []const u8,
+    tuning_root: ?[]const u8,
+    candidate_id: ?[]const u8,
+    steps: usize,
+    seq_len: usize,
+    rank: usize,
+    alpha: f32,
+    lr: f32,
+    seed: u64,
+    use_cuda: bool,
+    val_ratio: f64,
+    anchor_path: ?[]const u8,
+    anchor_ratio: f64,
+    max_new_eval: usize,
+    thr: gate_mod.Thresholds,
+};
+
+fn joinReasons(a: Allocator, reasons: []const []const u8) []const u8 {
+    var out_buf: std.ArrayList(u8) = .empty;
+    for (reasons, 0..) |r, i| {
+        if (i > 0) out_buf.append(a, ',') catch {};
+        out_buf.appendSlice(a, r) catch {};
+    }
+    return out_buf.items;
+}
+
+fn runAuto(arena: Allocator, io: Io, o: AutoOptions, out: *Io.Writer, err_out: *Io.Writer) !void {
+    const root = adapter_store.resolveRoot(arena, o.tuning_root) catch |err| {
+        try err_out.print("error: failed to resolve tuning root: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    var lock = sched_mod.TrainLock.acquire(arena, io, root) catch |err| {
+        try err_out.print("error: training lock unavailable: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    defer lock.release();
+
+    var store = sched_mod.Store.load(arena, io, root) catch |err| {
+        try err_out.print("error: failed to load scheduler state: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    if (store.state.phase != .SERVING) {
+        if (!sched_mod.canTransition(store.state.phase, .SERVING)) return error.InvalidState;
+        try store.transition(arena, .SERVING, "auto recover");
+    }
+    const now_ms = Io.Timestamp.now(io, .real).toMilliseconds();
+    const run_id = try std.fmt.allocPrint(arena, "run-{d}", .{now_ms});
+    const candidate_id = o.candidate_id orelse try std.fmt.allocPrint(arena, "candidate-{d}", .{now_ms});
+    adapter_store.validateAdapterId(candidate_id) catch |err| {
+        try err_out.print("error: invalid candidate id: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    store.state.run_id = run_id;
+    store.state.candidate_id = candidate_id;
+    store.state.last_error = null;
+    try store.save(arena);
+    const run_dir = try std.fs.path.join(arena, &.{ root, "runs", run_id });
+    try std.Io.Dir.cwd().createDirPath(io, run_dir);
+
+    // 预检
+    const pf = try sched_mod.preflight(arena, io, .{ .events_path = o.events_path, .golden_path = o.golden_path, .model_path = o.model_path });
+    if (!pf.ok) {
+        var failed: std.ArrayList([]const u8) = .empty;
+        for (pf.checks) |c| {
+            if (!c.pass) try failed.append(arena, c.name);
+        }
+        store.state.last_error = joinReasons(arena, failed.items);
+        try store.save(arena);
+        try err_out.print("error: preflight failed: {s}\n", .{store.state.last_error.?});
+        return error.PreflightFailed;
+    }
+
+    var active_adapter: ?[]const u8 = null;
+    if (adapter_store.activeAdapterFile(arena, io, root)) |p| {
+        active_adapter = p;
+    } else |err| switch (err) {
+        error.NoActiveAdapter, error.FileNotFound => {},
+        else => return err,
+    }
+
+    try store.transition(arena, .COLLECTING, "events ready");
+    const rep = dataset_mod.build(arena, io, o.events_path, .{
+        .seed = o.seed,
+        .val_ratio = o.val_ratio,
+        .anchor_path = o.anchor_path,
+        .anchor_ratio = o.anchor_ratio,
+        .root = root,
+    }) catch |err| {
+        store.state.last_error = @errorName(err);
+        try store.save(arena);
+        store.transition(arena, .SERVING, "dataset build failed") catch {};
+        return err;
+    };
+    try out.print("dataset built: {s} train={d} val={d} anchors={d}\n", .{ rep.dataset_id, rep.train, rep.val, rep.anchors });
+    try out.flush();
+    if (rep.train == 0) {
+        store.state.last_error = "no training samples";
+        try store.save(arena);
+        try store.transition(arena, .SERVING, "insufficient data");
+        try err_out.writeAll("error: dataset has no training samples\n");
+        return error.InsufficientData;
+    }
+    store.state.dataset_id = rep.dataset_id;
+    try store.save(arena);
+    try store.transition(arena, .TRAINING, "dataset built");
+
+    // 训练
+    var cpu_backend: cpu_train.Backend = undefined;
+    var cuda_backend: cuda_train.Backend = undefined;
+    const b = blk: {
+        if (o.use_cuda) {
+            cuda_backend = try cuda_train.Backend.init(arena);
+            break :blk cuda_backend.trainBackend();
+        }
+        cpu_backend = cpu_train.Backend.init(arena);
+        break :blk cpu_backend.trainBackend();
+    };
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, o.model_path, arena, .limited(8 << 30));
+    var gfile = try gguf.parse(arena, data);
+    defer gfile.deinit();
+    var model = try qwen35_tune.load(b, data, .{ .rank = o.rank, .alpha = o.alpha, .seed = o.seed });
+    const items = try loadDatasetItems(arena, io, rep.dataset_dir, o.seq_len);
+    if (items.items.len == 0) {
+        store.state.last_error = "no trainable samples within seq_len";
+        try store.save(arena);
+        try store.transition(arena, .SERVING, "no trainable samples");
+        return error.InvalidData;
+    }
+    try out.print("train: {d} samples, {d} steps\n", .{ items.items.len, o.steps });
+    try out.flush();
+    try trainItems(b, arena, &model, items.items, o.steps, o.lr, out);
+    const layers = try exportLayers(b, arena, &model, o.alpha);
+    const quant = if (gfile.getUint("general.file_type")) |ft| adapter_mod.fileTypeQuantName(ft) orelse "F32" else "F32";
+    const cand_path = try std.fs.path.join(arena, &.{ run_dir, "candidate.gguf" });
+    try adapter_mod.writeFile(arena, io, cand_path, "qwen35", quant, null, o.alpha, .f32, layers.items);
+    const adapter_bytes = try std.Io.Dir.cwd().readFileAlloc(io, cand_path, arena, .limited(adapter_mod.max_adapter_bytes));
+    try out.print("candidate trained: {s} ({d} layers, rank {d})\n", .{ cand_path, layers.items.len, o.rank });
+    try out.flush();
+
+    try store.transition(arena, .EVALUATING, "training done");
+    const backend_kind: wk.backend.Kind = if (o.use_cuda) .cuda else .cpu;
+    const base_res = eval_cli.evaluateToJson(arena, io, .{
+        .model_path = o.model_path,
+        .golden_path = o.golden_path,
+        .adapter_path = active_adapter,
+        .max_new = o.max_new_eval,
+        .backend_kind = backend_kind,
+    }) catch |err| {
+        store.state.last_error = @errorName(err);
+        try store.save(arena);
+        store.transition(arena, .SERVING, "baseline eval failed") catch {};
+        return err;
+    };
+    const cand_res = eval_cli.evaluateToJson(arena, io, .{
+        .model_path = o.model_path,
+        .golden_path = o.golden_path,
+        .adapter_path = cand_path,
+        .max_new = o.max_new_eval,
+        .backend_kind = backend_kind,
+    }) catch |err| {
+        store.state.last_error = @errorName(err);
+        try store.save(arena);
+        store.transition(arena, .SERVING, "candidate eval failed") catch {};
+        return err;
+    };
+    const active_eval_path = try std.fs.path.join(arena, &.{ run_dir, "active_eval.json" });
+    const cand_eval_path = try std.fs.path.join(arena, &.{ run_dir, "candidate_eval.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = active_eval_path, .data = base_res.json });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = cand_eval_path, .data = cand_res.json });
+
+    const decision = try gate_mod.evaluate(arena, active_eval_path, cand_eval_path, o.thr, io);
+    const gate_json = try std.json.Stringify.valueAlloc(arena, decision, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+    const gate_path = try std.fs.path.join(arena, &.{ run_dir, "gate.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = gate_path, .data = gate_json });
+
+    const ad_sha = adapter_store.sha256Hex(adapter_bytes);
+    const manifest_json = try std.json.Stringify.valueAlloc(arena, .{
+        .schema = @as(u32, 1),
+        .adapter_id = candidate_id,
+        .format = "gguf",
+        .method = "lora",
+        .file = "adapter.gguf",
+        .rank = o.rank,
+        .alpha = o.alpha,
+        .dtype = "f32",
+        .sha256 = ad_sha[0..],
+        .base = .{ .arch = "qwen35", .quant = quant },
+        .status = "candidate",
+        .run_id = run_id,
+        .dataset_id = rep.dataset_id,
+        .created_at = Io.Timestamp.now(io, .real).toSeconds(),
+    }, .{ .whitespace = .indent_2 });
+    _ = sched_mod.publishCandidate(arena, io, root, candidate_id, adapter_bytes, manifest_json, cand_res.json) catch |err| {
+        store.state.last_error = @errorName(err);
+        try store.save(arena);
+        store.transition(arena, .ROLLBACK, "publish failed") catch {};
+        store.transition(arena, .SERVING, "publish failed") catch {};
+        try err_out.print("error: publish candidate failed: {s}\n", .{@errorName(err)});
+        return err;
+    };
+
+    if (std.mem.eql(u8, decision.decision, "promote")) {
+        try store.transition(arena, .PROMOTE, "gate passed");
+        adapter_store.promote(arena, io, root, candidate_id) catch |err| {
+            store.state.last_error = @errorName(err);
+            try store.save(arena);
+            store.transition(arena, .SERVING, "promote failed") catch {};
+            try err_out.print("error: promote failed: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        store.state.active_adapter = candidate_id;
+        store.state.last_error = null;
+        try store.save(arena);
+        try store.transition(arena, .SERVING, "promoted");
+        try out.print("promote: {s} active (run={s} dataset={s})\n", .{ candidate_id, run_id, rep.dataset_id });
+        try out.flush();
+        return;
+    }
+    const reason = joinReasons(arena, decision.reasons);
+    store.state.last_error = reason;
+    try store.save(arena);
+    try store.transition(arena, .ROLLBACK, reason);
+    try store.transition(arena, .SERVING, "gate rejected");
+    try out.print("reject: {s} reasons={s} (run={s})\n", .{ candidate_id, reason, run_id });
+    try out.flush();
+    return error.GateRejected;
 }
 
 const AdamState = struct {
