@@ -24,6 +24,8 @@ const Cache = qwen.Cache;
 const Grads = qwen.Grads;
 const forward = qwen.forward;
 const backward = qwen.backward;
+const forwardMasked = qwen.forwardMasked;
+const backwardMasked = qwen.backwardMasked;
 const buildGrads = qwen.buildGrads;
 const load = qwen.load;
 const mlpForward = qwen.mlpForward;
@@ -991,7 +993,7 @@ fn buildTestGguf(alloc: Allocator) ![]u8 {
     const vocab = 6;
     const tensors = [_]TestTensor{
         .{ .name = "token_embd.weight", .dims = &.{ hidden, vocab }, .values = try mk(alloc, &rng_state, hidden * vocab) },
-        .{ .name = "output_norm.weight", .dims = &.{hidden}, .values = try alloc.alloc(f32, hidden) },
+        .{ .name = "output_norm.weight", .dims = &.{hidden}, .values = try ones(alloc, hidden) },
         // 第 0 层：GDN。
         .{ .name = "blk.0.attn_norm.weight", .dims = &.{hidden}, .values = try ones(alloc, hidden) },
         .{ .name = "blk.0.post_attention_norm.weight", .dims = &.{hidden}, .values = try ones(alloc, hidden) },
@@ -1263,4 +1265,55 @@ test "CUDA 后端整模型前向/反向与 CPU 对拍（小模型）" {
             return error.GradMismatch;
         }
     }
+}
+
+
+test "masked 前向/反向：prompt 段不计 loss，因果零梯度" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const data = try buildTestGguf(alloc);
+    var cpu = cpu_train.Backend.init(alloc);
+    const b = cpu.trainBackend();
+    var model = try load(b, data, .{ .rank = 2, .alpha = 4.0, .seed = 7 });
+    const ids = [_]usize{ 1, 3, 0, 4 };
+    const tokens = ids.len;
+    var cache = try Cache.init(b, tokens, &model);
+    var grads = try buildGrads(b, tokens, &model);
+    const mask = [_]f32{ 1.0, 0.0, 0.0 }; // 只对第 0 行（预测 ids[1]）计 loss
+    const loss = forwardMasked(b, &model, &ids, &cache, tokens, &mask, 1);
+    try std.testing.expect(std.math.isFinite(loss) and loss > 0);
+    backwardMasked(b, &model, &ids, &cache, &grads, tokens, &mask, 1);
+    // 第 0 行输出只依赖第 0 个输入 token：其余位置的输入梯度必须为 0。
+    var last_nonzero: f32 = 0;
+    for (0..model.hidden) |j| last_nonzero = @max(last_nonzero, @abs(grads.d_input[j]));
+    try std.testing.expect(last_nonzero > 1e-6);
+    for (model.hidden..tokens * model.hidden) |j| {
+        try std.testing.expectApproxEqAbs(@as(f32, 0), grads.d_input[j], 1e-6);
+    }
+    // 全零 mask 行不改变 loss 分母：denom 显式给定。
+    const mask2 = [_]f32{ 1.0, 0.0, 0.0 };
+    const loss2 = forwardMasked(b, &model, &ids, &cache, tokens, &mask2, 1);
+    try std.testing.expectApproxEqAbs(loss, loss2, 1e-6);
+}
+
+test "CPU masked CE：mask=0 行梯度清零且 loss 为 0" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cpu = cpu_train.Backend.init(a);
+    const b = cpu.trainBackend();
+    const rows = 2;
+    const vocab = 7;
+    const logits = try a.alloc(f32, rows * vocab);
+    for (logits, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i + 1)) * 0.3);
+    const targets = [_]c_int{ 1, 5 };
+    const mask = [_]f32{ 1.0, 0.0 };
+    const dl = try a.alloc(f32, rows * vocab);
+    @memset(dl, 9);
+    const losses = try a.alloc(f32, rows);
+    b.ceChunkMasked(dl, losses, logits, &targets, &mask, rows, vocab);
+    try std.testing.expect(losses[0] > 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), losses[1], 0);
+    for (dl[vocab..]) |v| try std.testing.expectApproxEqAbs(@as(f32, 0), v, 0);
 }

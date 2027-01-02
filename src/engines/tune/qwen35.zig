@@ -624,11 +624,28 @@ pub fn buildGrads(b: B, tokens: usize, model: *const Model) !Grads {
 
 /// 前向：返回平均交叉熵 loss（位置 t 预测 ids[t+1]）。分块计算 logits，不物化整段。
 pub fn forward(b: B, self: *const Model, ids: []const usize, cache: *Cache, tokens: usize) f64 {
-    return forwardImpl(b, self, ids, cache, tokens);
+    return forwardImpl(b, self, ids, cache, tokens, null, tokens - 1);
+}
+
+/// 带 token 级 mask 的前向（prompt masking / SFT）：mask[t] != 0 的行计入 loss，
+/// `denom` 是参与计数的行数（loss = Σ row_losses / denom）。
+pub fn forwardMasked(b: B, self: *const Model, ids: []const usize, cache: *Cache, tokens: usize, mask: []const f32, denom: usize) f64 {
+    std.debug.assert(mask.len >= tokens - 1 and denom > 0);
+    return forwardImpl(b, self, ids, cache, tokens, mask, denom);
 }
 
 /// 整模型前向 + 逐层重算反向。前向只留每层输入；反向重算每层（块 + MLP）前向后回传。
 pub fn backward(b: B, self: *const Model, ids: []const usize, cache: *Cache, grads: *Grads, tokens: usize) void {
+    backwardImpl(b, self, ids, cache, grads, tokens, null, tokens - 1);
+}
+
+/// 带 mask 的反向（与 `forwardMasked` 对应）。
+pub fn backwardMasked(b: B, self: *const Model, ids: []const usize, cache: *Cache, grads: *Grads, tokens: usize, mask: []const f32, denom: usize) void {
+    std.debug.assert(mask.len >= tokens - 1 and denom > 0);
+    backwardImpl(b, self, ids, cache, grads, tokens, mask, denom);
+}
+
+fn backwardImpl(b: B, self: *const Model, ids: []const usize, cache: *Cache, grads: *Grads, tokens: usize, mask: ?[]const f32, denom: usize) void {
     const hidden = self.hidden;
     const rows = tokens - 1;
     const nh = tokens * hidden;
@@ -642,8 +659,12 @@ pub fn backward(b: B, self: *const Model, ids: []const usize, cache: *Cache, gra
         const dlogits = cache.dlogits_chunk[0 .. cr * self.vocab];
         b.linearForward(logits, h_chunk, self.lm_head, cr, self.vocab, hidden);
         b.setTargets(cache.targets[0..cr], ids, off + 1);
-        b.ceChunk(dlogits, cache.losses[0..cr], logits, cache.targets[0..cr], cr, self.vocab);
-        b.scale(dlogits, 1.0 / @as(f32, @floatFromInt(rows)));
+        if (mask) |m| {
+            b.ceChunkMasked(dlogits, cache.losses[0..cr], logits, cache.targets[0..cr], m[off..][0..cr], cr, self.vocab);
+        } else {
+            b.ceChunk(dlogits, cache.losses[0..cr], logits, cache.targets[0..cr], cr, self.vocab);
+        }
+        b.scale(dlogits, 1.0 / @as(f32, @floatFromInt(denom)));
         b.linearBackwardAdd(cache.dh[off * hidden ..][0 .. cr * hidden], dlogits, self.lm_head, cr, self.vocab, hidden);
         off += cr;
     }
@@ -681,7 +702,7 @@ pub fn backward(b: B, self: *const Model, ids: []const usize, cache: *Cache, gra
     b.copy(grads.d_input[0..nh], cache.d_next[0..nh]);
 }
 
-fn forwardImpl(b: B, self: *const Model, ids: []const usize, cache: *Cache, tokens: usize) f64 {
+fn forwardImpl(b: B, self: *const Model, ids: []const usize, cache: *Cache, tokens: usize, mask: ?[]const f32, denom: usize) f64 {
     const hidden = self.hidden;
     const rows = tokens - 1;
     const nh = tokens * hidden;
@@ -706,11 +727,15 @@ fn forwardImpl(b: B, self: *const Model, ids: []const usize, cache: *Cache, toke
         const logits = cache.logits_chunk[0 .. cr * self.vocab];
         b.linearForward(logits, h_chunk, self.lm_head, cr, self.vocab, hidden);
         b.setTargets(cache.targets[0..cr], ids, off + 1);
-        b.ceChunk(cache.dlogits_chunk[0 .. cr * self.vocab], cache.losses[0..cr], logits, cache.targets[0..cr], cr, self.vocab);
+        if (mask) |m| {
+            b.ceChunkMasked(cache.dlogits_chunk[0 .. cr * self.vocab], cache.losses[0..cr], logits, cache.targets[0..cr], m[off..][0..cr], cr, self.vocab);
+        } else {
+            b.ceChunk(cache.dlogits_chunk[0 .. cr * self.vocab], cache.losses[0..cr], logits, cache.targets[0..cr], cr, self.vocab);
+        }
         total += b.sum(cache.losses[0..cr]);
         off += cr;
     }
-    return total / @as(f64, @floatFromInt(rows));
+    return total / @as(f64, @floatFromInt(denom));
 }
 
 // ---------------------------------------------------------------------------

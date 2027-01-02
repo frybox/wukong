@@ -32,6 +32,7 @@ const C = if (cuda_linked) struct {
     pub extern fn wk_train_gemm_f32(handle: ?*anyopaque, trans_a: c_int, trans_b: c_int, m: c_int, n: c_int, k: c_int, alpha: f32, a: ?[*]const f32, lda: c_int, b: ?[*]const f32, ldb: c_int, beta: f32, c: ?[*]f32, ldc: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     pub extern fn wk_train_adamw_f32(w: ?[*]f32, g: ?[*]const f32, m: ?[*]f32, v: ?[*]f32, n: c_int, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, step: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     pub extern fn wk_train_ce_chunk_f32(dlogits: ?[*]f32, row_losses: ?[*]f32, logits: ?[*]const f32, targets: ?[*]const c_int, rows: c_int, vocab: c_int, stream: ?*anyopaque) callconv(.c) c_int;
+    pub extern fn wk_train_ce_chunk_masked_f32(dlogits: ?[*]f32, row_losses: ?[*]f32, logits: ?[*]const f32, targets: ?[*]const c_int, mask: ?[*]const f32, rows: c_int, vocab: c_int, stream: ?*anyopaque) callconv(.c) c_int;
     pub extern fn wk_train_axpy_f32(dst: ?[*]f32, src: ?[*]const f32, n: c_int, scale: f32, stream: ?*anyopaque) callconv(.c) c_int;
     pub extern fn wk_train_rmsnorm_bwd_f32(dx: ?[*]f32, x: ?[*]const f32, w: ?[*]const f32, dy: ?[*]const f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) callconv(.c) c_int;
     pub extern fn wk_train_l2norm_bwd_f32(dx: ?[*]f32, x: ?[*]const f32, dy: ?[*]const f32, rows: c_int, n: c_int, eps: f32, stream: ?*anyopaque) callconv(.c) c_int;
@@ -90,6 +91,9 @@ const C = if (cuda_linked) struct {
         return 1;
     }
     pub fn wk_train_ce_chunk_f32(_: ?[*]f32, _: ?[*]f32, _: ?[*]const f32, _: ?[*]const c_int, _: c_int, _: c_int, _: ?*anyopaque) c_int {
+        return 1;
+    }
+    pub fn wk_train_ce_chunk_masked_f32(_: ?[*]f32, _: ?[*]f32, _: ?[*]const f32, _: ?[*]const c_int, _: ?[*]const f32, _: c_int, _: c_int, _: ?*anyopaque) c_int {
         return 1;
     }
     pub fn wk_train_axpy_f32(_: ?[*]f32, _: ?[*]const f32, _: c_int, _: f32, _: ?*anyopaque) c_int {
@@ -561,6 +565,10 @@ fn opCeChunk(_: *anyopaque, dlogits: []f32, losses: []f32, logits: []const f32, 
     must(C.wk_train_ce_chunk_f32(dlogits.ptr, losses.ptr, logits.ptr, targets.ptr, @intCast(rows), @intCast(vocab), null));
 }
 
+fn opCeChunkMasked(_: *anyopaque, dlogits: []f32, losses: []f32, logits: []const f32, targets: []const c_int, mask: []const f32, rows: usize, vocab: usize) void {
+    must(C.wk_train_ce_chunk_masked_f32(dlogits.ptr, losses.ptr, logits.ptr, targets.ptr, mask.ptr, @intCast(rows), @intCast(vocab), null));
+}
+
 fn opRmsNorm(_: *anyopaque, dst: []f32, src: []const f32, w: []const f32, rows: usize, n: usize, eps: f32) void {
     must(C.wk_launch_rmsnorm(dst.ptr, src.ptr, w.ptr, @intCast(rows), @intCast(n), eps, null));
 }
@@ -664,6 +672,7 @@ const cuda_ops_table = train_ops.TrainOps{
     .loraBackwardAdd = opLoraBackwardAdd,
     .adamw = opAdamw,
     .ceChunk = opCeChunk,
+    .ceChunkMasked = opCeChunkMasked,
     .rmsNorm = opRmsNorm,
     .rmsNormBackward = opRmsNormBackward,
     .l2NormBackward = opL2NormBackward,
@@ -1725,4 +1734,45 @@ test "CUDA TrainBackend 算子与 CPU 后端逐项对拍" {
         try d_out.downloadF32(got);
         H.check(out_ref, got, 1e-6);
     }
+}
+
+
+test "CUDA masked CE 与 CPU 后端正/反向对拍" {
+    if (!cuda_linked or !deviceAvailable()) return;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cpu_backend = @import("../cpu/train.zig");
+    var cpu = cpu_backend.Backend.init(a);
+    const cb = cpu.trainBackend();
+    var gpu = try Backend.init(a);
+    defer gpu.deinit();
+    const db = gpu.trainBackend();
+    const rows = 3;
+    const vocab = 37;
+    const logits = try a.alloc(f32, rows * vocab);
+    for (logits, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i + 1)) * 0.17) * 2.0;
+    const targets = [_]c_int{ 5, 31, 0 };
+    const mask = [_]f32{ 0.0, 1.0, 0.0 };
+    const dl_ref = try a.alloc(f32, rows * vocab);
+    const dl_got = try a.alloc(f32, rows * vocab);
+    const losses_ref = try a.alloc(f32, rows);
+    const losses_got = try a.alloc(f32, rows);
+    cb.ceChunkMasked(dl_ref, losses_ref, logits, &targets, &mask, rows, vocab);
+    const d_logits = try DevBuf.allocF32(logits.len); defer d_logits.free();
+    const d_dl = try DevBuf.allocF32(dl_ref.len); defer d_dl.free();
+    const d_loss = try DevBuf.allocF32(rows); defer d_loss.free();
+    const d_tgt = try DevBuf.allocI32(rows); defer d_tgt.free();
+    const d_mask = try DevBuf.allocF32(rows); defer d_mask.free();
+    try d_logits.uploadF32(logits);
+    try d_tgt.uploadI32(&targets);
+    try d_mask.uploadF32(&mask);
+    try d_dl.zero();
+    db.ceChunkMasked(d_dl.f32Ptr()[0..dl_ref.len], d_loss.f32Ptr()[0..rows], d_logits.f32Ptr()[0..logits.len], d_tgt.i32Ptr()[0..rows], d_mask.f32Ptr()[0..rows], rows, vocab);
+    try d_dl.downloadF32(dl_got);
+    try d_loss.downloadF32(losses_got);
+    closeTo(losses_got, losses_ref, 1e-4) catch @panic("masked ce loss mismatch");
+    closeTo(dl_got, dl_ref, 1e-4) catch @panic("masked ce dlogits mismatch");
+    try std.testing.expectApproxEqAbs(@as(f32, 0), losses_got[0], 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), losses_got[2], 0);
 }

@@ -318,6 +318,7 @@ backward: dB = (s · (x A))^T dY
 - **显存 Arena**：推理的 KV/临时缓冲与训练的激活/梯度/重算缓冲分时管理；`--max-vram` 限制总预算；训练前显式释放推理缓存，训练结束后释放训练 Arena；启动前估算并在预算不足时拒绝。
 - **确定性**：固定种子初始化与采样；并行归约的顺序在算子级别固定或记录容差；评测默认 greedy/固定种子。
 - **当前实现（qwen35 训练引擎，CPU 参考路径）**：层检查点只保存每层输入与最终隐状态，块级缓存（MLP/注意力/GDN）合并为单层工作区并在反向逐层重算整层前向；交叉熵按 8 行分块，不物化 `[tokens-1, vocab]` 的 logits/dlogits；embedding 输出梯度按 token 位置保存 `d_input[tokens, hidden]`（不分配 `[vocab, hidden]` 梯度表）；反向临时缓冲跨层复用。所有算子与缓冲分配经 `src/tune/train_ops.zig` 的 `TrainBackend` 接口，模型代码不直接依赖具体后端。
+- **SFT prompt masking（2027-01-02）**：`wukong tune --dataset DIR` 读取数据集目录（校验 `manifest.json` 中 train 文件 sha256 与条数），每个样本拼接 `prompt_tokens + output_tokens`，交叉熵只在 output 段计 loss（`forwardMasked/backwardMasked` + `TrainOps.ceChunkMasked`，CPU/CUDA 均有实现；mask=0 的行 dlogits 清零且不计入分母），超出 `--seq-len` 的样本跳过。
 
 ### 4.4 反向验证方法
 

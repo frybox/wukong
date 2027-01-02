@@ -158,6 +158,18 @@ fn opCeChunk(_: *anyopaque, dlogits: []f32, losses: []f32, logits: []const f32, 
     host_ops.wk_host_softmax_ce_chunk_f32(dlogits.ptr, losses.ptr, logits.ptr, targets.ptr, @intCast(rows), @intCast(vocab));
 }
 
+fn opCeChunkMasked(_: *anyopaque, dlogits: []f32, losses: []f32, logits: []const f32, targets: []const c_int, mask: []const f32, rows: usize, vocab: usize) void {
+    for (0..rows) |r| {
+        const off = r * vocab;
+        if (mask[r] == 0) {
+            @memset(dlogits[off..][0..vocab], 0);
+            losses[r] = 0;
+        } else {
+            host_ops.wk_host_softmax_ce_chunk_f32(dlogits[off..].ptr, losses[r..].ptr, logits[off..].ptr, targets[r..].ptr, 1, @intCast(vocab));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 归一化 / 激活 / 旋转
 // ---------------------------------------------------------------------------
@@ -490,6 +502,7 @@ const ops_table = train_ops.TrainOps{
     .loraBackwardAdd = opLoraBackwardAdd,
     .adamw = opAdamw,
     .ceChunk = opCeChunk,
+    .ceChunkMasked = opCeChunkMasked,
     .rmsNorm = opRmsNorm,
     .rmsNormBackward = opRmsNormBackward,
     .l2NormBackward = opL2NormBackward,

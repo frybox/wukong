@@ -154,11 +154,17 @@ extern "C" int wk_train_adamw_f32(float *w, const float *g, float *m, float *v, 
 
 static __global__ void k_train_ce_chunk(float *__restrict__ dlogits, float *__restrict__ row_losses,
                                         const float *__restrict__ logits,
-                                        const int *__restrict__ targets, int vocab) {
+                                        const int *__restrict__ targets, const float *__restrict__ mask,
+                                        int vocab) {
     const int r = blockIdx.x;
     __shared__ float shared[32];
     const float *lr = logits + (size_t)r * (size_t)vocab;
     float *dr = dlogits + (size_t)r * (size_t)vocab;
+    if (mask && mask[r] == 0.0f) {
+        for (int v = threadIdx.x; v < vocab; v += blockDim.x) dr[v] = 0.0f;
+        if (row_losses && threadIdx.x == 0) row_losses[r] = 0.0f;
+        return;
+    }
     const int target = targets[r];
 
     float mx = -3.4e38f;
@@ -185,7 +191,16 @@ extern "C" int wk_train_ce_chunk_f32(float *dlogits, float *row_losses, const fl
                                      const int *targets, int rows, int vocab, void *stream) {
     if (rows <= 0 || vocab <= 0) return (int)cudaSuccess;
     k_train_ce_chunk<<<rows, kTrainThreads, 0, (cudaStream_t)stream>>>(dlogits, row_losses, logits,
-                                                                       targets, vocab);
+                                                                       targets, nullptr, vocab);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int wk_train_ce_chunk_masked_f32(float *dlogits, float *row_losses, const float *logits,
+                                            const int *targets, const float *mask, int rows, int vocab,
+                                            void *stream) {
+    if (rows <= 0 || vocab <= 0) return (int)cudaSuccess;
+    k_train_ce_chunk<<<rows, kTrainThreads, 0, (cudaStream_t)stream>>>(dlogits, row_losses, logits,
+                                                                       targets, mask, vocab);
     return (int)cudaGetLastError();
 }
 

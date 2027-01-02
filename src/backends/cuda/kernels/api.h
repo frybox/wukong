@@ -672,6 +672,9 @@ int wk_train_adamw_f32(float *w, const float *g, float *m, float *v, int n, floa
 // dlogits[r][v] = softmax[v] - (v == target)。
 int wk_train_ce_chunk_f32(float *dlogits, float *row_losses, const float *logits,
                           const int *targets, int rows, int vocab, void *stream);
+int wk_train_ce_chunk_masked_f32(float *dlogits, float *row_losses, const float *logits,
+                                 const int *targets, const float *mask, int rows, int vocab,
+                                 void *stream);
 int wk_train_axpy_f32(float *dst, const float *src, int n, float scale, void *stream);
 int wk_train_rmsnorm_bwd_f32(float *dx, const float *x, const float *w, const float *dy,
                              int rows, int n, float eps, void *stream);

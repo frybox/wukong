@@ -33,6 +33,7 @@ pub const TrainOps = struct {
     // 优化器与损失
     adamw: *const fn (ctx: *anyopaque, w: []f32, g: []const f32, m: []f32, v: []f32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32, step: i32) void,
     ceChunk: *const fn (ctx: *anyopaque, dlogits: []f32, losses: []f32, logits: []const f32, targets: []const c_int, rows: usize, vocab: usize) void,
+    ceChunkMasked: *const fn (ctx: *anyopaque, dlogits: []f32, losses: []f32, logits: []const f32, targets: []const c_int, mask: []const f32, rows: usize, vocab: usize) void,
     // 归一化 / 激活 / 旋转
     rmsNorm: *const fn (ctx: *anyopaque, dst: []f32, src: []const f32, w: []const f32, rows: usize, n: usize, eps: f32) void,
     rmsNormBackward: *const fn (ctx: *anyopaque, dx: []f32, x: []const f32, w: []const f32, dy: []const f32, rows: usize, n: usize, eps: f32) void,
@@ -123,6 +124,9 @@ pub const TrainBackend = struct {
     }
     pub fn ceChunk(self: TrainBackend, dlogits: []f32, losses: []f32, logits: []const f32, targets: []const c_int, rows: usize, vocab: usize) void {
         self.ops.ceChunk(self.state, dlogits, losses, logits, targets, rows, vocab);
+    }
+    pub fn ceChunkMasked(self: TrainBackend, dlogits: []f32, losses: []f32, logits: []const f32, targets: []const c_int, mask: []const f32, rows: usize, vocab: usize) void {
+        self.ops.ceChunkMasked(self.state, dlogits, losses, logits, targets, mask, rows, vocab);
     }
     pub fn rmsNorm(self: TrainBackend, dst: []f32, src: []const f32, w: []const f32, rows: usize, n: usize, eps: f32) void {
         self.ops.rmsNorm(self.state, dst, src, w, rows, n, eps);
